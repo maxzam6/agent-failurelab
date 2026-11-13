@@ -1,0 +1,28 @@
+from typing import Annotated, Literal
+
+from fastapi import Depends, FastAPI, HTTPException, status
+from pydantic import BaseModel
+from sqlalchemy.orm import Session
+
+from sandbox.database import check_database_connection, get_db
+
+app = FastAPI(title="Agent FailureLab Sandbox")
+
+
+class HealthResponse(BaseModel):
+    status: Literal["alive", "ready"]
+
+
+@app.get("/health/live")
+def liveness() -> HealthResponse:
+    return HealthResponse(status="alive")
+
+
+@app.get("/health/ready", responses={503: {"description": "Database unavailable"}})
+def readiness(session: Annotated[Session, Depends(get_db)]) -> HealthResponse:
+    if not check_database_connection(session):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Database unavailable",
+        )
+    return HealthResponse(status="ready")
