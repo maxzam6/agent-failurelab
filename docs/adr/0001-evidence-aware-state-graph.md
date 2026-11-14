@@ -12,8 +12,8 @@
 - Plan Node 声明 `required_state`、`preconditions`、`declared_effects`。Result Store 以 `task_id`、`plan_version_id`、`plan_node_id` 线性关联节点。同一节点可有多条 Result。Result 保存输入输出、状态、证据与 `observed_effects`。按声明与观察缩小复核范围。
 - Execution Status 使用 `PENDING`、`RUNNING`、`SUCCEEDED`、`FAILED`、`UNKNOWN`、`BLOCKED`。Evidence Validity 按主张与用途独立评估，使用 `VALID`、`STALE`、`REVOKED`、`CONFLICTED`。
 - 写节点跨重规划复用稳定意图。Operation 和 Outbox 同事务登记。每次实际 HTTP 派发使用独立 `attempt_id`，通过执行事件追踪。安全重发保留 `operation_id`、`idempotency_key`、`payload_hash` 与 `dispatch_deadline`。 [Sandbox 接口契约](../SANDBOX_CONTRACT.md)
-- 原始证据及执行事件只追加。观察过期只影响要求当前有效的依赖。撤销或冲突也可能影响历史主张。若缺少独立证据支撑已记录的成功，追加更正当前投影并保留成功事件。沿相关依赖复核后继，重规划复用通过当前验收的输出。
-- 暂定以 PostgreSQL 保存当前投影与事件历史，以 LangGraph 保存编排检查点。两者关联任务与计划版本，恢复时以业务记录重新校验检查点引用。
+- 原始证据及执行事件只追加。观察过期只影响要求当前有效的依赖。撤销或冲突也可能影响历史主张。若缺少独立证据支撑已记录的成功，追加更正当前投影并保留成功事件。MVP 在派发前核验直接依赖与证据，复用通过当前验收的输出。复杂 DAG 失效传播后续实现。
+- PostgreSQL 保存权威的业务状态投影与事件历史，LangGraph Checkpoint 保存编排进度。两者关联任务与计划版本，恢复时以业务记录重新校验检查点引用。
 
 ## 备选方案
 

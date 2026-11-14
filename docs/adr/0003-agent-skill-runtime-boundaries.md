@@ -1,6 +1,6 @@
 # ADR-0003 Agent、Skill、Tool 与 Runtime 的职责边界
 
-**状态**　提议，待评审
+**状态**　已采用，适用于 v0.1
 
 ## 背景
 
@@ -10,12 +10,15 @@ Agent 可根据证据提出不同调用。Skill 能封装领域经验。写操�
 
 | 角色 | 责任 |
 | --- | --- |
-| Agent | 读取任务、证据和状态，选择 Skill、提出 Tool 调用及恢复建议。 |
-| Skill | 提供版本化调查手册、输入输出契约、适用条件及完成标准。由 Agent 选用，全局任务状态由 Runtime 按规则推进。 |
-| Tool | 在明确的输入、权限、超时及副作用契约内提供一个可调用能力。声明重试安全性、可核对的业务结果与证据来源。 |
-| Runtime 和 Gateway | Runtime 校验策略、预算和状态迁移。Gateway 校验输入和授权、管理工具凭据、持久化意图与尝试、执行调用、处理幂等和未知结果，并写审计。 |
+| Agent | 核心决策主体。通过 LLM Agent Loop 分析证据、提出和验证假设、选择 Skill 和 Tool、动态调整计划，并提出恢复或升级。 |
+| Skill | 版本化的领域调查方法。描述适用场景、目标、必要输入、推荐步骤、所需工具、预期输出和完成条件。由 Agent 决定是否以及如何使用。 |
+| Tool | 一个具体的可调用能力，例如查 Operation 状态、查 Sandbox 提交凭据、读 Gateway 事件或探测数据库。声明输入、权限、时限、副作用及重试契约。 |
+| Runtime | 负责持久化、状态迁移、版本、Checkpoint、权限、预算、Operation、Attempt、Outbox 和审计。持有 Investigation Ledger 与 Evidence Records，提供查询、追加和复核接口。 |
+| Gateway | 工具统一入口，负责注册、路由、参数与授权校验、凭据、幂等和可靠派发。通过 Runtime 登记 Operation 与 Outbox，捕获工具结果和执行事件供 Runtime 持久化。 |
 
-暂定 Agent 与 Gateway 在同一应用内协作。Trading Sandbox 保留 HTTP 边界。应用只向 Agent 暴露通过 Gateway 注册的工具。LangGraph 负责流程路由和 checkpoint，调用端依旧使用项目的工具入口与操作账本。数据库事务约束覆盖各自本地写入。跨边界结果通过对账处理。 [LangGraph 持久化](https://docs.langchain.com/oss/python/langgraph/persistence) · [PostgreSQL 事务](https://www.postgresql.org/docs/17/tutorial-transactions.html)
+Agent 通过 Runtime 的 Ledger API 读取案例、证据和未解决事项，追加假设、推断、结论建议和复核请求。Runtime 从受信上下文识别提交者，校验权限、记录归属和引用，写入 ID、时间戳及历史。Agent 无数据库访问权限，也无覆盖或删除历史的权限。Runtime 持久化原始工具观察，并将 Agent 产出的判断标记来源。调查语义推理和路径选择由 Agent 完成，Runtime 执行状态和证据规则。
+
+Agent、Runtime 和 Gateway 在同一应用内协作。外部工具调用经 Gateway，首个业务适配器 Trading Sandbox 保留 HTTP 边界并提供权威业务结果。LangGraph 是 v0.1 的编排基础。Checkpoint 保存编排进度，业务恢复从 PostgreSQL 中 Runtime 的持久记录及 Sandbox 权威凭据核验状态。详见[架构文档](../ARCHITECTURE.md)。
 
 ## 备选方案
 
