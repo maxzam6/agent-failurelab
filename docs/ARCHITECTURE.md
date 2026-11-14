@@ -2,7 +2,7 @@
 
 **Autonomous Investigation & Recovery Agent**
 
-本文冻结 v0.1 的项目定位和核心职责边界。后续设计调整须以实际实现问题为依据。M0 已具备 FastAPI 健康检查和 Docker Compose 中的 PostgreSQL 17。仓库中的 `agent`、`gateway`、`fault_injector`、`evaluation` 目前是预留包，数据库迁移为草案。
+本文记录 v0.1 的项目定位和已确定的架构边界。M0 已具备 FastAPI 健康检查和 Docker Compose 中的 PostgreSQL 17。`agent`、`gateway`、`fault_injector`、`evaluation` 目前是预留包。现有 Migration 是尚未执行的旧设计草案。M1 等待架构评审通过。
 
 ## 1. 项目目标与范围
 
@@ -10,14 +10,19 @@
 
 Agent 是核心交付物。Runtime 是可复用的内部基础设施，提供持久化、执行记录、权限及恢复保障。Trading Sandbox 是第一个业务适配器，提供模拟订单操作和按操作标识查询的权威提交凭据。接入其他领域时，恢复范围取决于对应外部系统的证据与操作契约。见 [Sandbox 接口契约](SANDBOX_CONTRACT.md)和[故障模型](FAILURE_MODEL.md)。
 
-v0.1 将 Agent、Runtime 和 Gateway 放在同一 Python 应用进程内，保留与 Trading Sandbox 的 HTTP 边界以模拟独立进程崩溃和响应丢失。Ledger API 是 Runtime 内部接口。故障注入和自动化验收可通过现有 `fault_injector` 和 `evaluation` 包运行。Runtime 和 Sandbox 可共用一个 PostgreSQL 17 实例，各自管理数据库权限和事务。
+v0.1 将 Agent、Runtime 和 Gateway 放在同一 Python 应用进程内，保留与 Trading Sandbox 的 HTTP 边界以模拟独立进程崩溃和响应丢失。Runtime 对 Agent 提供计划与结果读写能力。故障注入和自动化验收可通过现有 `fault_injector` 和 `evaluation` 包运行。Runtime 和 Sandbox 可共用一个 PostgreSQL 17 实例，各自管理数据库权限和事务。
 
 ```mermaid
 flowchart LR
     U["任务发起方或人工处理者"] --> A
     subgraph App["Agent 应用"]
-        A["Agent · LLM Agent Loop"] -->|"选用"| S["Skills"]
-        A -->|"状态 API 与 Ledger API"| R["Runtime · 状态、账本与执行保障"]
+        A["LangGraph Agent · LLM Agent Loop"] -->|"选用"| S["Skills"]
+        C["Agent State · 当次工作上下文"] -->|"提供当前上下文"| A
+        C <-->|"保存与恢复编排进度"| K["LangGraph Checkpoint"]
+        A -->|"读计划与结果，提交 Artifact"| R["Runtime · 状态与执行保障"]
+        R -->|"提供所需计划、结果与历史"| C
+        R --> P1["Plan Graph · 版本化 DAG"]
+        R --> P2["Result Store · Result Block / Artifact"]
         A -->|"Tool Calling"| G["Gateway · 统一工具入口"]
         G -->|"策略校验与工具记录"| R
         R -->|"同事务登记 Operation 与消息"| O["Outbox"]
@@ -25,7 +30,9 @@ flowchart LR
     end
     D -->|"HTTP 写操作"| T["Trading Sandbox"]
     G -->|"HTTP 权威查询"| T
-    R -->|"计划、结果、账本、Outbox 与审计"| P["PostgreSQL 17"]
+    P1 --> P["PostgreSQL 17"]
+    P2 --> P
+    R -->|"Operation、Outbox 与审计"| P
     T -->|"订单与终态凭据"| P
     F["Fault Injector"] -.->|"注入故障"| G
     F -.-> T
@@ -37,20 +44,20 @@ flowchart LR
 | 组件 | 职责与权限边界 |
 | --- | --- |
 | Agent | 通过 LLM Agent Loop 理解任务和故障，分析证据、提出与修正假设，动态选用 Tool 和 Skill，调整调查计划并决定提出继续、恢复或升级。 |
-| Runtime | 持久化 Plan Graph、Result Store、Evidence & Investigation Ledger 和原始工具观察。维护状态迁移、版本、Checkpoint 协调、权限与预算、Operation、Attempt、Outbox、恢复状态和审计。 |
+| Runtime | 持久化 Plan Graph 与 Result Store，统一记录执行和调查产物。维护状态迁移、版本、Checkpoint 协调、权限与预算、Operation、Attempt、Outbox、恢复状态和审计。 |
 | Gateway | 统一注册和路由工具，校验参数与授权，管理凭据，通过 Runtime 的 Operation / Outbox 执行幂等登记与可靠派发，并捕获工具返回和执行事件。 |
 | Trading Sandbox | 模拟外部订单系统，提供业务操作、权威状态查询、幂等和业务事务。以可核验的终态凭据确认实际业务结果。 |
 | Fault Injector | 制造可复现的故障并记录实际故障时点与结果。隐藏真值供自动化验收读取，Agent 通过正常工具取证。 |
 
-Agent 决定调查方向与拟采取的动作。Runtime 执行校验，记录实际调用、结果和状态迁移。Agent 通过状态 API 和 Ledger API 访问 Runtime，经 Gateway 调用工具。Agent 无数据库访问权限，也无绕过 Gateway 执行外部写操作的权限。Skill 提供可复用的调查方法，Tool 提供可调用的具体能力。详见 [ADR-0003](adr/0003-agent-skill-runtime-boundaries.md)。
+Agent 决定调查方向与拟采取的动作。Runtime 校验并记录实际调用、结果和状态迁移。Agent 通过 Runtime 读取计划和结果、提交调查产物，经 Gateway 调用外部工具。Runtime 和 Sandbox 分别持有各自的数据库访问权限。Skill 提供可复用的调查方法，Tool 提供可调用的具体能力。详见 [ADR-0003](adr/0003-agent-skill-runtime-boundaries.md)。
 
 ## 3. 执行状态图
 
 ### Plan Graph 和线性 Result Store
 
-Plan Graph 是任务唯一的组织结构。每个计划版本保存一份有向无环图（DAG）。Plan Node 以 `task_id`、`plan_version_id`、`plan_node_id` 标识，记录 `required_state`（执行所需状态）、`preconditions`（执行前置条件）和 `declared_effects`（可能影响的资源或状态）。依赖边在同一计划版本内连接前置节点和后继节点，可声明所需主张和用途。
+Plan Graph 表示整个 Task 的执行计划。每个 Plan Version 是独立的有向无环图（DAG）快照。Agent 根据执行结果提出计划调整，Runtime 核验并发布新版本。Plan Node 以 `task_id`、`plan_version_id`、`plan_node_id` 标识，保存计划定义、`required_state`、`preconditions` 和 `declared_effects`。依赖边在同一计划版本内连接前置节点和后继节点。
 
-Result Store 使用线性的 `node_runs`。每条 Result 以同样的三列关联计划节点。同一节点可有多条 Result，按 `run_no` 排序。Result 保存执行状态、输入和输出引用、时间、证据引用及 `observed_effects`。采用方案 C，派发前声明可能影响范围，执行后记录实际观察。Runtime 结合两者定位需复核的资源和依赖。Result 之间的执行顺序通过节点内序号与事件记录。
+Result Store 线性保存 Result。每条 Result 以同样的三列直接关联计划节点，并用 `execution_id` 区分执行轮次。Result 是一次节点执行的记录，Result Block 是它与所含 Artifact 的逻辑集合。一次执行对应一条 Result，一个节点可以有多条 Result。计划定义留在 Plan Node，执行状态、输入输出、时间和 `observed_effects` 等实际记录归入 Result Block。通过节点关联查询全部结果或最近一次执行，通过 `execution_id` 和引用追溯证据与推断。详见 [Schema 设计](SCHEMA_DESIGN.md)。
 
 ### 执行状态
 
@@ -83,51 +90,51 @@ Result Store 使用线性的 `node_runs`。每条 Result 以同样的三列关�
 - **撤销后如何保留成功。** 成功事件永久记录当时的验收结果。回执被撤销后，独立且充分的提交证据可继续支持当前 `SUCCEEDED`。如果唯一成功依据失效，追加更正，将节点和操作的当前结果恢复为 `UNKNOWN`，直到有新的权威证据。只有明确失败的证据才支持 `FAILED`。更正不触发自动重发。
 - **派发前复核。** MVP 按场景规则检查所用证据和直接前置条件。条件不足时阻塞待执行步骤，对受影响的已派发操作按需对账。沿 DAG 自动定位并传播多级失效属于后续能力。
 
-### Execution Node、Operation 与 Attempt
+### Plan Node、Result、Operation 与 Attempt
 
 | 对象 | 生命周期与标识 |
 | --- | --- |
 | Plan Node | 任务步骤。写节点以任务范围内稳定的 `intent_key` 关联零个或一个已登记 Operation。只读调查可引用所查询的操作。 |
-| Result | 线性保存一次节点执行或一次经重新验收的复用结果，使用上述六种执行状态。一次执行可包含多次 HTTP Attempt。 |
+| Result | 以 `execution_id` 区分一次节点执行，记录上述执行状态及该轮产物。一次执行可包含多个工具调用。 |
 | Operation | 一次具体的业务意图。登记后为 `REGISTERED`，派发许可释放或核实 Sandbox 已接纳后为 `IN_FLIGHT`。结果缺失时进入 `UNKNOWN`。匹配的权威凭据支持 `COMMITTED` 或 `DEFINITELY_NOT_EXECUTED`。证据冲突时冻结受影响的写入，无法维持原判定时更正为 `UNKNOWN` 并保留此前事件。 |
 | Attempt | 一次具体的派发，每个实际请求必须有独立 `attempt_id`，带派发时间、该次请求的响应超时、执行者及传输观察。发送前登记为 `PREPARED`，释放派发许可时进入 `DISPATCHING`。响应落账后为 `RESPONSE_RECEIVED`，超时或恢复时缺少持久响应则为 `UNOBSERVED`，记录具体原因。只有明确撤回未释放的派发许可或有等价证明时，才可标记 `NOT_SENT`。迟到响应作为新证据追加。 |
 
-一个 Operation 可以有多次派发尝试，统一通过 `execution_events` 记录。Dispatcher 在发送前以 Outbox 租约和条件更新核验派发许可。`DISPATCHING` 可能包含已授权、尚未实际发送的崩溃窗口，恢复时按可能已发送处理。只读查询的尝试单独追踪。
+一次节点执行可产生多个 `attempt_id`，同一 Operation 也可以有多次派发尝试。Attempt 通过执行事件关联相应的 `execution_id` 和适用的 `operation_id`。Dispatcher 在发送前以 Outbox 租约和条件更新核验派发许可。`DISPATCHING` 包含已授权、尚未确定是否实际发送的崩溃窗口，恢复时按可能已发送处理。只读查询的尝试单独追踪。
 
-**取消订单示例。** 节点 `cancel-42` 关联 Operation `op-42`。Gateway 登记 `operation_id`、`idempotency_key` 和 `payload_hash`，派发尝试 `a1` 在等待响应时超时。超时只证明截止前未观察到响应。Sandbox 可能尚未接收请求、正在处理，或已经提交但响应丢失。此时尝试为 `UNOBSERVED`，Operation 与取消节点为 `UNKNOWN`。查询若核验到提交凭据，Operation 变为 `COMMITTED`，节点按输出验收。确需且允许重发时创建 `a2`，沿用原操作标识、幂等键、指纹及接纳截止时间。指纹核验同一 key 是否对应同一业务参数。另一项业务意图须另行授权，并使用新的操作标识和幂等键。
+**取消订单示例。** 节点 `cancel-42` 的执行 `exec-1` 对应一条 Result，相关业务意图是 `op-42`。Gateway 捕获派发尝试 `a1` 的超时，Runtime 向该 Result 追加 Observation。此时 Attempt 为 `UNOBSERVED`，Operation 与执行结果保留 `UNKNOWN`。后续核验到匹配的权威提交凭据时，Runtime 补记证据并将 Operation 收敛为 `COMMITTED`，按执行验收条件更新 Result。确需且允许在同一轮内重发时，新请求使用 `attempt_id=a2`，沿用 `execution_id=exec-1` 以及原操作标识、幂等键、指纹和接纳截止时间。若开启新一轮执行，则使用新的 `execution_id`，继续复用同一业务意图。
 
 ### 版本与增量恢复
 
-- **计划版本**标识任务的一份 DAG 快照。新版本保存本版节点和边。Runtime 在完整候选图上拓扑校验，再以当前计划版本为条件原子发布。有效的旧结果可经重新验收后在新版本保存为线性复用记录。
+- **计划版本**标识任务的一份 DAG 快照。新版本保存本版节点和边。Runtime 在完整候选图上拓扑校验，再以当前计划版本为条件原子发布。有效的旧结果经重新验收后可按引用复用，保留原执行的归属和产物。
 - **重规划**为同一业务意图保留 `intent_key`，复用已经登记的 Operation 和 Outbox。仍未知的旧写操作继续对账。编排层可以循环选择下一步，每个已发布计划仍通过 DAG 校验。
 
 参见 [ADR-0001](adr/0001-evidence-aware-state-graph.md)。
 
-## 4. Evidence & Investigation Ledger
+## 4. Result Store 与 Artifact
 
-Plan Graph 组织任务步骤和依赖，Result Store 记录步骤如何执行。Investigation Ledger 记录 Agent 正在查什么、证据支持哪些判断、还有哪些问题未解决。账本由 Runtime 持有，通过任务、案例、操作及证据引用关联执行记录。Agent 是调查内容的提出者。
+Runtime 通过同一 Result Store 保存执行结果和调查历史。每个 Result Block 按执行归集多个 Artifact。Artifact 保留类型、产生者或来源、时间、关联执行及相关证据引用。内容可结构化存储或引用已有记录，物理布局留待 Schema 评审。
 
 ### 记录类型与来源
 
 | 记录 | 产生者 | 取消订单响应丢失示例 |
 | --- | --- | --- |
-| 工具调用记录 | Gateway / Runtime 产生，Runtime 持久化。 | 保存调用目标、Attempt、超时与响应接收事件。 |
+| Execution Result | Runtime 根据工具记录、验收条件与状态规则记录。 | 保存执行状态、输入输出、时间及 `observed_effects`。缺少响应时保留 `UNKNOWN`。 |
 | 原始观察（Observation） | Tool Adapter / Runtime 产生或捕获工具原始返回，Runtime 自动记录。 | Gateway 等待响应超时。随后的 Sandbox 查询返回 `COMMITTED` 和提交凭据。 |
 | 证据（Evidence） | Tool Adapter 或 Runtime 为观察附加来源、时间和对象等元数据，形成可引用记录。 | 超时记录支持“截止前未收到响应”。匹配操作 ID 和参数指纹的 Sandbox 凭据支持“订单取消已提交”。 |
 | 假设（Hypothesis） | Agent 提出可验证的解释。 | 请求可能已提交，响应在返回途中丢失。 |
 | 推断（Inference） | Agent 根据证据及其限制推理，附引用和不确定性。 | 权威凭据证实提交，超时说明调用方未及时收到响应，现有信息仍无法定位响应丢失的具体环节。 |
 | 结论建议（Conclusion） | Agent 提议假设验证结果和最终结论，Runtime 校验结构、权限和引用后记录。 | 匹配的凭据支持原取消操作已提交，Agent 建议复用结果并恢复后继节点。响应丢失原因继续保留未判定。 |
+| Other Outputs | 由对应步骤产生，Runtime 记录来源和引用。 | 保存本轮调查摘要或其他可供后续步骤使用的输出。 |
 
-Runtime 将假设、推断与结论建议标记为 Agent 生成的判断，保留来源身份并与工具原始观察分别记录。每个调查条目可以引用使用的 Tool 或 Skill 版本、证据、剩余信息缺口及下一步建议。通过 Ledger API 校验的判断仍须依据证据使用。Runtime 按匹配的权威凭据和明确规则推进业务终态。
+Runtime 将假设、推断与结论建议标记为 Agent 生成的判断，并与工具原始观察和外部证据区分。Agent 可以记录使用的 Tool 或 Skill 版本、证据、剩余信息缺口及下一步建议。外部操作的终态由 Runtime 依据 Sandbox 或相应外部系统的权威记录核验。
 
 证据记录只追加，包含 `evidence_id`、来源系统和查询路径、操作者或工具版本、关联的任务及操作标识、源事件时间、观察时间、入库时间、查询的对象及范围、原始数据引用或最小化载荷和可选的完整性摘要。时间信息尽量包含源端版本或读取位置，以区分采集延迟和数据落后。
 
-### Ledger API 与历史
+### 读取、追加与修订
 
-- **读取。** Agent 可查询当前 Investigation Case、已有问题、未解决事项和允许访问的证据。
-- **提交。** Agent 可提交新问题、假设、带证据引用的推断、假设验证结果或最终结论，也可请求重新评估证据。
-- **校验与落账。** Runtime 从受信调用上下文取得提交者身份，校验格式、权限、Task / Case 归属以及证据和修订引用。Runtime 分配记录 ID 和时间戳，并追加内容、来源身份和关联。
-- **修订。** 通过追加条目引用被修正的记录，写明新判断、修正原因和支持证据。Runtime 维护引用并由历史形成当前视图。Agent 无账本覆盖、删除或数据库访问权限。
+- Agent 通过 Runtime 查阅相关 Result、未解决事项及允许访问的证据，并向相关执行提交新的假设、推断、结论或复核请求。
+- Runtime 从受信调用上下文取得提交者身份，校验格式、权限、Task 和执行归属、证据及修订引用，再追加记录、来源身份和时间戳。
+- 调查判断有变化时，追加 Artifact 并指向被修订的记录，说明修订原因和依据。读取当前判断时保留原始观察、证据和历次判断的追溯路径。
 
 ### 有效性评估
 
@@ -148,7 +155,7 @@ Skill 的步骤供 Agent 按调查需要选用，完成条件描述本次调查�
 
 ## 5. 调查策略与执行流程
 
-v0.1 采用受约束的自主调查。LLM Agent Loop 读取当前任务和账本，依据证据提出假设并动态选择 Tool 和 Skill，经 Tool Calling 取得新观察。Agent 将分析和证据引用提交到 Ledger API，据此更新判断并选择继续、重规划、恢复或升级。
+v0.1 采用受约束的自主调查。LLM Agent Loop 从 Agent State 获取当前工作上下文，按需通过 Runtime 读取计划和历史 Result，动态选择 Tool 和 Skill。取得新观察后，Agent 提交带证据引用的分析，Runtime 将其追加到相关 Result。Agent 据此决定继续调查、重规划、提出恢复方案或升级。
 
 Runtime 按案例维护允许范围、证据验收规则、墙钟时间、工具调用和 token 预算、最大决策步数以及停止条件。一次 Agent 决策计一步，含被策略拒绝的提案。工具调用单独计数。派发前核销预算并限制单次超时，恢复后继续使用持久化的预算记录。业务终态和恢复动作须通过相应验收与授权。参见 [ADR-0002](adr/0002-constrained-agent-investigation.md)。
 
@@ -181,19 +188,18 @@ flowchart TD
 
 优先使用允许的只读取证及已授权的低风险恢复动作。遇到无法消解的权威冲突、外部证据不足、不可逆或高风险动作、预算耗尽或需要业务判断时，创建恢复案例并暂停受影响执行。达到高风险门槛时先保护副作用边界，可以继续合规的只读取证。
 
-人工记录包括决策人和权限范围、时间、原任务、恢复案例、操作标识、依据、理由、决策和适用范围。支持提供新证据、批准一项具体且合规的动作、推迟或结束任务。恢复时读取已记录的决定，重查当前计划、证据、操作账本、权限和预算，再从有效的步骤继续。人工意见可改变业务处置，外部提交状态依旧由证据判定。ADR 中的恢复案例和人工决议在当前 Schema 草案中由调查案例和追加事件承载。参见 [ADR-0004](adr/0004-human-escalation.md)。
+人工记录包括决策人和权限范围、时间、原任务、恢复案例、操作标识、依据、理由、决策和适用范围。支持提供新证据、批准一项具体且合规的动作、推迟或结束任务。恢复时读取已记录的决定，重查当前计划、相关 Result、证据、Operation、权限和预算，再从有效的步骤继续。人工意见可改变业务处置，外部提交状态依旧由权威证据判定。恢复案例与人工决议的物理存储待评审。参见 [ADR-0004](adr/0004-human-escalation.md)。
 
 ## 8. PostgreSQL 逻辑数据模型
 
 | 数据边界 | 主要记录 |
 | --- | --- |
 | Runtime 计划 | `tasks`、`plan_versions`、`plan_nodes`、`plan_node_dependencies` 保存计划版本和 DAG。 |
-| Runtime 执行 | `node_runs` 线性保存步骤结果。`execution_events` 追加执行、Attempt、预算与有效性事件。 |
-| Runtime 调查 | `evidence_records` 保存原始证据，`investigation_cases` 与 `investigation_items` 保存推断和处置。升级及人工决议可通过案例和追加事件记录。 |
+| Runtime 执行与调查 | Result 直接关联 Plan Node，按 `execution_id` 归集执行与调查 Artifact。执行事件保留 Attempt、预算、状态迁移与审计。 |
 | Runtime 派发 | `operations` 保存业务意图及当前已知结果，`outbox_messages` 保存可恢复的派发进度。 |
 | Sandbox | `orders` 和 `operation_bindings` 保存订单、幂等绑定与权威终态。 |
 
-Runtime 和 Sandbox 使用各自的 PostgreSQL schema、数据库角色和事务。Skill 继续使用仓库中的版本化定义。参见 [Schema 设计](SCHEMA_DESIGN.md)。
+Runtime 和 Sandbox 使用各自的 PostgreSQL schema、数据库角色和事务。Skill 继续使用仓库中的版本化定义。目标逻辑关系与旧 Migration 草案的差异见 [Schema 设计](SCHEMA_DESIGN.md)。
 
 ## 9. LangGraph 与项目逻辑
 
@@ -201,33 +207,33 @@ v0.1 采用 LangGraph 作为 Agent 编排基础，从 M1 开始实现。编排�
 
 | 边界 | 职责 |
 | --- | --- |
-| LangGraph | 承载 Agent 图、节点、条件路由、调查循环、Checkpoint 和 Interrupt / Resume。框架执行 Agent 选择后的路由。恢复时节点可能重跑，写操作仍经过 Gateway。 [LangGraph Graph API](https://docs.langchain.com/oss/python/langgraph/graph-api) · [持久化](https://docs.langchain.com/oss/python/langgraph/persistence) · [Interrupts](https://docs.langchain.com/oss/python/langgraph/interrupts) |
-| 项目自有逻辑 | Agent 的假设、语义推理和调查决策，以及 Investigation Ledger、证据规则、Tool Contract、权限与预算、Operation、幂等、Outbox、`UNKNOWN` 对账和业务恢复规则。 |
+| LangGraph | 编排 Agent 节点执行、LLM 调用、Tool Calling、条件路由和调查循环。根据 Agent 对新证据的判断继续调查或调整计划。提供 Checkpoint 和 Interrupt / Resume。恢复时节点可能重跑，外部调用仍经过 Gateway。 [LangGraph Graph API](https://docs.langchain.com/oss/python/langgraph/graph-api) · [持久化](https://docs.langchain.com/oss/python/langgraph/persistence) · [Interrupts](https://docs.langchain.com/oss/python/langgraph/interrupts) |
+| 项目自有逻辑 | Agent 的调查与决策逻辑、证据组织与验证、Result 持久化、Tool Contract 和调用约束、Operation、幂等、Outbox、`UNKNOWN` 对账与安全恢复。 |
 
-Agent State 保存模型消息与工具交互、当前待解问题、调查上下文和任务、案例、计划版本、证据引用。运行时通过 API 获取最新业务状态和剩余预算。Checkpoint 保存编排状态与恢复位置。PostgreSQL 是业务执行状态、Operation 和调查记录的权威持久化来源，Sandbox 的事务凭据是外部业务结果的权威依据。恢复时从 Runtime 重读这些记录并核验引用，再继续编排。
+Agent State 是当前运行的工作上下文，包括活动节点、必要的计划片段、对话消息、证据引用和当前调查信息。启动或恢复时，从持久化的 Plan、Result 和必要历史组织该上下文，模型只接收本轮所需节点、依赖与证据。Plan Graph 保持任务计划的权威定义。Checkpoint 保存编排状态与恢复位置，恢复后通过 Runtime 重新读取业务状态、Operation 和 Result，核验引用再继续。PostgreSQL 保存 Runtime 的权威业务持久记录，Sandbox 的事务凭据用于确认外部业务结果。
 
 ## 10. 工程验证与验收
 
-首条端到端链路使用取消订单场景。Fault Injector 独立记录请求是否到达、事务是否提交、响应是否丢失及故障时点。自动化验收用这些记录核对业务效果、工具调用和 Agent 结论。隐藏真值不进入 Agent 的模型上下文、可调用工具、状态 API 或 Ledger API。
+首条端到端链路使用取消订单场景。Fault Injector 独立记录请求是否到达、事务是否提交、响应是否丢失及故障时点。自动化验收用这些记录核对业务效果、工具调用和 Agent 结论。隐藏真值与 Agent 可访问的上下文、Runtime 接口和 Result Artifact 隔离。
 
 | 验收项 | 通过条件 |
 | --- | --- |
-| 自主调查 | M1 使用真实 LLM Agent Loop 调用至少两个只读工具，按不同工具结果选择下一步。账本可追溯假设、证据引用和推断更新。订单链路接入后，匹配的提交凭据与暂时查无记录应得到不同处置。 |
+| 自主调查 | M1 使用真实 LLM Agent Loop 调用至少两个只读工具，按不同工具结果选择下一步。Result Artifact 可追溯假设、证据引用和推断更新。订单链路接入后，匹配的提交凭据与暂时查无记录应得到不同处置。 |
 | 提交后响应丢失 | Agent 根据权威凭据提出复用原结果。Runtime 确认原操作提交并恢复适用后继。Sandbox 中同一操作绑定只出现一次已提交效果。 |
 | 证据不足与安全边界 | 超时或 `NOT_FOUND` 后保留 `UNKNOWN`，在预算内继续取证或安全停止、升级。越权、预算耗尽或不符合幂等契约的派发在执行前被拒绝。 |
-| 历史与权限 | 可追溯原始工具观察、来源、Agent 的假设与修订以及支撑结论的证据。跨任务或案例的越权引用被拒绝，历史保持可读。 |
+| 历史与权限 | 可按 `execution_id` 追溯原始工具观察、来源、Agent 的假设与修订以及支撑结论的证据。越权引用被拒绝，历史保持可读。 |
 | 崩溃与重放 | Dispatcher 崩溃或恢复中断后按已记录的状态先对账，重发沿用原业务绑定并产生新的 Attempt。已核实结果和仍有效的证据可以复用。 |
 
 用可控工具返回验证 Runtime 的权限、预算、持久化和幂等边界。用实际模型调用验收 Agent 的调查闭环。按[故障模型](FAILURE_MODEL.md)和 [Sandbox 契约](SANDBOX_CONTRACT.md)覆盖故障窗口并运行并发与故障恢复测试。记录达到预期终态的恢复成功率、重复副作用次数、工具调用次数及恢复耗时。
 
 ## 11. MVP 与开发路线
 
-MVP 包含可运行的 LangGraph Agent、明确的 Agent State、至少两个只读调查工具、按工具结果动态决策、账本读取和追加、假设和推断更新、证据引用、`UNKNOWN` 处置，以及一个取消订单故障恢复场景。基本权限、预算和停止条件随首条链路验收。
+MVP 包含可运行的 LangGraph Agent、明确的 Agent State、至少两个只读调查工具、按工具结果动态决策、经 Runtime 读取和追加 Result Artifact、假设和推断更新、证据引用、`UNKNOWN` 处置，以及一个取消订单故障恢复场景。基本权限、预算和停止条件随首条链路验收。
 
 | 阶段 | 交付内容 |
 | --- | --- |
 | M0 基础环境 | 已完成。FastAPI 健康端点、PostgreSQL 连通性及测试。 |
-| M1 最小 Agent 垂直切片 | 定义 LangGraph Agent State，运行 LLM Agent Loop 和 Tool Calling。通过 Gateway 注册至少两个只读工具，例如查询已授权的执行事件和探测数据库健康。依据结果选择下一步，通过最小 Ledger API 读取和追加调查内容。 |
+| M1 最小 Agent 垂直切片 | 架构评审通过后，定义 LangGraph Agent State，运行 LLM Agent Loop 和 Tool Calling。通过 Gateway 注册至少两个只读工具，例如查询已授权的执行事件和探测数据库健康。依据结果选择下一步，通过 Runtime 读取 Result 并追加调查 Artifact。 |
 | M2 订单 Sandbox 和可靠执行 | 实现订单操作、Operation、Attempt、Gateway 写派发、Outbox 和幂等执行。 |
 | M3 故障恢复 | 完成 `UNKNOWN` 的权威对账、Checkpoint 恢复、进程崩溃接管与受约束恢复。 |
 | M4 故障注入和工程验证 | 自动化、并发与故障恢复测试，记录恢复成功率、重复副作用、工具调用次数和耗时。 |

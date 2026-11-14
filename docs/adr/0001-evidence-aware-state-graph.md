@@ -1,6 +1,6 @@
-# ADR-0001 证据感知的 Plan Graph 与线性 Result Store
+# ADR-0001 Plan Graph、Agent State 与线性 Result Store
 
-**状态**　采用 v0.1 架构决策，物理 Schema 为草案
+**状态**　采用 v0.1 架构决策，目标物理 Schema 待评审
 
 ## 背景
 
@@ -8,12 +8,13 @@
 
 ## 决策
 
-- Plan Graph 是唯一的任务组织结构。每个版本保存 DAG，边连接本版节点并记录所需主张和用途。发布时校验完整候选图无环，并以当前计划版本为条件提交。
-- Plan Node 声明 `required_state`、`preconditions`、`declared_effects`。Result Store 以 `task_id`、`plan_version_id`、`plan_node_id` 线性关联节点。同一节点可有多条 Result。Result 保存输入输出、状态、证据与 `observed_effects`。按声明与观察缩小复核范围。
+- Plan Graph 表示整个 Task 的计划。每个 Plan Version 是独立 DAG 快照。Agent 根据结果调整计划，Runtime 在发布时校验完整候选图无环，并以当前计划版本为条件提交。
+- Plan Node 保存计划定义、`required_state`、`preconditions` 和 `declared_effects`。每次节点执行以 `execution_id` 标识，产生直接关联 `task_id`、`plan_version_id`、`plan_node_id` 的 Result。同一节点可有多条 Result。计划节点与 Result 之间省去额外执行实体。
+- Result Store 统一保存执行和调查产物。Result Block 归集执行状态、输入输出、`observed_effects`、工具观察、证据和 Agent 判断等 Artifact。Artifact 通过引用追溯来源、关联执行、证据与修订。历史结果经重新验收后按引用复用。
 - Execution Status 使用 `PENDING`、`RUNNING`、`SUCCEEDED`、`FAILED`、`UNKNOWN`、`BLOCKED`。Evidence Validity 按主张与用途独立评估，使用 `VALID`、`STALE`、`REVOKED`、`CONFLICTED`。
 - 写节点跨重规划复用稳定意图。Operation 和 Outbox 同事务登记。每次实际 HTTP 派发使用独立 `attempt_id`，通过执行事件追踪。安全重发保留 `operation_id`、`idempotency_key`、`payload_hash` 与 `dispatch_deadline`。 [Sandbox 接口契约](../SANDBOX_CONTRACT.md)
 - 原始证据及执行事件只追加。观察过期只影响要求当前有效的依赖。撤销或冲突也可能影响历史主张。若缺少独立证据支撑已记录的成功，追加更正当前投影并保留成功事件。MVP 在派发前核验直接依赖与证据，复用通过当前验收的输出。复杂 DAG 失效传播后续实现。
-- PostgreSQL 保存权威的业务状态投影与事件历史，LangGraph Checkpoint 保存编排进度。两者关联任务与计划版本，恢复时以业务记录重新校验检查点引用。
+- Agent State 是从持久化计划、结果和必要历史组织的当次工作上下文，只需把本轮相关计划内容交给模型。PostgreSQL 保存权威的业务状态与历史，LangGraph Checkpoint 保存编排进度。恢复时重新读取业务记录并核验引用。
 
 ## 备选方案
 
