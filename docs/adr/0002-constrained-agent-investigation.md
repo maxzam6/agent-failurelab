@@ -10,10 +10,10 @@
 
 - v0.1 采用受约束的自主调查。每个调查案例给定问题、允许的工具与 Skills、证据验收条件、总时限、步骤及调用上限、token 预算、停止与升级条件。
 - M1 实现实际运行的 LangGraph Agent Loop 和 Tool Calling。Agent State 记录调查上下文和引用。Agent 根据新证据自主选择调查方向、Tool 和 Skill，调整假设、计划及恢复或升级建议。
-- Runtime 通过状态 API 和 Ledger API 提供调查状态、证据、待解问题和历史。Agent 提交带证据引用的分析。语义推理及调查路径选择由 Agent 完成，Runtime 校验并追加记录。
+- Agent 按需通过 Runtime 读取 Plan、Result Artifact 与相关历史，组织当前 Agent State。Agent 选择调查路径并提交带证据引用的假设、推断和结论，Runtime 校验权限、来源和引用后追加到对应 Result。
 - Runtime 在工具派发前强制校验权限、参数及预算，持久记录消费情况。拒绝的提案也消耗决策步数。
 - 默认优先只读取证。可恢复性依赖工具契约和现有授权。无法获得关键证据或预算耗尽时按恢复策略暂停。
-- LangGraph 承载节点、条件路由、调查循环、Checkpoint 和 Interrupt / Resume。调查约束、证据规则与预算由项目维护。恢复时从 Runtime 重新读取权威业务状态。
+- LangGraph 编排节点、LLM 调用、Tool Calling、条件路由和调查循环，提供 Checkpoint 和 Interrupt / Resume。调查约束、证据规则与预算由项目维护。恢复时从 Runtime 重新读取权威业务状态。
 
 ## 备选方案
 

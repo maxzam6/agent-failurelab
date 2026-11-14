@@ -1,94 +1,70 @@
 # PostgreSQL Schema 设计 v0.1
 
-**状态**　迁移草案，待评审。M0 使用 PostgreSQL 17，应用目前只提供健康检查。本文对应 [初始迁移草案](../migrations/0001_initial_schema.sql) 和 [Sandbox 接口契约](SANDBOX_CONTRACT.md)。
+**状态**　目标逻辑模型，物理结构待单独评审。M0 目前只提供健康检查。[初始 Migration](../migrations/0001_initial_schema.sql)是尚未执行的旧设计草案，本文的目标结构尚无对应 DDL。Sandbox 事务语义见 [Sandbox 接口契约](SANDBOX_CONTRACT.md)。
 
-## 1. 数据归属与最小模型
+## 1. 数据归属与目标关系
 
-- `runtime` 保存任务、计划、执行结果、证据、操作意图与 Outbox。Runtime 和 Gateway 使用该边界内的数据库连接执行本地事务。Dispatcher 可以作为同一应用中的后台工作单元。
-- `sandbox` 保存订单和权威操作绑定。Sandbox 经自己的连接写入，Gateway 通过认证的 HTTP 接口取得业务结果。两个 schema 可共用一个 PostgreSQL 数据库，各自拥有事务、数据库角色和数据所有权。跨边界使用业务标识，双方无需跨 schema 外键或共享事务。
-- 迁移由独立所有者执行。实现前须配置独立 Runtime 和 Sandbox 登录角色，只授予各自 schema 的 `USAGE` 和所需表权限。Runtime 的证据、事件、调查条目和关联表按追加路径授权。Sandbox 身份字段应限制为插入和读取，更新权限限于终态和完整凭据字段。服务角色不拥有表，也没有对方的读写权限。迁移撤销 `PUBLIC` 的 schema 权限，具体登录角色和部署授权由环境配置。M0 的 Compose 数据库用户只用于本地引导，不能替代上述服务角色。
+- Runtime 在 PostgreSQL 持久化任务计划、Result Store、Operation、Outbox 和执行事件。Agent 通过 Runtime 读取记录和提交调查产物。Agent State 从所需计划、结果和历史组织工作上下文，LangGraph Checkpoint 保存编排进度。
+- Sandbox 持久化订单和权威操作绑定。Gateway 经认证的 HTTP 接口取得业务结果。Runtime 与 Sandbox 可共用 PostgreSQL 实例，各自管理写入权限和事务。
+- 迁移所有者与服务角色分离。Runtime / Sandbox 的独立登录角色、各自 schema 的 `USAGE` 与所需表级权限仍待配置和验证。历史 Artifact 的追加规则和授权范围须由 Runtime 接口与服务角色落实。M0 的 Compose 数据库账号用于本地引导。
 
 ```mermaid
 flowchart LR
-    T["tasks"] --> P["plan_versions"]
-    P --> N["plan_nodes"]
-    N --> D["plan_node_dependencies"]
-    N --> R["node_runs"]
-    T --> O["operations"]
-    N -.->|"同一任务内的 intent_key"| O
-    O --> B["outbox_messages"]
-    R --> H["execution_events"]
-    O --> H
-    R -->|"证据关联表"| E["evidence_records"]
-    T --> C["investigation_cases"]
-    C --> I["investigation_items"]
-    I -->|"证据关联表"| E
-    B -->|"Dispatcher 经 HTTP"| S["sandbox.operation_bindings"]
-    S -->|"业务事务"| Q["sandbox.orders"]
+    T["Task"] -->|"多版本"| P["Plan Version · DAG 快照"]
+    P -->|"包含"| N["Plan Node"]
+    P --> D["同版本的节点依赖"]
+    N -->|"多次执行直接关联"| R["Result · execution_id"]
+    R -->|"归集"| A["Artifact · 执行与调查产物"]
+    A -.->|"证据或修订引用"| A
+    O["Operation · 稳定业务意图"] -->|"同事务登记"| B["Outbox"]
+    N -.->|"写节点按 intent_key 复用"| O
+    R -.->|"execution_id"| H["执行事件 · attempt_id"]
+    O -.->|"适用时关联 operation_id"| H
+    B -->|"Dispatcher 经 HTTP"| S["Sandbox 操作绑定与凭据"]
+    S -->|"业务事务"| Q["Sandbox 订单"]
 ```
 
-## 2. 表、约束和主要查询
+Artifact 之间的引用用于追溯证据和修订。任务节点之间的依赖由 Plan Graph 表达。
 
-表名按上节 schema 归属。PK 与 UNIQUE 自带索引。表内跨任务关联使用复合 FK，未填写的可选引用可以为空。DDL 中列出了其余索引和字段检查。
+## 2. Result Block、Artifact 与索引需求
 
-| 表 | 主键、外键与唯一约束 | 主要查询和索引 |
-| --- | --- | --- |
-| `runtime.tasks` | PK `task_id`。当前计划以 `(task_id, current_plan_version_id)` 指向同任务计划，可在建任务时为空。 | 按任务 ID 读取并锁定当前计划指针。 |
-| `runtime.plan_versions` | PK `(task_id, plan_version_id)`，FK 至任务，同任务 `version_no` 唯一。 | 按主键取快照，按版本序号取历史。 |
-| `runtime.plan_nodes` | PK `(task_id, plan_version_id, plan_node_id)`，FK 至计划版本。写节点持有 `intent_key`，同版唯一。操作可在调度时登记，节点与操作以同一任务下的 `intent_key` 关联。 | 按版本加载节点，按版本和意图定位重规划后的写节点。 |
-| `runtime.plan_node_dependencies` | PK 为任务、版本、前置节点、后继节点。两端复合 FK 限制在同一计划版本，CHECK 禁止自依赖。 | 主键走下游，反向索引查前置。 |
-| `runtime.node_runs` | PK `node_run_id`，复合 FK 至计划节点，同节点的 `run_no` 唯一。额外的同任务唯一键用于约束证据关联和事件。 | 唯一索引按节点和 `run_no` 读取结果历史或最近一条。 |
-| `runtime.operations` | PK `operation_id`，FK 至任务。同任务 `intent_key` 唯一，Sandbox 实例与账户内 `idempotency_key` 唯一。终态证据 FK 要求同任务且属于该操作。延迟 FK 要求提交时已存在对应的 Outbox。 | 按业务 ID、稳定意图或作用域与 key 读取绑定。 |
-| `runtime.outbox_messages` | PK 同时为 FK `operation_id`，一项操作一条可恢复的派发记录。只有 `LEASED` 可以持有租约。终态消息随操作保留。 | 部分索引分别查到期可领取消息与过期租约。 |
-| `runtime.execution_events` | PK `event_id`，关联任务，可引用同任务的执行结果、操作、调查案例与证据。部分唯一索引限制每个 `attempt_id` 只能有一条派发许可事件。 | 索引支持任务轨迹、节点执行轨迹、操作轨迹、尝试追踪和证据评估。 |
-| `runtime.evidence_records` | PK `evidence_id`，FK 至任务及可选的同任务操作。额外唯一键支持同任务关联和操作终态的证据约束。 | 按证据 ID 或按任务和操作查来源。 |
-| `runtime.node_run_evidence` | PK 为任务、执行结果、证据，两个复合 FK 限制在同任务。 | 取一条结果的全部证据，反向定位使用某条证据的结果。 |
-| `runtime.investigation_cases` | PK `case_id`，FK 至任务及可选的同任务操作。 | 按任务和状态找待处理案例，按操作查恢复上下文。 |
-| `runtime.investigation_items` | PK `item_id`，复合 FK 至同任务调查案例。 | 按案例、时间和 ID 读取调查序列。 |
-| `runtime.investigation_item_evidence` | PK 为任务、调查条目、证据，两个复合 FK 限制在同任务。 | 从条目取证据，也可反查引用。 |
-| `sandbox.orders` | PK 为实例、账户、订单 ID。正整数版本支持业务前提核验。 | 按作用域及订单 ID 锁定或条件更新。 |
-| `sandbox.operation_bindings` | PK 为实例、账户、操作 ID，另对实例、账户、幂等键加 UNIQUE。CHECK 约束三种状态对应的终态字段。目标保留为身份字段，允许记录目标缺失的无副作用终态。 | 按操作 ID 对账，按 key 检查冲突。部分索引定位过期预留及可清理的完整凭据。 |
+Result 是一次 Plan Node 执行的结果记录，直接关联 `task_id`、`plan_version_id`、`plan_node_id`。每轮执行以 `execution_id` 标识，一条 Result 及其所含 Artifact 构成逻辑上的 Result Block。一个 Plan Node 可以有多条 Result。Plan Node 保存计划定义、依赖、`required_state`、`preconditions` 和 `declared_effects`。运行状态和产物归入对应的 Result Block。
 
-状态、标识、版本、时间与作用域使用明确列类型。JSONB 用于计划契约、动态影响、来源载荷、调查策略和事件细节。数据库检查 JSON 的外层形状，领域校验由对应服务执行。Skill 以仓库版本化文件提供，调查条目记录实际版本引用。升级由调查案例和追加事件承载，人工处置可用事件记录决策者、授权依据与范围。实际写入仍要通过 Runtime 授权。
+| Artifact 类型 | 逻辑内容 |
+| --- | --- |
+| Execution Result | 执行状态、输入输出或引用、时间、`observed_effects`。观察到的影响与计划声明分别记录。 |
+| Observation | 工具调用的原始观察，例如超时、响应或日志。由 Gateway 或 Tool Adapter 提供，Runtime 持久化。 |
+| Evidence | 可引用的观察或凭据，带来源、时间、对象以及适用的 Operation 关联。 |
+| Hypothesis / Inference / Conclusion | Agent 生成的假设、基于证据的推断与调查结论，各自带类型和来源标记。 |
+| Other Outputs | 该轮执行产生的其他产物或引用。 |
 
-### 调查账本写入职责
+Artifact 保留稳定引用、来源或产生者、时间和所属执行。Runtime 校验关联范围与证据引用。修订通过追加记录关联旧判断、修订理由及新依据。Agent 判断按其来源展示。外部 Operation 的终态须由匹配的权威凭据支持。逻辑归集允许 Artifact 使用结构化存储或引用原有证据记录，表、列、数据类型和载荷布局均待评审。
 
-`investigation_cases` 与 `investigation_items` 是 Runtime 维护的持久化调查状态。Agent 通过 Ledger API 提交问题、假设、推断、结论建议和证据引用。Runtime 校验格式、权限、Task / Case 归属及引用，生成 ID 和时间戳，并在同一事务保存条目、证据关联与审计事件。工具原始返回及调用事件由 Gateway 捕获，Runtime 自动写入 `evidence_records` 和 `execution_events`。条目的 `observation` 可作为引用原始观察的摘要。Agent 仅经 API 读写账本，修订时追加记录。详见[调查账本](ARCHITECTURE.md#4-evidence--investigation-ledger)。
+| 查询 | 关联与索引需求 |
+| --- | --- |
+| 节点全部执行、最近一次及执行历史 | 以任务、计划版本和节点定位 Result 集合，支持按明确的执行顺序查询。最近一次执行按轮次判断。索引的排序列和并发分配方式待评审。 |
+| 本轮产物及调查过程 | 用 `execution_id` 查 Result 和所属 Artifact，按证据与修订引用追溯原始观察。 |
+| 重规划后查可复用结果 | 按原计划和节点找到候选 Result，结合新前置条件与证据有效性核验。经确认后引用原结果与产物，原记录保留其计划归属。 |
 
-现有草案提供存储位置。以下是待实现约束：
+## 3. 旧 Migration 与目标模型差异
 
-- `investigation_items` 没有专用的提交者、来源类别或修订引用字段。Runtime 从受信调用上下文取得提交者身份，在关联案例的 `execution_events.actor_ref` 记录身份，通过 `details` 保存条目 ID、Agent 来源标记，以及适用的旧条目 ID 与修订原因。条目和事件同事务写入，读取时据此标注 Agent 判断。条目及修订关联由 API 校验，DDL 未强制每个条目存在对应事件，也未对 `details` 中的条目 ID 建立外键。
-- 条目与证据的复合外键保证同一 Task。具体 Case 是否有权使用该证据，仍由 Runtime 按案例及调用方授权校验。
-- **追加写入。** DDL 允许获授权的写入者更新或删除历史。Ledger API 须仅提供历史读取和追加，Runtime 服务角色仅获得历史表及关联表所需的 `SELECT` / `INSERT` 权限。案例当前状态可由 Runtime 更新，状态变化追加事件。
-- **角色隔离。** Migration 创建两个 schema 并撤销 `PUBLIC` 权限。独立的 Runtime / Sandbox 登录角色、表级授权及迁移所有者仍待配置和验证。M0 Compose 数据库账号是开发引导账号。Agent 访问隔离还依赖应用只暴露授权 API 和 Gateway 工具，模型调用面无法取得数据库连接或凭据。
+下表的旧名称仅用于定位 [历史草案](../migrations/0001_initial_schema.sql)。后续单独评审 Migration 时按目标关系调整。
 
-## 3. Plan Graph 和线性 Result Store
-
-Plan Graph 是任务唯一的组织结构。发布新版本时，在一个事务内锁住任务行、核对预期当前版本、写入节点和依赖、校验候选 DAG、更新当前计划指针。数据库约束边的归属和自依赖，Runtime 负责拓扑校验。发布后计划内容作为快照保留。
-
-Plan Node 的 `required_state` 描述执行所需的资源状态或主张，`preconditions` 记录执行前要验证的条件，`declared_effects` 记录可能影响的资源或状态。取消订单节点可声明需要 `ORD-42` 的当前状态和版本，前置条件为账户有权操作且版本匹配，可能影响订单状态及版本。Result 的 `observed_effects` 仅记录观测到的变化，例如 Sandbox 提交凭据证明订单版本从 7 到 8。未知结果应保留未知。空影响列表只表示当前记录没有观测到影响。
-
-`node_runs` 是唯一 Result Store。每条 Result 持有 `task_id`、`plan_version_id`、`plan_node_id`，记录状态、输入输出引用、时间、观察到的影响和证据引用。同一节点可有多条 Result，一条代表一次步骤执行或经过验收的复用记录。一次节点执行可覆盖多次 HTTP Attempt。Runtime 在调度事务内锁定对应的 Plan Node 并串行分配 `run_no`。对账可更新同一执行的当前状态与证据，同时追加事件保留更正历史。读取最近执行后仍须验收状态和证据，才可作为依赖输入。
-
-```sql
-SELECT node_run_id, execution_status, input_ref, output_ref, observed_effects, finished_at
-FROM runtime.node_runs
-WHERE task_id = $1 AND plan_version_id = $2 AND plan_node_id = $3
-ORDER BY run_no DESC
-LIMIT 1;
-```
-
-移除 `LIMIT` 可查看节点的执行历史。以 `task_id` 和 `node_run_id` 查询 `node_run_evidence` 可取得该结果的证据引用。
-
-重规划把有效的旧结果作为新节点的验收输入。需要保存复用时，在新版本下追加线性结果，复用事件记录源结果标识，复制对应证据关联。证据过期、撤销或冲突时，从证据关联定位受影响的 Result，再检查其所在计划的相关依赖。使用声明范围和已观察到的影响筛选待复核资源。证据评估用独立事件记录主张、用途、有效区间与规则版本。有效性和执行状态各自判定。
-
-Agent 在重规划时提出复用已有业务意图。Runtime 核对稳定引用、作用域和已绑定的请求参数，为新意图分配并持久化 `intent_key`。调度与重规划均读取旧绑定。在旧节点改名、替换或移除时，Runtime 仍须保留该意图及待对账操作的关联，直到权威结果明确。真正新增业务意图须有独立授权。数据库唯一约束保护相同标识的并发登记。无法确认意图归属时暂停写入并继续核查。
+| 旧设计 | 目标与后续调整 |
+| --- | --- |
+| `tasks`、`plan_versions`、`plan_nodes`、`plan_node_dependencies` | 保留 Task、版本化 DAG 和节点定义。计划发布仍校验版本归属与无环性。 |
+| `runtime.node_runs`、`node_run_id`、`run_no` | 旧表已经保存步骤执行结果。将这些字段映射到直接关联 Plan Node 的 Result，以 `execution_id` 标识执行，省去独立 NodeRun 概念。评审物理表名、键和排序索引。 |
+| `runtime.investigation_cases`、`runtime.investigation_items`、`runtime.investigation_item_evidence` | 独立 Investigation Ledger 及其 Ledger API 属于旧设计。调查内容与证据关联归入 Result Artifact，取消独立调查存储路径。保留现有人工升级语义，恢复上下文和人工决议如何落地另行评审。 |
+| `runtime.evidence_records`、`runtime.node_run_evidence` | 归入 Result Store 的 Evidence Artifact 及其引用关系。评审证据的结构化布局与引用方式，保留来源和终态校验。 |
+| `runtime.execution_events.node_run_id`、`case_id` 及相关外键、索引和派发检查 | 按目标 Result、`execution_id` 和 Artifact 关系调整旧关联。保留独立的 `attempt_id`，移除对旧调查表的依赖并评审恢复审计引用。 |
+| `runtime.operations.terminal_evidence_id` | 保留同一任务和 Operation 内核验终态证据的约束意图。外键如何指向目标证据记录待评审。 |
+| `runtime.operations`、`runtime.outbox_messages`、`sandbox.orders`、`sandbox.operation_bindings` | 保留业务意图、同事务登记、可靠派发、Sandbox 幂等和权威凭据语义。Result 可关联相关 Operation 和 Attempt，业务去重仍由稳定操作绑定保障。 |
 
 ## 4. Runtime Outbox 与 Dispatcher
 
 | 边界 | 持久化及恢复语义 |
 | --- | --- |
-| T1 登记 | 在 Runtime 的同一事务中校验当前计划和业务授权，写入 `operations`、对应 `outbox_messages` 及登记事件。事件关联发起步骤的 `node_run_id`、授权主体与授权依据引用，供 Dispatcher 重启后复核。登记事务结果不明时，按原 `(task_id, intent_key)` 查询。命中既有操作时核对作用域、key、指纹和截止时间，复用原记录。只有确认尚无绑定才可完成首次登记。 |
+| T1 登记 | 在 Runtime 的同一事务中校验当前计划和业务授权，写入 `operations`、对应 `outbox_messages` 及登记事件。事件关联发起步骤的 `execution_id`、授权主体与授权依据引用，供 Dispatcher 重启后复核。登记事务结果不明时，按原 `(task_id, intent_key)` 查询。命中既有操作时核对作用域、key、指纹和截止时间，复用原记录。只有确认尚无绑定才可完成首次登记。 |
 | T2 领取 | Dispatcher 用短事务领取 `READY` 且已到 `available_at` 的消息。候选查询可用 `FOR UPDATE SKIP LOCKED`，更新为 `LEASED` 并写入每次领取专属的 `lease_token` 和过期时间。过期租约也可通过对应部分索引接管。持有数据库锁的事务在网络调用前结束。 [PostgreSQL SELECT 锁定子句](https://www.postgresql.org/docs/17/sql-select.html) |
 | T3 派发 | 发送前重新验证计划、证据、权限、预算、接纳时限和租约。锁定任务当前计划指针，防止计划发布与派发许可并发通过。以 `LEASED`、当前未过期令牌和 `next_action=DISPATCH` 为条件，将消息切为 `RECONCILE`，Operation 进入 `IN_FLIGHT`，并在同一事务追加含新 `attempt_id` 的 `ATTEMPT_DISPATCHING` 事件。确认事务提交后才发 HTTP。每次写派发从 Operation 读取原 ID、key、指纹、参数及截止时间，关闭 HTTP 隐式重试。 |
 | T4 结果 | 在 Runtime 的同一事务内核验当前租约和权威凭据，记录证据、操作状态、Result、事件和消息处置。已核实终态设为 `DONE`。超时或无终态凭据时记录观察，按预算回到 `READY/RECONCILE`，需要人工或条件不足时置 `PAUSED`。失去租约的响应可作为证据追加，当前状态由现任执行者或恢复流程重新验收。后续查询超时不覆盖既有终态，已知终态被撤销后只恢复对账。 |
@@ -97,7 +73,7 @@ Agent 在重规划时提出复用已有业务意图。Runtime 核对稳定引用
 
 租约令牌防止旧 Dispatcher 更新本地队列和结果投影。崩溃或线程停顿仍可能发生在持久化许可与 HTTP 发送之间。已释放的许可应视为可能发出的请求，计划变更后继续对账。Sandbox 的幂等绑定与截止时间限制外部重复效果。每次发送具有独立 `attempt_id`，同一消息可被多次领取。消息状态表示派发工作进度，Operation 状态表示当前业务结论。运行中变更操作结论与消息处置须使用同一事务，防止已确认终态仍留有可发送消息。
 
-派发事件同时关联本次执行的 `node_run_id` 和 `operation_id`。结果写回通过该事件定位原执行记录。跨版本恢复时，由当前计划按 `intent_key` 关联既有操作，经重新验收后为新节点记录复用结果。若结果落账的事务响应丢失，先重读消息状态、操作结论和已有事件，再决定是否补记。单个事件序列的 `event_id` 用于排序和追踪。跨事务恢复以持久状态及显式关联为准。
+目标模型中的派发事件关联 `attempt_id`、发起执行的 `execution_id` 及适用的 `operation_id`。一次执行可包含多个工具调用，一个 Operation 也可有多次 Attempt。Outbox 承载业务意图的可靠派发，Attempt 通过执行事件追踪。结果写回由执行引用定位原 Result。跨版本恢复仍按 `intent_key` 核验既有 Operation，并可引用通过重新验收的结果。若结果落账的事务响应丢失，先重读消息状态、操作结论和已有事件，再决定是否补记。单个事件序列的 `event_id` 用于排序和追踪。跨事务恢复以持久状态及显式关联为准。
 
 ## 5. Sandbox 事务和可配置参数
 
@@ -118,6 +94,8 @@ Agent 在重规划时提出复用已有业务意图。Runtime 核对稳定引用
 
 | 问题 | 是否阻碍 MVP |
 | --- | --- |
+| Result / Artifact 的物理表结构、执行轮次排序、跨版本复用及证据引用约束 | **待单独评审。** 在实现持久化前确定。 |
+| Agent State 的加载边界、Checkpoint 与持久记录的对齐、恢复决议的存放位置 | **待确认。** 保留所需关联与恢复语义，按实际恢复用例评审。 |
 | 如何确认重规划中的节点仍代表同一业务意图 | **阻碍自动写入。** MVP 须实现稳定意图引用与复用校验。取消订单可先从已有绑定或人工确认的独立意图入手。 |
 | 到期预留何时封闭 | **阻碍到期后自动收敛。** MVP 可先使用 Sandbox 内的周期扫描，复用预留行锁。未接纳的过期操作按契约可保留未知。 |
 | Sandbox 订单业务状态与取消规则 | **需要最小约定。** 草案采用 `OPEN → CANCELED` 和版本比较，其余状态可随场景扩展。 |
@@ -127,4 +105,4 @@ Agent 在重规划时提出复用已有业务意图。Runtime 核对稳定引用
 
 首条链路的验收重点包括 Operation 与 Outbox 登记中断、领取后崩溃、派发许可提交后崩溃、提交后响应丢失、旧租约迟到写回、重规划时保留原意图、同 key 异参数冲突，以及过期封闭与业务执行争抢同一行锁。测试需同时断言业务效果数量、凭据及 Runtime 的结果记录。
 
-DDL 约束覆盖作用域、引用、唯一性、Operation 与 Outbox 成对提交及状态字段形状。发布 DAG、稳定意图分配、追加写入、Dispatcher 事务、状态迁移与 Sandbox 锁协议须由服务实现并以并发及崩溃测试验证。Schema 草案未执行。
+旧 DDL 仍记录原有作用域、引用、唯一性、Operation 与 Outbox 成对提交及状态字段约束。目标模型须在后续 Schema 评审中明确对应约束。发布 DAG、稳定意图分配、追加写入、Dispatcher 事务、状态迁移与 Sandbox 锁协议仍需实现，并以并发及崩溃测试验证。
