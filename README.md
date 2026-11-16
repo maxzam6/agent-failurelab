@@ -64,12 +64,15 @@ uv run ty check
 uv run pytest
 ```
 
-默认测试使用模拟数据库会话。要包含 PostgreSQL 集成测试，先启动 Compose 数据库，再将 `TEST_DATABASE_URL` 设为开发数据库连接。集成测试只执行 `SELECT 1`。
+Runtime 集成测试读取 `RUNTIME_TEST_DATABASE_URL`。请使用独立的本地 PostgreSQL 17 测试实例，地址为 `localhost` 或 `127.0.0.1`，入口库名以 `_test` 结尾，账号具有 `CREATEDB` 权限。启动命令见[迁移运行说明](migrations/README.md)。未配置该变量时，Runtime 集成测试会跳过。
+
+每次测试创建一个独立的 `af_test_<随机ID>` 数据库，执行两次 `alembic upgrade head` 和一次 `alembic check`，并保留该数据库供复查。`TEST_DATABASE_URL` 单独供 M0 健康检查集成用例使用，可设为同一独立测试实例的入口库。
 
 ```powershell
-$env:TEST_DATABASE_URL = 'postgresql+psycopg://agentlab:dev_only_password@127.0.0.1:5432/agent_failurelab'
+$env:RUNTIME_TEST_DATABASE_URL = 'postgresql+psycopg://agentlab:dev_only_password@127.0.0.1:55439/agent_failurelab_test'
+$env:TEST_DATABASE_URL = $env:RUNTIME_TEST_DATABASE_URL
 uv run pytest
-Remove-Item Env:TEST_DATABASE_URL
+Remove-Item Env:RUNTIME_TEST_DATABASE_URL, Env:TEST_DATABASE_URL
 ```
 
 ## M1 脚手架边界

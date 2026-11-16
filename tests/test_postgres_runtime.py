@@ -16,6 +16,7 @@ from sqlalchemy.orm import Mapper, Session, sessionmaker
 from runtime.database import DatabaseSettings, create_database
 from runtime.models import (
     Base,
+    DependencyRow,
     LedgerRow,
     PlanRow,
     ResultRow,
@@ -150,7 +151,7 @@ async def test_schema_and_migration(
         assert len(tables) == 8
         assert (
             conn.scalar(text("SELECT version_num FROM alembic_version"))
-            == "0001_runtime"
+            == "0002_draft_dependency_delete"
         )
     contract: ResultStore = runtime
     assert contract is runtime
@@ -811,3 +812,168 @@ async def test_completion_handles_database_clock_rollback(
         completion=Completion(execution_status="SUCCEEDED", end_reason="COMPLETED"),
     )
     assert result.completed_at == result.started_at
+
+
+async def add_test_edge(
+    runtime: PostgresRuntime, plan: UUID, action: UUID
+) -> dict[str, UUID]:
+    predecessor = uuid4()
+    await runtime.initialize_action(
+        action=ActionDefinition(
+            action_node_id=predecessor,
+            plan_version_id=plan,
+            action_type="READ",
+            goal="g",
+            description="d",
+            required_state={},
+            preconditions=[],
+            declared_effects={},
+        )
+    )
+    edge = {
+        "plan_version_id": plan,
+        "action_node_id": action,
+        "depends_on_id": predecessor,
+    }
+    await runtime.add_dependency(**edge)
+    return edge
+
+
+async def test_draft_dependency_can_be_removed_and_readded(
+    database: Database, runtime: PostgresRuntime
+) -> None:
+    _, plan, action = await setup_action(runtime, publish=False)
+    _, other_plan, other_action = await setup_action(runtime, publish=False)
+    edge = await add_test_edge(runtime, plan, action)
+    other_edge = await add_test_edge(runtime, other_plan, other_action)
+    stranger = PostgresRuntime(database[1], actor_id="another-owner")
+    with pytest.raises(PermissionError):
+        await stranger.remove_dependency(**edge)
+    assert await runtime.remove_dependency(**edge)
+    assert not await runtime.remove_dependency(**edge)
+    await runtime.add_dependency(**edge)
+    with database[1]() as session:
+        assert session.get(DependencyRow, edge) is not None
+        assert session.get(DependencyRow, other_edge) is not None
+
+
+@pytest.mark.parametrize("superseded", [False, True], ids=["active", "superseded"])
+async def test_published_dependencies_cannot_be_removed(
+    database: Database, runtime: PostgresRuntime, superseded: bool
+) -> None:
+    task, plan, action = await setup_action(runtime, publish=False)
+    edge = await add_test_edge(runtime, plan, action)
+    await runtime.publish_plan(plan_version_id=plan)
+    if superseded:
+        await runtime.publish_plan(
+            plan_version_id=await runtime.create_plan(task_id=task)
+        )
+
+    with pytest.raises(InvalidTransition, match="published dependencies immutable"):
+        await runtime.remove_dependency(**edge)
+    with (
+        pytest.raises(IntegrityError, match="published dependencies immutable"),
+        database[0].begin() as conn,
+    ):
+        conn.execute(
+            text(
+                "DELETE FROM runtime.action_node_dependencies WHERE plan_version_id=:plan_version_id "
+                "AND action_node_id=:action_node_id AND depends_on_id=:depends_on_id"
+            ),
+            edge,
+        )
+    with database[1]() as session:
+        assert session.get(DependencyRow, edge) is not None
+
+
+async def test_direct_dependency_delete_waits_for_publication(
+    database: Database, runtime: PostgresRuntime
+) -> None:
+    _, plan, action = await setup_action(runtime, publish=False)
+    edge = await add_test_edge(runtime, plan, action)
+    with database[0].begin() as publisher:
+        publisher.execute(
+            text(
+                "UPDATE runtime.plan_versions SET status='ACTIVE' WHERE plan_version_id=:id"
+            ),
+            {"id": plan},
+        )
+        with pytest.raises(DBAPIError) as failure, database[0].begin() as editor:
+            editor.execute(text("SET LOCAL lock_timeout = '200ms'"))
+            editor.execute(
+                text(
+                    "DELETE FROM runtime.action_node_dependencies WHERE plan_version_id=:plan_version_id "
+                    "AND action_node_id=:action_node_id AND depends_on_id=:depends_on_id"
+                ),
+                edge,
+            )
+        assert getattr(failure.value.orig, "sqlstate", None) == "55P03"
+    with database[1]() as session:
+        assert session.get(DependencyRow, edge) is not None
+
+
+async def test_lost_start_response_recovers_existing_execution(
+    database: Database, runtime: PostgresRuntime
+) -> None:
+    task, _, action = await setup_action(runtime)
+    # Retain the dropped response only in the test harness to exercise stale writes.
+    lost = await runtime.start_execution(task_id=task, action_node_id=action)
+    context = await runtime.read_context(task_id=task, action_node_id=action)
+    (result,) = context.result_blocks
+    assert result.execution_id == lost.execution_id
+    assert "writer_token" not in context.model_dump_json()
+    assert str(lost.writer_token) not in context.model_dump_json()
+    with pytest.raises(ActionWriterConflict):
+        await runtime.start_execution(task_id=task, action_node_id=action)
+    with pytest.raises(ActionWriterConflict):
+        await runtime.resume_execution(task_id=task, execution_id=result.execution_id)
+
+    expire(database, action)
+    recovered = await runtime.resume_execution(
+        task_id=task, execution_id=result.execution_id
+    )
+    assert recovered.execution_id == result.execution_id
+    assert recovered.lease_generation == lost.lease_generation + 1
+    assert recovered.writer_token != lost.writer_token
+    with pytest.raises(ActionWriterConflict):
+        await runtime.update_ledger(update=update_for(lost), lease=lost)
+    assert (
+        await runtime.update_ledger(update=update_for(recovered), lease=recovered)
+    ).revision == 1
+    assert (
+        await runtime.read_context(task_id=task, action_node_id=action)
+    ).result_blocks == [result]
+
+
+async def test_lost_takeover_response_requires_lease_expiry(
+    database: Database, runtime: PostgresRuntime
+) -> None:
+    task, _, action = await setup_action(runtime)
+    original = await runtime.start_execution(task_id=task, action_node_id=action)
+    expire(database, action)
+    lost = await runtime.resume_execution(
+        task_id=task, execution_id=original.execution_id
+    )
+    with pytest.raises(ActionWriterConflict):
+        await runtime.resume_execution(task_id=task, execution_id=original.execution_id)
+
+    expire(database, action)
+    recovered = await runtime.resume_execution(
+        task_id=task, execution_id=original.execution_id
+    )
+    assert (
+        recovered.lease_generation
+        == lost.lease_generation + 1
+        == original.lease_generation + 2
+    )
+    assert len({original.writer_token, lost.writer_token, recovered.writer_token}) == 3
+    for stale in (original, lost):
+        with pytest.raises(ActionWriterConflict):
+            await runtime.update_ledger(update=update_for(stale), lease=stale)
+    assert (
+        await runtime.update_ledger(update=update_for(recovered), lease=recovered)
+    ).revision == 1
+    context = await runtime.read_context(task_id=task, action_node_id=action)
+    assert [result.execution_id for result in context.result_blocks] == [
+        original.execution_id
+    ]

@@ -85,3 +85,9 @@ sequenceDiagram
 - Checkpoint 落后于 Artifact 时，以 Runtime 完成记录为依据跳过已确认步骤。结果不明先核实，M1 未确认的只读调用可按预算重采集；不得由此推出外部 Operation 失败。
 
 M1 只允许 READ_ONLY；本文的外部写操作、Outbox 和故障注入场景属于后续阶段。以上为数据库层及后续编排验收规则，Task 009 已实现并测试数据库 OCC、update_id 幂等、租约 fencing 与执行接管；Checkpoint 编排恢复仍待实现。
+
+### M1 租约响应丢失
+
+- `start_execution()` 已提交但响应丢失时，用 `read_context()` 找到本次已创建的未结束 `execution_id`。对已有未结束执行再次调用 `start_execution()` 会被拒绝。等待已授予的租约过期，再调用 `resume_execution()` 接管同一执行。
+- `resume_execution()` 已提交但响应丢失时，保留原 `execution_id`，等待此次新授予的租约过期再接管。租约仍有效时，再次接管会被拒绝。
+- 每次接管都递增 generation、替换 token，并拒绝旧租约的后续写入。恢复会复用原 ResultBlock。普通上下文只用于查询执行标识，writer token 只通过授予租约的调用返回。响应丢失后无法立即取回 token，必须等待租约过期。

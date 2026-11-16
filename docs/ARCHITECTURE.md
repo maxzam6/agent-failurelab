@@ -94,7 +94,7 @@ Ledger 是当前完整调查工作表，包含稳定 item_id 的问题、状态�
 
 ### 行动状态与执行状态
 
-ActionStatus 独立表示行动当前投影：READY、RUNNING、PAUSED、SUCCEEDED、FAILED、UNKNOWN、BLOCKED。ExecutionStatus 表示单轮结果：RUNNING、SUCCEEDED、FAILED、UNKNOWN。结束原因 end_reason 使用 YIELDED / COMPLETED，主动让出投影为 PAUSED，恢复创建新轮次。数据库层验收调用来自可信 Runtime 入口，语义成功条件仍由后续 Agent / 工具契约判定，不能由网络超时推断业务失败。
+ActionStatus 独立表示行动当前投影：READY、RUNNING、PAUSED、SUCCEEDED、FAILED、UNKNOWN、BLOCKED。ExecutionStatus 表示单轮结果：RUNNING、SUCCEEDED、FAILED、UNKNOWN。结束原因 end_reason 使用 YIELDED / COMPLETED，主动让出投影为 PAUSED，恢复创建新轮次。`accept_result()` 委托给 `finish_execution()`。在有效租约下，它记录调用方提供的执行结果、更新行动快照并释放写入权。证据充分性、Agent 判断正确性及外部业务目标是否达成，仍需后续语义验收。数据库事务成功只表示结果已落账。
 
 结束的 ResultBlock 不可覆盖；更正判断通过后续执行与追加 Artifact 保留历史。快照取最新 execution_no 对应的记录，可重建；旧令牌与旧轮次不能覆盖较新结果。M1 尚不实现通用依赖失效传播。
 
@@ -129,7 +129,7 @@ ActionStatus 独立表示行动当前投影：READY、RUNNING、PAUSED、SUCCEED
 
 ### 版本与增量恢复
 
-- **计划版本**标识任务的一份 DAG 快照。新版本保存本版节点和边。Runtime 在完整候选图上拓扑校验，再以 Task 行锁协调 ACTIVE 版本原子发布。Task 不保存 current_plan_version_id，ACTIVE 版本通过部分唯一约束查询。发布后的定义不可修改。有效的旧结果经重新验收后可按引用复用，保留原执行的归属和产物。
+- **计划版本**标识任务的一份 DAG 快照。新版本保存本版节点和边。Runtime 在完整候选图上拓扑校验，再以 Task 行锁协调 ACTIVE 版本原子发布。Task 不保存 current_plan_version_id，ACTIVE 版本通过部分唯一约束查询。DRAFT 可以新增或删除依赖，发布后 ACTIVE 和 SUPERSEDED 的定义不可修改。有效的旧结果经重新验收后可按引用复用，保留原执行的归属和产物。
 - **重规划**为同一业务意图保留 `intent_key`，复用已经登记的 Operation 和 Outbox。仍未知的旧写操作继续对账。编排层可以循环选择下一步，每个已发布计划仍通过 DAG 校验。
 
 参见 [ADR-0001](adr/0001-evidence-aware-state-graph.md)。

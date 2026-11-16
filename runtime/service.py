@@ -243,6 +243,26 @@ class PostgresRuntime:
 
         await self._run(work)
 
+    async def remove_dependency(
+        self, *, plan_version_id: UUID, action_node_id: UUID, depends_on_id: UUID
+    ) -> bool:
+        """Delete a draft edge. Return False if the edge is already absent."""
+
+        def work(session: Session) -> bool:
+            plan = PlanRepository(session).get(plan_version_id, lock=True)
+            self._task(session, plan.task_id)
+            if plan.status != "DRAFT":
+                raise InvalidTransition("published dependencies immutable")
+            edge = session.get(
+                DependencyRow, (plan_version_id, action_node_id, depends_on_id)
+            )
+            if edge is None:
+                return False
+            session.delete(edge)
+            return True
+
+        return await self._run(work)
+
     async def publish_plan(self, *, plan_version_id: UUID) -> None:
         def work(session: Session) -> None:
             target = PlanRepository(session).get(plan_version_id)
@@ -519,7 +539,11 @@ class PostgresRuntime:
     async def accept_result(
         self, *, lease: WriterLease, completion: Completion
     ) -> ResultBlock:
-        """M1 在结束事务统一验收；不接受任意调用者覆盖历史 ResultBlock。"""
+        """Persist the supplied completion, update the snapshot and release the lease.
+
+        This is the finish_execution transaction. It does not verify evidence
+        sufficiency, the Agent's reasoning, or the external business outcome.
+        """
         return await self.finish_execution(lease=lease, completion=completion)
 
     async def rebuild_snapshot(
