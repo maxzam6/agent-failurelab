@@ -15,7 +15,13 @@
 - Execution Status 使用 `PENDING`、`RUNNING`、`SUCCEEDED`、`FAILED`、`UNKNOWN`、`BLOCKED`。Evidence Validity 按主张与用途独立评估，使用 `VALID`、`STALE`、`REVOKED`、`CONFLICTED`。
 - 写节点跨重规划复用稳定意图。Operation 和 Outbox 同事务登记。每次实际 HTTP 派发使用独立 `attempt_id`，通过执行事件追踪。安全重发保留 `operation_id`、`idempotency_key`、`payload_hash` 与 `dispatch_deadline`。 [Sandbox 接口契约](../SANDBOX_CONTRACT.md)
 - 原始证据及执行事件只追加。观察过期只影响要求当前有效的依赖。撤销或冲突也可能影响历史主张。若缺少独立证据支撑已记录的成功，追加更正当前投影并保留成功事件。MVP 在派发前核验直接依赖与证据，复用通过当前验收的输出。复杂 DAG 失效传播后续实现。
-- Agent State 是从 PlanGraph、ActionNode 快照、ResultBlock 和必要历史组织的当次工作上下文，只需把本轮相关计划内容交给模型。PostgreSQL 保存权威的业务状态与历史，LangGraph Checkpoint 保存编排进度。恢复时重新读取业务记录并核验引用。
+- Agent State 是从 PlanGraph、ActionNode 快照、最新 Ledger、ResultBlock 和必要历史组织的当次工作上下文，只需把本轮相关计划内容交给模型。PostgreSQL 保存权威的业务状态与历史，LangGraph Checkpoint 保存编排进度。恢复时重新读取业务记录并核验引用。
+
+## Task 008 对齐
+
+每个 ActionNode 初始化唯一 Ledger，跨执行轮次复用。Agent 管理当前调查项与发现，Runtime 以 expected_revision 执行 OCC，原子更新完整快照并追加 Diff / Revision、身份、时间和 Artifact 引用。冲突由 Agent 重读后决定合并，Runtime 不做语义合并。该行动工作表取代旧案例级独立 Investigation 存储设计；ResultBlock / Artifact 仍保存每轮执行及追加产物。
+
+同一行动只允许一个有效写入执行者，不同行动可以并行。M1 仅允许读取 PostgreSQL 业务数据的只读工具，Gateway 捕获返回和异常交 Runtime 保存。主动让出后新建 execution_id / ResultBlock；崩溃恢复沿用原执行并核验已完成步骤。两者都重读最新 Ledger 和必要 Diff，Checkpoint 不替代 Runtime 记录。详细生命周期与尚未实现的约束见[架构文档](../ARCHITECTURE.md)。
 
 ## 备选方案
 

@@ -12,7 +12,7 @@
 - 案例保存任务、节点及操作标识、计划版本、当前状态、证据与冲突、已尝试动作、剩余预算、拟议处置和需要人工决定的问题。受影响操作结果继续按证据记录，可保持 `UNKNOWN`。
 - 追加记录 `manual_resolution`，包含决策人、角色及授权范围、时间、依据、理由、动作、约束、适用操作和有效期。允许提供新证据、批准具体合规动作、延期或结束任务。批准约束在受审查的计划及参数上，可过期或被后续决议替代。用于触发写入时，关联稳定操作标识和消费记录，重复提交可读回原处置。
 - `recovery_case` 与 `manual_resolution` 描述升级和处置记录的逻辑用途。通过 Task、相关 Result、证据和 Operation 追溯依据。物理存储随目标 Schema 一并评审。 [Schema 设计](../SCHEMA_DESIGN.md)
-- 暂定在人工记录入库后，通过 LangGraph interrupt/resume 恢复原线程。恢复入口读取最新计划、操作状态、证据有效性、权限和预算。授权失效时保留阻塞。预算耗尽的案例需要按权限明确追加预算或结束，保留原消费记录。对已触发动作先对账，再决定下一步。 [LangGraph Interrupts](https://docs.langchain.com/oss/python/langgraph/interrupts)
+- 暂定在人工记录入库后，通过 LangGraph interrupt/resume 恢复原线程。主动让出后恢复新建 execution_id / ResultBlock 并复用 Ledger；崩溃接管沿用原 execution_id。恢复入口重读最新 Ledger、比较 Revision 并读取必要 Diff，再读取最新计划、操作状态、证据有效性、权限和预算。授权失效时保留阻塞。预算耗尽的案例需要按权限明确追加预算或结束，保留原消费记录。对已触发动作先对账，再决定下一步。 [LangGraph Interrupts](https://docs.langchain.com/oss/python/langgraph/interrupts)
 
 ## 备选方案
 

@@ -1,10 +1,10 @@
 # PostgreSQL Schema 设计 v0.1
 
-**状态**　目标逻辑模型，物理结构待单独评审。M0 目前只提供健康检查。[初始 Migration](../migrations/0001_initial_schema.sql)是尚未执行的旧设计草案，本文的目标结构尚无对应 DDL。Sandbox 事务语义见 [Sandbox 接口契约](SANDBOX_CONTRACT.md)。
+**状态**　目标逻辑模型，物理结构待单独评审。M0 目前只提供健康检查。[初始 Migration](../migrations/archive/0001_initial_schema.sql.txt)是已归档、不可用于当前架构执行的历史草案，本文的目标结构尚无对应 DDL。Sandbox 事务语义见 [Sandbox 接口契约](SANDBOX_CONTRACT.md)。
 
 ## 1. 数据归属与目标关系
 
-- Runtime 在 PostgreSQL 持久化任务计划、Result Store、Operation、Outbox 和执行事件。Agent 通过 Runtime 读取记录和提交调查产物。Agent State 从所需计划、结果和历史组织工作上下文，LangGraph Checkpoint 保存编排进度。
+- Runtime 在 PostgreSQL 持久化任务计划、ActionNode Ledger 与 Revision、Result Store、Operation、Outbox 和执行事件。Agent 通过 Runtime 读取记录和提交调查产物。Agent State 从所需计划、结果和历史组织工作上下文，LangGraph Checkpoint 保存编排进度。
 - Sandbox 持久化订单和权威操作绑定。Gateway 经认证的 HTTP 接口取得业务结果。Runtime 与 Sandbox 可共用 PostgreSQL 实例，各自管理写入权限和事务。
 - 迁移所有者与服务角色分离。Runtime / Sandbox 的独立登录角色、各自 schema 的 `USAGE` 与所需表级权限仍待配置和验证。历史 Artifact 的追加规则和授权范围须由 Runtime 接口与服务角色落实。M0 的 Compose 数据库账号用于本地引导。
 
@@ -12,6 +12,9 @@
 flowchart LR
     T["Task"] -->|"多版本"| P["Plan Version · DAG 快照"]
     P -->|"包含"| N["ActionNode · 定义与状态快照"]
+    N -->|"一对一，跨执行复用"| L["ActionLedger · snapshot / revision"]
+    L -->|"一对多追加"| V["LedgerRevision · Diff"]
+    L -.->|"调查结果引用"| A
     P --> D["同版本的节点依赖"]
     N -->|"多次执行直接关联"| R["ResultBlock · execution_id"]
     R -->|"验收后条件物化；保留来源 execution_id"| N
@@ -58,21 +61,31 @@ ResultBlock 包含 `result_block_id`、`execution_id`、任务 / 版本 / 行动
 
 查询索引需覆盖 `(task_id, plan_version_id, action_node_id)` 的执行历史、执行排序和 `execution_id` 唯一定位；快照来源引用须保证同一行动归属。排序规则、索引列、快照一致性约束和重建算法均未实现，也未写入旧 Migration。
 
+### Ledger 的目标存储与最小约束
+
+每个 ActionNode 以 ledger_id 唯一关联 ActionLedger，创建时原子初始化 revision=0 的空工作表。ActionLedger 包含行动 / Task 归属、当前完整 LedgerItem 快照、revision、更新时间；LedgerItem 保存稳定 item_id、问题、状态、当前发现与 Artifact 引用。状态枚举随首个场景确认。优先 JSONB 保存 items 与 Diff，不单独拆 LedgerItem 表。
+
+LedgerRevision 追加保存 ledger_id、base_revision、新 revision、关联 execution_id、Diff、可信修改者、证据引用与时间。目标约束包括一行动一账本、(ledger_id, revision) 唯一、版本连续、同 Task / ActionNode 引用有效；当前 Pydantic 只验证字段形状和严格整数版本范围，尚无数据库保证。OCC 成功更新必须将完整快照与 Revision 在同一事务提交，冲突不写入任何部分记录。完整候选快照与 Diff 必须一致，Diff 格式、删除项历史保留及重复请求识别待正式 Schema 评审。
+
+行动初始化校验创建权限，执行开始与接管取得唯一写入权；同一 ActionNode 的执行中写接口须校验有效执行者，账本版本校验不能替代执行者互斥。主动让出结束原轮次，恢复建新 ResultBlock；崩溃接管保留原 execution_id。Artifact 按 Task、ActionNode、execution_id 查询，追加保存，Ledger 引用不复制原始证据。Checkpoint 只记录编排与所见版本，恢复重读 Runtime 的当前账本和历史。
+
+M1 正式 Migration 的路径见 [迁移说明](../migrations/README.md)：先评审上述最小约束、执行者接管和 Result / Artifact 结构，再建立正式迁移及 PostgreSQL 测试。archive 内容不可作为待执行 Migration。M2 Operation / Outbox 与 Sandbox 写事务在下节保留契约，不要求 M1 实现。
+
 ## 3. 旧 Migration 与目标模型差异
 
-下表的旧名称仅用于定位 [历史草案](../migrations/0001_initial_schema.sql)。后续单独评审 Migration 时按目标关系调整。
+下表的旧名称仅用于定位 [历史草案](../migrations/archive/0001_initial_schema.sql.txt)。后续单独评审 Migration 时按目标关系调整。
 
 | 旧设计 | 目标与后续调整 |
 | --- | --- |
 | `tasks`、`plan_versions`、`plan_nodes`、`plan_node_dependencies` | 保留 Task 与版本化 DAG，目标节点及依赖命名为 `action_nodes`、`action_node_dependencies`，关联键为 `action_node_id`；新增目标快照语义。计划发布仍校验版本归属与无环性。旧名称不代表目标架构。 |
 | `runtime.node_runs`、`node_run_id`、`run_no` | 旧表已经保存步骤执行结果。将这些字段映射到直接关联 ActionNode 的 Result，以 `execution_id` 标识执行，省去独立 NodeRun 概念。评审物理表名、键和排序索引。 |
-| `runtime.investigation_cases`、`runtime.investigation_items`、`runtime.investigation_item_evidence` | 独立 Investigation Ledger 及其 Ledger API 属于旧设计。调查内容与证据关联归入 Result Artifact，取消独立调查存储路径。保留现有人工升级语义，恢复上下文和人工决议如何落地另行评审。 |
+| `runtime.investigation_cases`、`runtime.investigation_items`、`runtime.investigation_item_evidence` | 独立 Investigation Ledger 及其 Ledger API 属于旧设计。旧案例级存储不沿用；每个 ActionNode 的当前调查工作表归入 ActionLedger，Diff 归入 LedgerRevision，执行产物和证据归入 Artifact。保留现有人工升级语义，恢复上下文和人工决议如何落地另行评审。 |
 | `runtime.evidence_records`、`runtime.node_run_evidence` | 归入 Result Store 的 Evidence Artifact 及其引用关系。评审证据的结构化布局与引用方式，保留来源和终态校验。 |
 | `runtime.execution_events.node_run_id`、`case_id` 及相关外键、索引和派发检查 | 按目标 Result、`execution_id` 和 Artifact 关系调整旧关联。保留独立的 `attempt_id`，移除对旧调查表的依赖并评审恢复审计引用。 |
 | `runtime.operations.terminal_evidence_id` | 保留同一任务和 Operation 内核验终态证据的约束意图。外键如何指向目标证据记录待评审。 |
 | `runtime.operations`、`runtime.outbox_messages`、`sandbox.orders`、`sandbox.operation_bindings` | 保留业务意图、同事务登记、可靠派发、Sandbox 幂等和权威凭据语义。Result 可关联相关 Operation 和 Attempt，业务去重仍由稳定操作绑定保障。 |
 
-## 4. Runtime Outbox 与 Dispatcher
+## 4. Runtime Outbox 与 Dispatcher（M2 及后续）
 
 | 边界 | 持久化及恢复语义 |
 | --- | --- |
@@ -87,7 +100,7 @@ ResultBlock 包含 `result_block_id`、`execution_id`、任务 / 版本 / 行动
 
 目标模型中的派发事件关联 `attempt_id`、发起执行的 `execution_id` 及适用的 `operation_id`。一次 ActionNode 执行可包含多个工具调用及多个 Operation Attempt，一个 Operation 也可有多次 Attempt。execution_id 与 attempt_id 不混用。Outbox 承载业务意图的可靠派发，Attempt 通过执行事件追踪。结果写回由执行引用定位原 Result。跨版本恢复仍按 `intent_key` 核验既有 Operation，并可引用通过重新验收的结果。若结果落账的事务响应丢失，先重读消息状态、操作结论和已有事件，再决定是否补记。单个事件序列的 `event_id` 用于排序和追踪。跨事务恢复以持久状态及显式关联为准。
 
-## 5. Sandbox 事务和可配置参数
+## 5. Sandbox 写事务和可配置参数（M2 及后续）
 
 1. **接纳。** 从可信身份得到实例和账户，校验请求字段及 RFC 8785 指纹。事务内竞争唯一绑定，核对 ID、key、指纹及截止时间。相同绑定复用，冲突拒绝。新绑定在唯一性竞争结束后复查接纳窗，满足时持久化为 `RESERVED`。Sandbox 从已校验的当前请求获得执行参数。崩溃后由匹配的 Gateway 重发补齐参数，内部扫描只封闭过期预留。
 2. **执行或封闭。** 业务事务与到期封闭都锁定同一预留行。获得锁后重读状态，用数据库当前时钟复查截止时间。业务事务以条件更新或订单行锁检查前提，在同一事务提交订单变更、`COMMITTED` 和终态凭据。到期封闭在锁内确认未有提交后写 `CLOSED_NO_EFFECT`。原绑定和精简凭据按实验实例生命周期保留。
@@ -107,7 +120,7 @@ ResultBlock 包含 `result_block_id`、`execution_id`、任务 / 版本 / 行动
 | 问题 | 是否阻碍 MVP |
 | --- | --- |
 | ActionNode 快照事务与迟到结果规则、ResultBlock / Artifact 物理结构、执行轮次排序、跨版本复用及证据引用约束 | **待单独评审。** 在实现持久化前确定。 |
-| Agent State 的加载边界、Checkpoint 与持久记录的对齐、恢复决议的存放位置 | **待确认。** 保留所需关联与恢复语义，按实际恢复用例评审。 |
+| Ledger Diff 编码与重复提交识别、执行者失效判定、Checkpoint 重放与持久记录对齐 | **待确认。** 保留所需关联与恢复语义，按实际恢复用例评审。 |
 | 如何确认重规划中的节点仍代表同一业务意图 | **阻碍自动写入。** MVP 须实现稳定意图引用与复用校验。取消订单可先从已有绑定或人工确认的独立意图入手。 |
 | 到期预留何时封闭 | **阻碍到期后自动收敛。** MVP 可先使用 Sandbox 内的周期扫描，复用预留行锁。未接纳的过期操作按契约可保留未知。 |
 | Sandbox 订单业务状态与取消规则 | **需要最小约定。** 草案采用 `OPEN → CANCELED` 和版本比较，其余状态可随场景扩展。 |
@@ -115,6 +128,6 @@ ResultBlock 包含 `result_block_id`、`execution_id`、任务 / 版本 / 行动
 | 锁等待、租约、接纳窗口与调查预算的具体值 | **不阻碍起步。** 使用可配置默认值，以故障和并发测试定标。 |
 | 完整凭据清理、证据 TTL 与人工审批界面 | **不阻碍核心链路。** 先保留完整凭据，按场景定义证据有效性和升级记录。 |
 
-首条链路的验收重点包括 Operation 与 Outbox 登记中断、领取后崩溃、派发许可提交后崩溃、提交后响应丢失、旧租约迟到写回、重规划时保留原意图、同 key 异参数冲突，以及过期封闭与业务执行争抢同一行锁。测试需同时断言业务效果数量、凭据及 Runtime 的结果记录。
+M1 先验收 Ledger OCC、唯一执行者、真实只读查询与动态调查；后续写恢复链路的验收重点包括 Operation 与 Outbox 登记中断、领取后崩溃、派发许可提交后崩溃、提交后响应丢失、旧租约迟到写回、重规划时保留原意图、同 key 异参数冲突，以及过期封闭与业务执行争抢同一行锁。测试需同时断言业务效果数量、凭据及 Runtime 的结果记录。
 
 旧 DDL 仍记录原有作用域、引用、唯一性、Operation 与 Outbox 成对提交及状态字段约束。目标模型须在后续 Schema 评审中明确对应约束。发布 DAG、稳定意图分配、追加写入、Dispatcher 事务、状态迁移与 Sandbox 锁协议仍需实现，并以并发及崩溃测试验证。
