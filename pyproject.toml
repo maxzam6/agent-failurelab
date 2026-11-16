@@ -5,6 +5,7 @@ description = "A lab for safe LLM agent tool execution and failure recovery"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
+    "alembic>=1.14,<2",
     "fastapi>=0.115,<1",
     "langchain-core>=1,<2",
     "langgraph>=1,<2",

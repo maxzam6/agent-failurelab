@@ -18,16 +18,16 @@ flowchart LR
     S --> P
 ```
 
-Plan Graph 保存版本化任务计划。每次 ActionNode 执行以 `execution_id` 唯一标识，直接关联一个 ResultBlock。每个 ActionNode 初始化唯一 Ledger，跨执行复用，Agent 管理内容，Runtime 通过 expected_revision 校验并保存完整快照与追加 Diff / Revision。ActionNode 保存行动定义与从已验收记录生成的当前状态快照；快照记录来源执行，可由完整历史重建。迟到结果不能无条件覆盖更新状态，事务一致性待实现。Result Block 可包含多个 Artifact，例如工具观察、证据和 Agent 的调查判断。Runtime 通过 Result Store 统一持久化这些记录。Agent State 从 PlanGraph、ActionNode 快照、最新 Ledger、ResultBlock 和必要历史组织工作上下文，LangGraph Checkpoint 保存编排进度。外部调用经 Gateway，Trading Sandbox 提供权威业务结果和提交凭据。详见[架构文档](docs/ARCHITECTURE.md)。
+Plan Graph 保存版本化任务计划。每次 ActionNode 执行以 `execution_id` 唯一标识，直接关联一个 ResultBlock。每个 ActionNode 初始化唯一 Ledger，跨执行复用，Agent 管理内容，Runtime 通过 expected_revision 校验并保存完整快照与追加 Diff / Revision。ActionNode 保存行动定义与从已验收记录生成的当前状态快照；快照记录来源执行，可由完整历史重建。迟到结果不能无条件覆盖更新状态，执行结束与快照更新已在同一事务实现。Result Block 可包含多个 Artifact，例如工具观察、证据和 Agent 的调查判断。Runtime 通过 Result Store 统一持久化这些记录。Agent State 从 PlanGraph、ActionNode 快照、最新 Ledger、ResultBlock 和必要历史组织工作上下文，LangGraph Checkpoint 保存编排进度。外部调用经 Gateway，Trading Sandbox 提供权威业务结果和提交凭据。详见[架构文档](docs/ARCHITECTURE.md)。
 
 ## 技术栈与进度
 
-当前使用 Python 3.11+、uv、FastAPI、Pydantic、SQLAlchemy 2.0、psycopg 3 和 Docker Compose 中的 PostgreSQL 17。测试使用 pytest 和 HTTPX，静态检查使用 Ruff 和 ty。已添加 LangGraph 与显式 langchain-core 依赖；M1 当前仅有类型、协议和函数签名脚手架，尚无可运行 Agent Loop。当前可运行的是 M0 健康检查。现有 Migration 是已归档、不可用于当前架构执行的历史草案，目标逻辑模型待单独评审。详见 [Schema 设计](docs/SCHEMA_DESIGN.md)。
+当前使用 Python 3.11+、uv、FastAPI、Pydantic、SQLAlchemy 2.0、psycopg 3 和 Docker Compose 中的 PostgreSQL 17。测试使用 pytest 和 HTTPX，静态检查使用 Ruff 和 ty。已添加 LangGraph 与显式 langchain-core 依赖；M1 已实现 Runtime PostgreSQL 数据库层；Agent / Gateway 仍为脚手架，尚无可运行 Agent Loop。M0 健康检查保持可用。旧 Migration 已归档且不可用于当前架构，正式迁移使用新 Alembic 版本，正式八表迁移和实现见 Schema 设计。详见 [Schema 设计](docs/SCHEMA_DESIGN.md)。
 
 | 阶段 | 交付内容 | 进度 |
 | --- | --- | --- |
 | M0 基础环境 | FastAPI 健康端点、PostgreSQL 连通性和测试。 | 已完成 |
-| M1 最小 Agent 垂直切片 | 定义 LangGraph Agent State，跑通 LLM Agent Loop、至少两个只读调查工具、动态决策、Ledger OCC、执行与证据持久化及 API 查询。 | Task 008 架构及接口对齐，实际闭环待实现 |
+| M1 最小 Agent 垂直切片 | 定义 LangGraph Agent State，跑通 LLM Agent Loop、至少两个只读调查工具、动态决策、Ledger OCC、执行与证据持久化及 API 查询。 | 数据库层已实现并集成测试，Agent 闭环待实现 |
 | M2 订单 Sandbox 和可靠执行 | 扩展订单写操作与权威提交凭据、Operation、Attempt、Gateway 派发、Outbox 与幂等执行。 | 接口有草案，待实现 |
 | M3 故障恢复 | 实现 `UNKNOWN` 的权威对账、Checkpoint 恢复、进程崩溃接管和受约束恢复。 | 待实现 |
 | M4 故障注入和工程验证 | 增加自动化、并发与故障恢复测试，记录恢复成功率、重复副作用、工具调用次数和耗时。 | 待实现 |
@@ -88,17 +88,32 @@ gateway/
   executor.py               # 派发协议
 runtime/
   __init__.py
-  result_store.py            # ActionNode / Ledger / ResultBlock / Artifact 与 Runtime 协议
+  result_store.py            # 领域类型与 Runtime 协议
+  database.py                # 集中配置与连接池
+  models.py                  # SQLAlchemy 八表
+  repositories.py            # 不提交事务的数据访问
+  service.py                 # Runtime 事务与并发控制
 tests/
   test_agent_state.py
   test_agent_graph.py
   test_gateway.py
+  test_runtime_contracts.py
+  test_postgres_runtime.py
 ```
 
 PlanGraph → ActionNode → ResultBlock → Artifacts；一个行动可多轮执行，一个结果块可含多个产物。Artifact 类型为 `TOOL_INVOCATION`、`OBSERVATION`、`EVIDENCE`、`HYPOTHESIS`、`INFERENCE`、`DECISION`、`CONCLUSION`、`OTHER`。`execution_id` 与外部 Operation 派发的 `attempt_id` 独立。
 
-本次未选择 LLM Provider，基础导入测试不需要 API Key、网络服务或数据库。图构建、调查和路由明确抛出 `NotImplementedError`；Registry、Executor、ResultStore 是未实现的 Protocol。类型不提供权限、引用完整性或事务保证。真实推理、Tool Calling、调查策略、Result Store 数据库操作、快照并发与重建、Checkpoint 恢复由项目负责人后续实现。LangGraph 的状态与图接口依据[官方 Graph API](https://docs.langchain.com/oss/python/langgraph/graph-api)，本次仅引用类型，不组装可运行流程。
+本次未选择 LLM Provider，基础导入测试不需要 API Key、网络服务或数据库。图构建、调查和路由明确抛出 `NotImplementedError`；Registry、Executor 仍为 Protocol，ResultStore 由 PostgresRuntime 实现。真实推理、Tool Calling、调查策略与 Checkpoint 恢复仍待实现。LangGraph 的状态与图接口依据[官方 Graph API](https://docs.langchain.com/oss/python/langgraph/graph-api)，本次仅引用类型，不组装可运行流程。
 
-Task 008 补充 ActionLedger、LedgerItem、LedgerRevision、OCC 更新提案及执行生命周期接口。旧 SQL 已原样归档为非迁移文件，见[迁移说明](migrations/README.md)。当前仅 M0 健康检查可运行；正式 Migration、业务查询、真实模型、Ledger 事务和恢复尚未实现。
+Task 008 补充 ActionLedger、LedgerItem、LedgerRevision、OCC 更新提案及执行生命周期接口。旧 SQL 已原样归档为非迁移文件，见[迁移说明](migrations/README.md)。M0 健康检查保持可用；Task 009 已实现正式 Migration、Ledger 事务与执行者数据库接管。真实业务工具、模型和编排恢复尚未实现。
 
 后续 M1 按“持久化基础 → Runtime 接口 → 两个真实只读工具 → LLM 调查闭环 → 恢复与 API 验收”逐项交付，验收细则见[架构文档](docs/ARCHITECTURE.md#11-mvp-与开发路线)。采用环境变量配置、Pydantic 验证、结构化日志、超时与预算限制，补齐数据库集成和端到端测试。主动让出后恢复开启新执行，崩溃恢复沿用原执行；两者均重读最新 Ledger，校验 Revision 和必要环境。Checkpoint 不替代业务记录。
+
+
+## Runtime 数据库层（Task 009）
+
+八表模型采用规范化标识：Ledger PK 为 action_node_id，ResultBlock PK 为 execution_id，Artifact 通过执行关联行动及任务。ActionStatus 与 ExecutionStatus 独立。PostgresRuntime 提供计划发布、行动初始化、执行租约／接管／续租、Ledger OCC 与 update_id 幂等、Artifact 追加、结果验收及快照重建。每个接口独立事务，Repository 不提交；模型调用和 HTTP 不在数据库锁内。
+
+本地迁移与真实 PostgreSQL 测试命令见[迁移运行说明](migrations/README.md)，表、范式及事务说明见[Schema Design](docs/SCHEMA_DESIGN.md)。运行服务前通过 `DatabaseSettings.from_env()` 读取 DATABASE_URL 和 RUNTIME_LEASE_SECONDS（默认 30），使用 `create_database()` 建立连接池，再构造 `PostgresRuntime(sessions, actor_id=可信身份, lease_seconds=settings.lease_seconds)`。构造器不会提供 HTTP 认证；不得从 LLM 内容取得 actor_id、producer_kind 或 writer_token。
+
+测试使用独立 PostgreSQL 17 容器，每次创建新空库并运行正式迁移，不修改 M0 数据库。没有测试连接时集成测试明确跳过。后续仍需真实只读 Sandbox 工具、LLM Agent Loop、查询 API、完整权限预算策略和独立 Checkpoint Backend。

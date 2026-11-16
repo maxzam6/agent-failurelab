@@ -24,7 +24,7 @@ class AgentState:
     execution_id: UUID | None
     ledger_context: ActionLedger | None
     action_context: list[ActionNode]
-    result_block_refs: list[UUID]
+    execution_refs: list[UUID]
     evidence_refs: list[UUID]
     messages: list[BaseMessage]
     investigation_context: dict[str, JsonValue]

@@ -1,7 +1,23 @@
-# Migration 状态
+# 正式迁移与历史草案
 
-当前没有可执行的正式 Migration。禁止将归档草案作为当前模型运行。
+正式入口为 Alembic `versions/0001_runtime.py`，加载同目录固定 SQL；不从 ORM 动态建表，不扫描 archive。版本表记录升级进度，同库部署以事务 advisory lock 串行执行，重复 `upgrade head` 不重复建表。已有旧稿手工建出的 runtime schema 不自动接管，须先人工核查，禁止以 stamp 掩盖结构差异。
 
-[0001 历史草案](archive/0001_initial_schema.sql.txt)保留原始内容，未执行；归档为 `.sql.txt`，不属于迁移序列。它包含旧 PlanNode、NodeRun 和独立 Investigation 表，与当前 ActionNode Ledger 模型不兼容。
+```powershell
+# 仅将 DATABASE_URL 指向你明确选择的本地开发库。
+uv run --env-file .env alembic upgrade head
+uv run --env-file .env alembic current
+uv run --env-file .env alembic check
+```
 
-M1 下一步先评审 Task / PlanVersion / ActionNode、唯一 Ledger 及 Revision、ResultBlock / Artifact 和 Sandbox 只读业务数据结构，再编写正式迁移与 PostgreSQL 集成测试。迁移工具与正式编号在该任务确定；不得自动导入 archive，也不得复制旧稿直接执行。参见 [Schema 设计](../docs/SCHEMA_DESIGN.md)。
+本次实际验证使用单独容器 `agent-failurelab-task009-test`（PostgreSQL 17，127.0.0.1:55439），没有迁移生产库或原 M0 数据库。新环境可自行创建测试容器：
+
+```powershell
+docker run -d --name agent-failurelab-task009-test -e POSTGRES_USER=agentlab -e POSTGRES_PASSWORD=dev_only_password -e POSTGRES_DB=agent_failurelab_test -p 127.0.0.1:55439:5432 postgres:17
+$env:RUNTIME_TEST_DATABASE_URL = 'postgresql+psycopg://agentlab:dev_only_password@127.0.0.1:55439/agent_failurelab_test'
+$env:TEST_DATABASE_URL = $env:RUNTIME_TEST_DATABASE_URL
+uv run pytest
+```
+
+已有同名容器时使用 `docker start agent-failurelab-task009-test`，不要重复创建。测试仅接受显式的 localhost / 127.0.0.1 且库名以 `_test` 结尾的服务入口，每次创建 `af_test_<随机ID>` 空库，并验证两次升级。测试账号须具有 CREATEDB 权限。测试库保留供审查，不自动删除已有数据库或卷；测试完成可 `docker stop agent-failurelab-task009-test`。
+
+[旧 0001 草案](archive/0001_initial_schema.sql.txt)原样保留，仅作历史参考，不可执行。当前八表设计见 [Schema Design](../docs/SCHEMA_DESIGN.md)。未来迁移通过新版本文件前向升级；本迁移禁止 destructive downgrade，以免删除调查历史。

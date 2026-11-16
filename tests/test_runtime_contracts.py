@@ -13,10 +13,10 @@ def test_update_requires_expected_revision() -> None:
     with pytest.raises(ValidationError) as exc:
         LedgerUpdate.model_validate(
             {
-                "ledger_id": str(uuid4()),
+                "action_node_id": str(uuid4()),
+                "update_id": str(uuid4()),
                 "execution_id": str(uuid4()),
                 "items": [],
-                "diff": {},
                 "artifact_refs": [],
             }
         )
@@ -27,11 +27,11 @@ def test_update_requires_expected_revision() -> None:
 def test_update_rejects_negative_revision(revision: int) -> None:
     with pytest.raises(ValidationError):
         LedgerUpdate(
-            ledger_id=uuid4(),
+            action_node_id=uuid4(),
+            update_id=uuid4(),
             execution_id=uuid4(),
             expected_revision=revision,
             items=[],
-            diff={},
             artifact_refs=[],
         )
 
@@ -45,8 +45,6 @@ def test_ledger_round_trip_preserves_items_and_evidence() -> None:
         artifact_refs=[uuid4()],
     )
     ledger = ActionLedger(
-        ledger_id=uuid4(),
-        task_id=uuid4(),
         action_node_id=uuid4(),
         revision=2,
         items=[item],
@@ -62,11 +60,11 @@ def test_update_rejects_coerced_revision(revision: object) -> None:
     with pytest.raises(ValidationError) as exc:
         LedgerUpdate.model_validate(
             {
-                "ledger_id": str(uuid4()),
+                "action_node_id": str(uuid4()),
+                "update_id": str(uuid4()),
                 "execution_id": str(uuid4()),
                 "expected_revision": revision,
                 "items": [],
-                "diff": {},
                 "artifact_refs": [],
             }
         )

@@ -80,8 +80,8 @@ sequenceDiagram
 
 - Ledger OCC 冲突：expected_revision 不匹配时整次拒绝，Agent 重读最新快照与 Diff 后自主决定合并；Runtime 不覆盖历史、不语义合并。
 - 同行动写入冲突：拒绝第二个有效写入执行者；接管必须核验原执行者已失效，不同 ActionNode 可并行。OCC 不替代执行者互斥。
-- Ledger 更新响应丢失：先查当前版本及 Revision，核实更新是否保存；不能盲目重复应用 Diff。重复请求识别规则待实现评审。
+- Ledger 更新响应丢失：先查当前版本及 Revision，核实更新是否保存；不能盲目重复应用 Diff。相同 update_id 和内容返回原成功快照，不同内容拒绝。
 - 主动让出后恢复：新 execution_id / ResultBlock，复用原 Ledger。进程崩溃恢复：原 execution_id，重读 Ledger、比较 Revision、取得 Diff 和历史引用、核验环境与已完成步骤后继续。
 - Checkpoint 落后于 Artifact 时，以 Runtime 完成记录为依据跳过已确认步骤。结果不明先核实，M1 未确认的只读调用可按预算重采集；不得由此推出外部 Operation 失败。
 
-M1 只允许 READ_ONLY；本文的外部写操作、Outbox 和故障注入场景属于后续阶段。以上为待实现验收规则，当前脚手架没有 OCC、互斥或恢复算法。
+M1 只允许 READ_ONLY；本文的外部写操作、Outbox 和故障注入场景属于后续阶段。以上为数据库层及后续编排验收规则，Task 009 已实现并测试数据库 OCC、update_id 幂等、租约 fencing 与执行接管；Checkpoint 编排恢复仍待实现。

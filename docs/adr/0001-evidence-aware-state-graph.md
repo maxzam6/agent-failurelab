@@ -1,6 +1,6 @@
 # ADR-0001 Plan Graph、Agent State 与线性 Result Store
 
-**状态**　采用 v0.1 架构决策，目标物理 Schema 待评审
+**状态**　采用 v0.1 架构决策，Task 009 已实现正式八表 Schema
 
 ## 背景
 
@@ -9,10 +9,10 @@
 ## 决策
 
 - Plan Graph 表示整个 Task 的计划。每个 Plan Version 是独立 DAG 快照。Agent 根据结果调整计划，Runtime 在发布时校验完整候选图无环，并以当前计划版本为条件提交。
-- ActionNode 保存计划定义、`required_state`、`preconditions` 和 `declared_effects`。每次节点执行以 `execution_id` 标识，产生直接关联 `task_id`、`plan_version_id`、`action_node_id` 的 Result。同一节点可有多条 Result。计划节点与 Result 之间省去额外执行实体。
-- ActionNode 还保存 `current_status_snapshot`、`latest_execution_id`、`latest_result_block_id`、`snapshot_updated_at` 和 `status_summary`。快照来自已验收 ResultBlock，是可重建的物化视图；迟到结果不能无条件覆盖更新状态。后续以事务和条件更新保证一致性，具体算法待评审。
+- ActionNode 保存计划定义、`required_state`、`preconditions` 和 `declared_effects`。每次节点执行以 `execution_id` 标识，产生以 execution_id 为主键、action_node_id 为外键的 Result；任务与版本通过行动推导。同一节点可有多条 Result。计划节点与 Result 之间省去额外执行实体。
+- ActionNode 还保存 `current_status_snapshot`、`latest_execution_id`、`snapshot_updated_at` 和 `status_summary`。快照来自已验收 ResultBlock，是可重建的物化视图；迟到结果不能无条件覆盖更新状态。Runtime 已通过行动行锁、租约令牌和执行轮次维护投影，支持从历史重建。
 - Result Store 统一保存执行和调查产物。ResultBlock 保存执行状态、输入输出、时间和 `observed_effects`，归集 `TOOL_INVOCATION`、`OBSERVATION`、`EVIDENCE`、`HYPOTHESIS`、`INFERENCE`、`DECISION`、`CONCLUSION`、`OTHER` 八类 Artifact。每轮 execution_id 唯一对应一个 ResultBlock，Result 为同一概念的简称。Artifact 通过引用追溯来源、关联执行、证据与修订。历史结果经重新验收后按引用复用。
-- Execution Status 使用 `PENDING`、`RUNNING`、`SUCCEEDED`、`FAILED`、`UNKNOWN`、`BLOCKED`。Evidence Validity 按主张与用途独立评估，使用 `VALID`、`STALE`、`REVOKED`、`CONFLICTED`。
+- ActionStatus 使用 READY、RUNNING、PAUSED、SUCCEEDED、FAILED、UNKNOWN、BLOCKED；ExecutionStatus 独立使用 RUNNING、SUCCEEDED、FAILED、UNKNOWN。Evidence Validity 按主张与用途独立评估，使用 `VALID`、`STALE`、`REVOKED`、`CONFLICTED`。
 - 写节点跨重规划复用稳定意图。Operation 和 Outbox 同事务登记。每次实际 HTTP 派发使用独立 `attempt_id`，通过执行事件追踪。安全重发保留 `operation_id`、`idempotency_key`、`payload_hash` 与 `dispatch_deadline`。 [Sandbox 接口契约](../SANDBOX_CONTRACT.md)
 - 原始证据及执行事件只追加。观察过期只影响要求当前有效的依赖。撤销或冲突也可能影响历史主张。若缺少独立证据支撑已记录的成功，追加更正当前投影并保留成功事件。MVP 在派发前核验直接依赖与证据，复用通过当前验收的输出。复杂 DAG 失效传播后续实现。
 - Agent State 是从 PlanGraph、ActionNode 快照、最新 Ledger、ResultBlock 和必要历史组织的当次工作上下文，只需把本轮相关计划内容交给模型。PostgreSQL 保存权威的业务状态与历史，LangGraph Checkpoint 保存编排进度。恢复时重新读取业务记录并核验引用。
@@ -35,10 +35,15 @@
 
 ## 后果
 
-可用节点依赖定位受影响范围，并按节点查看多次执行或复用结果。需处理计划并发发布、过期证据、迟到结果和租约接管。一次操作超时可留下未知的 Attempt 观察和待对账的 Operation，Result 依据核实后的业务结果更新。调查循环由编排层承载，每版计划可独立校验。 [Schema 设计](../SCHEMA_DESIGN.md)
+可用节点依赖定位受影响范围，并按节点查看多次执行或复用结果。需处理计划并发发布、过期证据、迟到结果和租约接管。一次操作超时可留下未知的 Attempt 观察和待对账的 Operation，进行中的 Result 在结束时记录核实结果；已经结束的记录不覆盖，更正通过新执行与追加 Artifact 保留。调查循环由编排层承载，每版计划可独立校验。 [Schema 设计](../SCHEMA_DESIGN.md)
 
 ## 开放问题
 
 - 哪些时效性证据采用固定有效期，哪些以源端版本或事件判定？
 - 证据更正后，哪些后继输出可以凭独立证据重新验收？
 - 图版本与尝试事件的保留策略如何平衡审计与调试成本？
+
+
+## Task 009 落地
+
+Ledger 使用 action_node_id 主键；ResultBlock 使用 execution_id 主键，execution_no 在行动内唯一；Artifact 不重复保存行动和任务。跨版本使用不同 ActionNode，Ledger 不共享。Task 无当前版本指针，发布计划在事务内协调，部分唯一索引限制单个 ACTIVE 版本。expected_revision 与 update_id 分别处理 OCC 和重试；租约 token / generation 排除过期执行者。新正式 Migration 不加载历史稿，具体字段与保证见[Schema Design](../SCHEMA_DESIGN.md)。
