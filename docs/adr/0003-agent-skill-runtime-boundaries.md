@@ -51,3 +51,5 @@ Ledger 使用 action_node_id 主键；ResultBlock 使用 execution_id 主键，e
 
 
 M1.2 通过进程内 Context Service 组织只读查询。可信编排层提供 Scope，模型提出固定类型的 ContextRequest，Runtime 验证任务归属并读取权威数据。Agent State 保留引用，临时 ContextBundle 保留每次观察的来源和时间。服务单独处理有限的基础设施重试，编排层负责有上限的模型请求修正。详见 [M1.2 Context Service](../ARCHITECTURE.md#m12-context-service)。
+
+M1.2 的 Dynamic Freshness Policy 由可信调用层按数据类型、来源与操作策略解析。模型可表达新鲜度需求，但不能降低系统要求。高风险写入必须由实际产生副作用的权威系统在执行时复核前置条件。见 [Dynamic Freshness Policy](../ARCHITECTURE.md#dynamic-freshness-policy)。

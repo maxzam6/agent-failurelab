@@ -19,6 +19,8 @@ from agent.context_models import (
     ContextRequest,
     ContextScope,
     ContextStatus,
+    FreshnessRequirement,
+    FreshnessStatus,
     NeedType,
 )
 from agent.context_service import ContextService
@@ -1022,11 +1024,16 @@ async def test_context_bundle_reads_postgres_with_scoped_artifacts(
     )
     needs = [
         ContextRequest(need_type=NeedType.ACTION_STATUS, purpose="read action"),
-        ContextRequest(need_type=NeedType.CURRENT_LEDGER, purpose="read ledger"),
+        ContextRequest(
+            need_type=NeedType.CURRENT_LEDGER,
+            purpose="read ledger",
+            freshness_requirement=FreshnessRequirement.CURRENT,
+        ),
         ContextRequest(need_type=NeedType.EXECUTION_HISTORY, purpose="read execution"),
         ContextRequest(
             need_type=NeedType.ARTIFACTS,
             purpose="read evidence",
+            freshness_requirement=FreshnessRequirement.RECENT,
             artifact_refs=(local.artifact_id, foreign.artifact_id),
         ),
     ]
@@ -1034,6 +1041,8 @@ async def test_context_bundle_reads_postgres_with_scoped_artifacts(
     status, ledger, history, artifacts = bundle.items
     assert status.status is ContextStatus.FOUND
     assert ledger.revision == 1
+    assert ledger.freshness_assessment.status is FreshnessStatus.SATISFIED
+    assert artifacts.freshness_assessment.status is FreshnessStatus.UNVERIFIED
     assert history.source_refs == (lease.execution_id,)
     assert artifacts.status is ContextStatus.INCOMPLETE
     assert artifacts.source_refs == (local.artifact_id,)

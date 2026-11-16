@@ -18,10 +18,13 @@ from agent.context_models import (
     ContextScope,
     ContextStatus,
     ContextUnavailableError,
+    FreshnessRequirement,
+    FreshnessStatus,
     NeedType,
     validate_request,
 )
 from agent.context_service import ContextRetryPolicy, ContextService
+from agent.freshness import DynamicFreshnessPolicy
 from agent.state import AgentState, merge_messages, replace_refs
 from runtime.result_store import (
     ActionLedger,
@@ -203,6 +206,7 @@ async def test_multiple_reads_preserve_provenance_and_freshness(
         and ledger.status is ContextStatus.INCOMPLETE
     )
     assert action.source_refs == ledger.source_refs == (scope.action_node_id,)
+    assert ledger.freshness_assessment.status is FreshnessStatus.STALE
     assert action.observed_at < ledger.observed_at < bundle.generated_at
     assert bundle.scope == scope
 
@@ -469,3 +473,183 @@ async def test_explicit_database_permission_failure_does_not_retry_an_invalidate
     assert caught.value.attempts == 1
     assert "secret" not in str(caught.value)
     sleep.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"freshness_requirement": "TTL_10S"},
+        {"ttl_seconds": 10},
+        {"minimum_requirement": "HISTORICAL"},
+        {"high_risk_write": False},
+    ],
+)
+def test_model_can_choose_intent_but_not_set_freshness_policy(
+    extra: dict[str, object],
+) -> None:
+    parsed = validate_request(
+        {
+            "need_type": "CURRENT_LEDGER",
+            "purpose": "Use live state",
+            "freshness_requirement": "CURRENT",
+        }
+    )
+    assert parsed.freshness_requirement is FreshnessRequirement.CURRENT
+    with pytest.raises(ContextRequestValidationError):
+        validate_request(
+            {"need_type": "CURRENT_LEDGER", "purpose": "Use live state", **extra}
+        )
+
+
+async def test_recent_windows_use_different_source_times(
+    scope: ContextScope, store: AsyncMock
+) -> None:
+    source_time = NOW - timedelta(minutes=10)
+    store.get_action_node.return_value.snapshot_updated_at = source_time
+    store.read_ledger.return_value.updated_at = source_time
+    bundle = await ContextService(store, clock=lambda: NOW).build_context(
+        scope,
+        [
+            ContextRequest(
+                need_type=kind,
+                purpose="Check recent changes",
+                freshness_requirement=FreshnessRequirement.RECENT,
+            )
+            for kind in (NeedType.ACTION_STATUS, NeedType.CURRENT_LEDGER)
+        ],
+    )
+    action, ledger = bundle.items
+    assert action.status is ContextStatus.FOUND
+    assert action.content is not None
+    assert action.source_refs == (scope.action_node_id,)
+    assert action.freshness_assessment.status is FreshnessStatus.STALE
+    assert action.freshness_assessment.data_as_of == source_time
+    assert action.freshness_assessment.recent_window_seconds == 300
+    assert ledger.freshness_assessment.status is FreshnessStatus.SATISFIED
+    assert ledger.freshness_assessment.recent_window_seconds == 900
+
+
+async def test_current_uses_authoritative_read_even_if_snapshot_unchanged(
+    scope: ContextScope, store: AsyncMock
+) -> None:
+    store.get_action_node.return_value.snapshot_updated_at = NOW - timedelta(days=400)
+    (item,) = (
+        await ContextService(store, clock=lambda: NOW).build_context(
+            scope,
+            ContextRequest(
+                need_type=NeedType.ACTION_STATUS,
+                purpose="Read current internal state",
+                freshness_requirement=FreshnessRequirement.CURRENT,
+            ),
+        )
+    ).items
+    assert item.freshness_assessment.status is FreshnessStatus.SATISFIED
+    assert item.freshness_assessment.data_as_of == item.observed_at == NOW
+
+
+async def test_history_does_not_expire_and_remains_available_when_stale(
+    scope: ContextScope, store: AsyncMock
+) -> None:
+    row = block(scope, uuid4()).model_copy(
+        update={"started_at": NOW - timedelta(days=400)}
+    )
+    store.list_result_blocks.return_value = [row]
+    bundle = await ContextService(store, clock=lambda: NOW).build_context(
+        scope,
+        [
+            ContextRequest(
+                need_type=NeedType.EXECUTION_HISTORY,
+                purpose="Compare outcomes",
+                freshness_requirement=requirement,
+            )
+            for requirement in FreshnessRequirement
+        ],
+    )
+    assert [item.freshness_assessment.status for item in bundle.items] == [
+        FreshnessStatus.UNVERIFIED,
+        FreshnessStatus.STALE,
+        FreshnessStatus.SATISFIED,
+        FreshnessStatus.SATISFIED,
+    ]
+    assert all(
+        item.content == (row,) and item.source_refs == (row.execution_id,)
+        for item in bundle.items
+    )
+
+
+async def test_artifact_ingestion_time_cannot_verify_source_freshness(
+    scope: ContextScope, store: AsyncMock
+) -> None:
+    artifact = Artifact(
+        artifact_id=uuid4(),
+        execution_id=uuid4(),
+        artifact_type="OBSERVATION",
+        source="external",
+        producer_id="gateway",
+        producer_kind="EXTERNAL_SYSTEM",
+        created_at=NOW,
+        content={"event_at": NOW.isoformat()},
+        references=[],
+    )
+    store.list_artifacts.return_value = [artifact]
+    (item,) = (
+        await ContextService(store, clock=lambda: NOW).build_context(
+            scope,
+            ContextRequest(
+                need_type=NeedType.ARTIFACTS,
+                purpose="Verify recent external evidence",
+                freshness_requirement=FreshnessRequirement.RECENT,
+                artifact_refs=(artifact.artifact_id,),
+            ),
+        )
+    ).items
+    assert item.content == (artifact,)
+    assert item.source_refs == (artifact.artifact_id,)
+    assert item.freshness_assessment.status is FreshnessStatus.UNVERIFIED
+    assert item.freshness_assessment.reason == "source_time_unverified"
+
+
+async def test_trusted_requirements_cannot_be_weakened(
+    scope: ContextScope, store: AsyncMock
+) -> None:
+    store.read_ledger.return_value.updated_at = NOW - timedelta(hours=1)
+    policy = DynamicFreshnessPolicy(
+        minimum_requirement=FreshnessRequirement.RECENT, high_risk_write=True
+    )
+    (item,) = (
+        await ContextService(
+            store, freshness_policy=policy, clock=lambda: NOW
+        ).build_context(
+            scope,
+            ContextRequest(
+                need_type=NeedType.CURRENT_LEDGER,
+                purpose="Check historical data",
+                freshness_requirement=FreshnessRequirement.HISTORICAL,
+            ),
+        )
+    ).items
+    assert item.freshness_requirement is FreshnessRequirement.HISTORICAL
+    assert item.freshness_assessment.effective_requirements == (
+        FreshnessRequirement.CURRENT,
+        FreshnessRequirement.RECENT,
+    )
+    assert item.freshness_assessment.status is FreshnessStatus.STALE
+    assert item.freshness_assessment.requires_execution_time_verification
+
+
+async def test_high_risk_still_requires_execution_time_check_after_current_read(
+    scope: ContextScope, store: AsyncMock
+) -> None:
+    (item,) = (
+        await ContextService(
+            store, freshness_policy=DynamicFreshnessPolicy(high_risk_write=True)
+        ).build_context(
+            scope,
+            need(NeedType.ACTION_STATUS),
+        )
+    ).items
+    assert item.freshness_assessment.status is FreshnessStatus.SATISFIED
+    assert item.freshness_assessment.effective_requirements == (
+        FreshnessRequirement.CURRENT,
+    )
+    assert item.freshness_assessment.requires_execution_time_verification

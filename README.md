@@ -126,6 +126,9 @@ Task 008 补充 ActionLedger、LedgerItem、LedgerRevision、OCC 更新提案及
 
 ## M1.2 上下文查询
 
-可信编排层构造 `ContextScope`；调用方通过 `validate_request()` 校验一项 `ContextRequest`。再执行 `await ContextService(runtime).build_context(scope, request)`，也可传入最多八项需求。四类需求是行动状态、当前 Ledger、执行历史和指定 Artifact。结果是临时 `ContextBundle`，每项有状态、来源引用和观察时间。恢复 Checkpoint 后按当前授权重新读取 Runtime，已观察 Ledger 版本只用于比较。
+可信编排层构造 `ContextScope`；调用方通过 `validate_request()` 校验一项 `ContextRequest`。再执行 `await ContextService(runtime).build_context(scope, request)`，也可传入最多八项需求。四类需求是行动状态、当前 Ledger、执行历史和指定 Artifact。结果是临时 `ContextBundle`，每项有查询状态、来源引用、观察时间及独立的新鲜度评估。恢复 Checkpoint 后按当前授权重新读取 Runtime，已观察 Ledger 版本只用于比较。
 
 请求校验反馈支持初次生成加两次修正，M1.2 不调用 LLM。基础设施重试只处理可明确分类的临时读取错误，最多三次尝试，带退避、抖动和每次查询时限。失败耗尽时返回 `CONTEXT_UNAVAILABLE`，依赖该上下文的步骤由后续编排层暂停或改道。详细接口与范围见[架构文档](docs/ARCHITECTURE.md#m12-context-service)。
+
+
+`ContextRequest.freshness_requirement` 支持 `CURRENT`、`RECENT`、`HISTORICAL` 和 `LATEST_AVAILABLE`（默认）。模型只选择需求，可信 Python 调用层按数据类型、来源和操作策略决定实际要求。陈旧或未核实的数据保留原始内容与出处，并标记为 `STALE` 或 `UNVERIFIED`。高风险写操作的前置条件仍需在执行时向权威系统复核。详见 [Dynamic Freshness Policy](docs/ARCHITECTURE.md#dynamic-freshness-policy)。

@@ -21,6 +21,28 @@ class NeedType(StrEnum):
     ARTIFACTS = "ARTIFACTS"
 
 
+class FreshnessRequirement(StrEnum):
+    CURRENT = "CURRENT"
+    RECENT = "RECENT"
+    HISTORICAL = "HISTORICAL"
+    LATEST_AVAILABLE = "LATEST_AVAILABLE"
+
+
+class FreshnessStatus(StrEnum):
+    SATISFIED = "SATISFIED"
+    STALE = "STALE"
+    UNVERIFIED = "UNVERIFIED"
+
+
+class FreshnessAssessment(BaseModel):
+    effective_requirements: tuple[FreshnessRequirement, ...]
+    status: FreshnessStatus
+    reason: str
+    data_as_of: datetime | None = None
+    recent_window_seconds: float | None = None
+    requires_execution_time_verification: bool = False
+
+
 class ContextRequest(BaseModel):
     model_config = ConfigDict(
         extra="forbid", frozen=True, revalidate_instances="always"
@@ -28,6 +50,7 @@ class ContextRequest(BaseModel):
 
     need_type: NeedType
     purpose: Annotated[str, Field(strict=True, min_length=1, max_length=300)]
+    freshness_requirement: FreshnessRequirement = FreshnessRequirement.LATEST_AVAILABLE
     execution_id: UUID | None = None
     artifact_refs: Annotated[tuple[UUID, ...], Field(max_length=MAX_REFS)] = ()
     min_ledger_revision: Annotated[int, Field(strict=True, ge=0)] | None = None
@@ -84,19 +107,24 @@ class ActionStatusView(BaseModel):
     snapshot_updated_at: datetime | None
 
 
+ContextContent = (
+    ActionStatusView
+    | ActionLedger
+    | tuple[ResultBlock, ...]
+    | tuple[Artifact, ...]
+    | None
+)
+
+
 class ContextItem(BaseModel):
     need_type: NeedType
     status: ContextStatus
-    content: (
-        ActionStatusView
-        | ActionLedger
-        | tuple[ResultBlock, ...]
-        | tuple[Artifact, ...]
-        | None
-    )
+    content: ContextContent
     source_refs: tuple[UUID, ...]
     observed_at: datetime
     revision: int | None = None
+    freshness_requirement: FreshnessRequirement
+    freshness_assessment: FreshnessAssessment
 
 
 class ContextBundle(BaseModel):
@@ -177,6 +205,8 @@ def validate_request(value: object, *, generation: int = 1) -> ContextRequest:
                 message = "Remove undeclared fields."
             elif rule == "missing":
                 message = "Supply this required field."
+            elif rule == "enum" and field == "freshness_requirement":
+                message = "Choose CURRENT, RECENT, HISTORICAL, or LATEST_AVAILABLE."
             elif rule == "enum":
                 message = "Choose ACTION_STATUS, CURRENT_LEDGER, EXECUTION_HISTORY, or ARTIFACTS."
             elif rule.startswith("uuid"):

@@ -16,6 +16,7 @@ from agent.context_models import (
     MAX_REFS,
     ActionStatusView,
     ContextBundle,
+    ContextContent,
     ContextItem,
     ContextPermissionError,
     ContextReferenceError,
@@ -29,6 +30,7 @@ from agent.context_models import (
     ValidationIssue,
     validate_request,
 )
+from agent.freshness import DynamicFreshnessPolicy
 from runtime.result_store import ReferenceError as RuntimeReferenceError
 from runtime.result_store import ResultStore
 
@@ -85,11 +87,17 @@ class ContextService:
         store: ResultStore,
         *,
         retry: ContextRetryPolicy | None = None,
+        freshness_policy: DynamicFreshnessPolicy | None = None,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         self._store = store
         self._retry = retry if retry is not None else ContextRetryPolicy()
+        self._freshness_policy = (
+            freshness_policy
+            if freshness_policy is not None
+            else DynamicFreshnessPolicy()
+        )
         self._sleep = sleep
         self._clock = clock
 
@@ -181,49 +189,33 @@ class ContextService:
             status = ContextStatus.FOUND
             revision = None
             source_refs = (node,)
-            content: ActionStatusView | None
+            value: ContextContent
             if need.need_type == NeedType.ACTION_STATUS:
-                content = ActionStatusView(
+                value = ActionStatusView(
                     status=action.current_status_snapshot,
                     status_summary=action.status_summary,
                     latest_execution_id=action.latest_execution_id,
                     snapshot_updated_at=action.snapshot_updated_at,
                 )
-                items.append(
-                    ContextItem(
-                        need_type=need.need_type,
-                        status=status,
-                        content=content,
-                        source_refs=source_refs,
-                        observed_at=action_seen,
-                    )
-                )
-                continue
-            if need.need_type == NeedType.CURRENT_LEDGER:
+            elif need.need_type == NeedType.CURRENT_LEDGER:
                 try:
                     ledger = await self._store.read_ledger(
                         task_id=task, plan_version_id=plan, action_node_id=node
                     )
                 except NoResultFound:
-                    items.append(
-                        ContextItem(
-                            need_type=need.need_type,
-                            status=ContextStatus.NOT_FOUND,
-                            content=None,
-                            source_refs=(),
-                            observed_at=self._clock(),
-                        )
-                    )
-                    continue
-                if ledger.action_node_id != node:
-                    raise ContextReferenceError("scope_or_reference_unavailable")
-                revision = ledger.revision
-                value = ledger
-                if (
-                    need.min_ledger_revision is not None
-                    and revision < need.min_ledger_revision
-                ):
-                    status = ContextStatus.INCOMPLETE
+                    status = ContextStatus.NOT_FOUND
+                    source_refs = ()
+                    value = None
+                else:
+                    if ledger.action_node_id != node:
+                        raise ContextReferenceError("scope_or_reference_unavailable")
+                    revision = ledger.revision
+                    value = ledger
+                    if (
+                        need.min_ledger_revision is not None
+                        and revision < need.min_ledger_revision
+                    ):
+                        status = ContextStatus.INCOMPLETE
             elif need.need_type == NeedType.EXECUTION_HISTORY:
                 execution = scope.execution_id or need.execution_id
                 history = await self._store.list_result_blocks(
@@ -264,14 +256,27 @@ class ContextService:
                     status = ContextStatus.INCOMPLETE
             if isinstance(value, tuple) and not value:
                 status = ContextStatus.NOT_FOUND
+                value = None
+            observed_at = (
+                action_seen
+                if need.need_type == NeedType.ACTION_STATUS
+                else self._clock()
+            )
             items.append(
                 ContextItem(
                     need_type=need.need_type,
                     status=status,
-                    content=None if status == ContextStatus.NOT_FOUND else value,
+                    content=value,
                     source_refs=source_refs,
-                    observed_at=self._clock(),
+                    observed_at=observed_at,
                     revision=revision,
+                    freshness_requirement=need.freshness_requirement,
+                    freshness_assessment=self._freshness_policy.assess(
+                        need,
+                        status=status,
+                        content=value,
+                        observed_at=observed_at,
+                    ),
                 )
             )
         return ContextBundle(

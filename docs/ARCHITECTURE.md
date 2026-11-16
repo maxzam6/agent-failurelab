@@ -240,7 +240,7 @@ Agent State 保存 task_id、plan_version_id、active_action_node_id、execution
 
 ### M1.2 Context Service
 
-`ContextService.build_context(scope, request)` 是进程内 Python API。可信编排层构造不可变的 `ContextScope`（Task、PlanVersion、ActionNode 和可选 Execution UUID），与模型输入分开传递。`ContextRequest` 限定 `need_type`、`purpose` 以及适用的 execution_id、artifact_refs、min_ledger_revision，拒绝额外字段。purpose 只描述目的。模型不提供身份或查询指令。服务接受单项或最多八项请求。
+`ContextService.build_context(scope, request)` 是进程内 Python API。可信编排层构造不可变的 `ContextScope`（Task、PlanVersion、ActionNode 和可选 Execution UUID），与模型输入分开传递。`ContextRequest` 限定 `need_type`、`purpose`、`freshness_requirement` 以及适用的 execution_id、artifact_refs、min_ledger_revision，拒绝额外字段。purpose 只描述目的。模型不提供身份或查询指令。服务接受单项或最多八项请求。
 
 Context Service 先校验范围和需求，由 Runtime 确认 Task 所有权、PlanVersion 与 ActionNode 关系，并核验范围中的执行。然后按固定路径通过 ResultStore 读取：
 
@@ -256,6 +256,21 @@ Context Service 先校验范围和需求，由 Runtime 确认 Task 所有权、P
 - **请求校验**由编排层在调用前执行。单次 `validate_request()` 返回结构化 `REQUEST_INVALID` 反馈，包含字段、规则和剩余修正次数。初次加两次修正最多生成三次。第三次仍无效则终止该请求，不执行查询；重组调查需求和任务级预算留到 M1.3。
 - **读取重试**由 Context Service 独占。连接中断、选定的临时 PostgreSQL SQLSTATE（如序列化失败和死锁）及读取超时可重试，默认一次加两次重试，指数退避并带抖动，默认每次完整查询时限 10 秒。可配置时限与退避以及 0 至 2 次重试。每次重新执行全部读取，丢弃失败尝试的部分观察。数据库连接或事务错误只有能明确识别为暂时故障时才重试。
 - **拒绝与耗尽**：权限和引用错误分别返回稳定错误代码，不重试。成功查无记录也不重试。不可恢复的数据库错误立即返回 `CONTEXT_UNAVAILABLE`，临时故障耗尽同样返回此错误。错误提供安全的原因分类和适用的尝试次数，不返回 SQL、凭据或空 Bundle。编排层据此停止依赖该上下文的步骤。当前等待时限约束调用方，等待超时后底层同步只读查询仍可能完成。
+
+#### Dynamic Freshness Policy
+
+`ContextRequest.freshness_requirement` 表达模型对信息时效的需求。模型可选择四个枚举值，不能提交 TTL、时间窗口、风险级别或最低要求。可信 Python 调用层为 Context Service 配置 `DynamicFreshnessPolicy`，按数据类型与可信来源评估。操作策略可增加 CURRENT 或 RECENT 约束。请求与策略分别需要 CURRENT 和 RECENT 时，两项都须满足。
+
+| 需求 | M1 评估依据 |
+| --- | --- |
+| CURRENT | 行动状态和 Ledger 以本次 Runtime 权威读取确认内部状态，即使上次修改时间很早。执行历史和归档 Artifact 无法证明当前状态，标记 UNVERIFIED。 |
+| RECENT | M1 的可配置窗口分别为行动快照 5 分钟、Ledger 15 分钟、执行记录 30 分钟。依据快照更新时间、Ledger 更新时间或执行结束时间（进行中取开始时间）。历史列表按所返回记录中最早的可信时间评估。Artifact 入库时间和自由载荷时间不能证明来源近期，标记 UNVERIFIED。 |
+| HISTORICAL | 数据可用于相应历史语境，时间经过本身不会使记录失效。 |
+| LATEST_AVAILABLE | 默认返回当前可获取的记录或指定引用，不承诺时间窗口或外部现状。 |
+
+`ContextItem` 分别记录原请求和 `FreshnessAssessment`，后者含实际要求、状态、原因、适用的时间依据与窗口、是否需要执行时复核。查询状态与新鲜度独立，找到的记录仍可能为 STALE（窗口或最低 revision 不满足）或 UNVERIFIED（来源、时间或完整性不足），其内容与来源仍保留。SATISFIED 仅表示满足该次时效要求。各记录按其自身观察时间评估，不构成跨项原子快照。
+
+可信调用层将高风险写操作标记为 `high_risk_write` 后，策略增加 CURRENT 要求并始终标记必须执行时复核。实际执行方须在产生副作用的权威系统重新验证前置条件，不能以 ContextBundle、历史记录或时效评估替代。M1 仅实现只读评估和复核标记，写操作执行层留待后续阶段。策略不使用统一 TTL、缓存或规则引擎。
 
 ### Checkpoint 与两类恢复
 
