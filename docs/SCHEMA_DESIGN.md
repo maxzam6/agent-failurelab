@@ -11,9 +11,10 @@
 ```mermaid
 flowchart LR
     T["Task"] -->|"多版本"| P["Plan Version · DAG 快照"]
-    P -->|"包含"| N["Plan Node"]
+    P -->|"包含"| N["ActionNode · 定义与状态快照"]
     P --> D["同版本的节点依赖"]
-    N -->|"多次执行直接关联"| R["Result · execution_id"]
+    N -->|"多次执行直接关联"| R["ResultBlock · execution_id"]
+    R -->|"验收后条件物化；保留来源 execution_id"| N
     R -->|"归集"| A["Artifact · 执行与调查产物"]
     A -.->|"证据或修订引用"| A
     O["Operation · 稳定业务意图"] -->|"同事务登记"| B["Outbox"]
@@ -28,15 +29,16 @@ Artifact 之间的引用用于追溯证据和修订。任务节点之间的依�
 
 ## 2. Result Block、Artifact 与索引需求
 
-Result 是一次 Plan Node 执行的结果记录，直接关联 `task_id`、`plan_version_id`、`plan_node_id`。每轮执行以 `execution_id` 标识，一条 Result 及其所含 Artifact 构成逻辑上的 Result Block。一个 Plan Node 可以有多条 Result。Plan Node 保存计划定义、依赖、`required_state`、`preconditions` 和 `declared_effects`。运行状态和产物归入对应的 Result Block。
+Result 是一次 ActionNode 执行的结果记录，直接关联 `task_id`、`plan_version_id`、`action_node_id`。每轮执行以 `execution_id` 标识，Result 是包含该轮 Artifact 的 ResultBlock 的简称。一个 ActionNode 可以有多条 Result。ActionNode 保存计划定义、依赖、`required_state`、`preconditions` 和 `declared_effects`。完整执行历史与产物归入对应 ResultBlock，ActionNode 保存当前状态快照作为快速读取入口。Result 与 ResultBlock 指同一逻辑执行记录，不重复建立关联实体。
 
 | Artifact 类型 | 逻辑内容 |
 | --- | --- |
-| Execution Result | 执行状态、输入输出或引用、时间、`observed_effects`。观察到的影响与计划声明分别记录。 |
-| Observation | 工具调用的原始观察，例如超时、响应或日志。由 Gateway 或 Tool Adapter 提供，Runtime 持久化。 |
-| Evidence | 可引用的观察或凭据，带来源、时间、对象以及适用的 Operation 关联。 |
-| Hypothesis / Inference / Conclusion | Agent 生成的假设、基于证据的推断与调查结论，各自带类型和来源标记。 |
-| Other Outputs | 该轮执行产生的其他产物或引用。 |
+| `TOOL_INVOCATION` | 工具调用声明与记录，关联执行及适用的 Operation / Attempt。 |
+| `OBSERVATION` | 工具调用的原始观察，例如超时、响应或日志。由 Gateway 或 Tool Adapter 提供，Runtime 持久化。 |
+| `EVIDENCE` | 可引用的观察或凭据，带来源、时间、对象以及适用的 Operation 关联。 |
+| `HYPOTHESIS` / `INFERENCE` / `CONCLUSION` | Agent 生成的假设、基于证据的推断与调查结论，各自带类型和来源标记。 |
+| `DECISION` | Agent 的下一步行动选择及依据，Runtime 校验后记录。 |
+| `OTHER` | 该轮执行产生的其他产物或引用。 |
 
 Artifact 保留稳定引用、来源或产生者、时间和所属执行。Runtime 校验关联范围与证据引用。修订通过追加记录关联旧判断、修订理由及新依据。Agent 判断按其来源展示。外部 Operation 的终态须由匹配的权威凭据支持。逻辑归集允许 Artifact 使用结构化存储或引用原有证据记录，表、列、数据类型和载荷布局均待评审。
 
@@ -46,14 +48,24 @@ Artifact 保留稳定引用、来源或产生者、时间和所属执行。Runti
 | 本轮产物及调查过程 | 用 `execution_id` 查 Result 和所属 Artifact，按证据与修订引用追溯原始观察。 |
 | 重规划后查可复用结果 | 按原计划和节点找到候选 Result，结合新前置条件与证据有效性核验。经确认后引用原结果与产物，原记录保留其计划归属。 |
 
+### ActionNode 快照与执行块
+
+ActionNode 包含 `action_node_id`、`action_type`、`goal` / `description`、`required_state`、`preconditions`、`declared_effects`、`dependencies` 以及 Task / PlanVersion 归属。快照字段为 `current_status_snapshot`、`latest_execution_id`、`latest_result_block_id`、`snapshot_updated_at`、`status_summary`。
+
+ResultBlock 包含 `result_block_id`、`execution_id`、任务 / 版本 / 行动关联、执行状态、输入输出引用、时间、`observed_effects` 及多个 Artifact。`execution_id` 唯一标识执行轮次，与一个 ResultBlock 一一对应，具体主键与唯一约束待后续 DDL 评审。Artifact 保留类型、来源、产生者类别与身份、时间、内容、所属执行和证据 / 修订引用，可独立结构化存储，不要求嵌入单个 JSON。
+
+快照是已验收执行记录的物化视图，记录来源 execution_id，可从历史重建。未生成时可为空。更新 ResultBlock 与快照须由后续 Runtime 实现在同一事务内完成，并核验归属、执行顺序与并发前提。迟到结果保留在历史中，不能仅因晚到而覆盖较新的状态。快照时间用于追踪更新，不作为执行排序的唯一依据。并发条件检查本身不替代执行新旧判断。
+
+查询索引需覆盖 `(task_id, plan_version_id, action_node_id)` 的执行历史、执行排序和 `execution_id` 唯一定位；快照来源引用须保证同一行动归属。排序规则、索引列、快照一致性约束和重建算法均未实现，也未写入旧 Migration。
+
 ## 3. 旧 Migration 与目标模型差异
 
 下表的旧名称仅用于定位 [历史草案](../migrations/0001_initial_schema.sql)。后续单独评审 Migration 时按目标关系调整。
 
 | 旧设计 | 目标与后续调整 |
 | --- | --- |
-| `tasks`、`plan_versions`、`plan_nodes`、`plan_node_dependencies` | 保留 Task、版本化 DAG 和节点定义。计划发布仍校验版本归属与无环性。 |
-| `runtime.node_runs`、`node_run_id`、`run_no` | 旧表已经保存步骤执行结果。将这些字段映射到直接关联 Plan Node 的 Result，以 `execution_id` 标识执行，省去独立 NodeRun 概念。评审物理表名、键和排序索引。 |
+| `tasks`、`plan_versions`、`plan_nodes`、`plan_node_dependencies` | 保留 Task 与版本化 DAG，目标节点及依赖命名为 `action_nodes`、`action_node_dependencies`，关联键为 `action_node_id`；新增目标快照语义。计划发布仍校验版本归属与无环性。旧名称不代表目标架构。 |
+| `runtime.node_runs`、`node_run_id`、`run_no` | 旧表已经保存步骤执行结果。将这些字段映射到直接关联 ActionNode 的 Result，以 `execution_id` 标识执行，省去独立 NodeRun 概念。评审物理表名、键和排序索引。 |
 | `runtime.investigation_cases`、`runtime.investigation_items`、`runtime.investigation_item_evidence` | 独立 Investigation Ledger 及其 Ledger API 属于旧设计。调查内容与证据关联归入 Result Artifact，取消独立调查存储路径。保留现有人工升级语义，恢复上下文和人工决议如何落地另行评审。 |
 | `runtime.evidence_records`、`runtime.node_run_evidence` | 归入 Result Store 的 Evidence Artifact 及其引用关系。评审证据的结构化布局与引用方式，保留来源和终态校验。 |
 | `runtime.execution_events.node_run_id`、`case_id` 及相关外键、索引和派发检查 | 按目标 Result、`execution_id` 和 Artifact 关系调整旧关联。保留独立的 `attempt_id`，移除对旧调查表的依赖并评审恢复审计引用。 |
@@ -73,7 +85,7 @@ Artifact 保留稳定引用、来源或产生者、时间和所属执行。Runti
 
 租约令牌防止旧 Dispatcher 更新本地队列和结果投影。崩溃或线程停顿仍可能发生在持久化许可与 HTTP 发送之间。已释放的许可应视为可能发出的请求，计划变更后继续对账。Sandbox 的幂等绑定与截止时间限制外部重复效果。每次发送具有独立 `attempt_id`，同一消息可被多次领取。消息状态表示派发工作进度，Operation 状态表示当前业务结论。运行中变更操作结论与消息处置须使用同一事务，防止已确认终态仍留有可发送消息。
 
-目标模型中的派发事件关联 `attempt_id`、发起执行的 `execution_id` 及适用的 `operation_id`。一次执行可包含多个工具调用，一个 Operation 也可有多次 Attempt。Outbox 承载业务意图的可靠派发，Attempt 通过执行事件追踪。结果写回由执行引用定位原 Result。跨版本恢复仍按 `intent_key` 核验既有 Operation，并可引用通过重新验收的结果。若结果落账的事务响应丢失，先重读消息状态、操作结论和已有事件，再决定是否补记。单个事件序列的 `event_id` 用于排序和追踪。跨事务恢复以持久状态及显式关联为准。
+目标模型中的派发事件关联 `attempt_id`、发起执行的 `execution_id` 及适用的 `operation_id`。一次 ActionNode 执行可包含多个工具调用及多个 Operation Attempt，一个 Operation 也可有多次 Attempt。execution_id 与 attempt_id 不混用。Outbox 承载业务意图的可靠派发，Attempt 通过执行事件追踪。结果写回由执行引用定位原 Result。跨版本恢复仍按 `intent_key` 核验既有 Operation，并可引用通过重新验收的结果。若结果落账的事务响应丢失，先重读消息状态、操作结论和已有事件，再决定是否补记。单个事件序列的 `event_id` 用于排序和追踪。跨事务恢复以持久状态及显式关联为准。
 
 ## 5. Sandbox 事务和可配置参数
 
@@ -94,7 +106,7 @@ Artifact 保留稳定引用、来源或产生者、时间和所属执行。Runti
 
 | 问题 | 是否阻碍 MVP |
 | --- | --- |
-| Result / Artifact 的物理表结构、执行轮次排序、跨版本复用及证据引用约束 | **待单独评审。** 在实现持久化前确定。 |
+| ActionNode 快照事务与迟到结果规则、ResultBlock / Artifact 物理结构、执行轮次排序、跨版本复用及证据引用约束 | **待单独评审。** 在实现持久化前确定。 |
 | Agent State 的加载边界、Checkpoint 与持久记录的对齐、恢复决议的存放位置 | **待确认。** 保留所需关联与恢复语义，按实际恢复用例评审。 |
 | 如何确认重规划中的节点仍代表同一业务意图 | **阻碍自动写入。** MVP 须实现稳定意图引用与复用校验。取消订单可先从已有绑定或人工确认的独立意图入手。 |
 | 到期预留何时封闭 | **阻碍到期后自动收敛。** MVP 可先使用 Sandbox 内的周期扫描，复用预留行锁。未接纳的过期操作按契约可保留未知。 |

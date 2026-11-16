@@ -18,16 +18,16 @@ flowchart LR
     S --> P
 ```
 
-Plan Graph 保存版本化任务计划。每次 Plan Node 执行以 `execution_id` 标识，直接关联一条 Result。Result Block 可包含多个 Artifact，例如工具观察、证据和 Agent 的调查判断。Runtime 通过 Result Store 统一持久化这些记录。Agent State 从所需计划与结果中组织工作上下文，LangGraph Checkpoint 保存编排进度。外部调用经 Gateway，Trading Sandbox 提供权威业务结果和提交凭据。详见[架构文档](docs/ARCHITECTURE.md)。
+Plan Graph 保存版本化任务计划。每次 ActionNode 执行以 `execution_id` 唯一标识，直接关联一个 ResultBlock。ActionNode 保存行动定义与从已验收记录生成的当前状态快照；快照记录来源执行，可由完整历史重建。迟到结果不能无条件覆盖更新状态，事务一致性待实现。Result Block 可包含多个 Artifact，例如工具观察、证据和 Agent 的调查判断。Runtime 通过 Result Store 统一持久化这些记录。Agent State 从 PlanGraph、ActionNode 快照、ResultBlock 和必要历史组织工作上下文，LangGraph Checkpoint 保存编排进度。外部调用经 Gateway，Trading Sandbox 提供权威业务结果和提交凭据。详见[架构文档](docs/ARCHITECTURE.md)。
 
 ## 技术栈与进度
 
-当前使用 Python 3.11+、uv、FastAPI、Pydantic、SQLAlchemy 2.0、psycopg 3 和 Docker Compose 中的 PostgreSQL 17。测试使用 pytest 和 HTTPX，静态检查使用 Ruff 和 ty。v0.1 已选定 LangGraph，计划从 M1 引入。当前可运行的是 M0 健康检查。现有 Migration 是尚未执行的旧设计草案，目标逻辑模型待单独评审。详见 [Schema 设计](docs/SCHEMA_DESIGN.md)。
+当前使用 Python 3.11+、uv、FastAPI、Pydantic、SQLAlchemy 2.0、psycopg 3 和 Docker Compose 中的 PostgreSQL 17。测试使用 pytest 和 HTTPX，静态检查使用 Ruff 和 ty。已添加 LangGraph 与显式 langchain-core 依赖；M1 当前仅有类型、协议和函数签名脚手架，尚无可运行 Agent Loop。当前可运行的是 M0 健康检查。现有 Migration 是尚未执行的旧设计草案，目标逻辑模型待单独评审。详见 [Schema 设计](docs/SCHEMA_DESIGN.md)。
 
 | 阶段 | 交付内容 | 进度 |
 | --- | --- | --- |
 | M0 基础环境 | FastAPI 健康端点、PostgreSQL 连通性和测试。 | 已完成 |
-| M1 最小 Agent 垂直切片 | 定义 LangGraph Agent State，跑通 LLM Agent Loop、至少两个只读调查工具、动态决策及经 Runtime 读取和追加 Result Artifact。 | 待架构评审 |
+| M1 最小 Agent 垂直切片 | 定义 LangGraph Agent State，跑通 LLM Agent Loop、至少两个只读调查工具、动态决策及经 Runtime 读取和追加 Result Artifact。 | 脚手架完成，核心实现待编写 |
 | M2 订单 Sandbox 和可靠执行 | 实现订单操作与权威查询、Operation、Attempt、Gateway 派发、Outbox 与幂等执行。 | 接口有草案，待实现 |
 | M3 故障恢复 | 实现 `UNKNOWN` 的权威对账、Checkpoint 恢复、进程崩溃接管和受约束恢复。 | 待实现 |
 | M4 故障注入和工程验证 | 增加自动化、并发与故障恢复测试，记录恢复成功率、重复副作用、工具调用次数和耗时。 | 待实现 |
@@ -71,3 +71,30 @@ $env:TEST_DATABASE_URL = 'postgresql+psycopg://agentlab:dev_only_password@127.0.
 uv run pytest
 Remove-Item Env:TEST_DATABASE_URL
 ```
+
+## M1 脚手架边界
+
+```text
+agent/
+  state.py                  # Agent State 工作上下文类型
+  graph.py                  # LangGraph 构建签名，尚未组装图
+  nodes/__init__.py
+  nodes/investigate.py       # 调查节点占位
+  nodes/router.py            # 条件路由占位
+  prompts/investigator.md    # 提示词 TODO
+gateway/
+  contracts.py              # 工具与 Operation 绑定类型
+  registry.py               # 注册协议
+  executor.py               # 派发协议
+runtime/
+  __init__.py
+  result_store.py            # ActionNode / ResultBlock / Artifact 与存储协议
+tests/
+  test_agent_state.py
+  test_agent_graph.py
+  test_gateway.py
+```
+
+PlanGraph → ActionNode → ResultBlock → Artifacts；一个行动可多轮执行，一个结果块可含多个产物。Artifact 类型为 `TOOL_INVOCATION`、`OBSERVATION`、`EVIDENCE`、`HYPOTHESIS`、`INFERENCE`、`DECISION`、`CONCLUSION`、`OTHER`。`execution_id` 与外部 Operation 派发的 `attempt_id` 独立。
+
+本次未选择 LLM Provider，基础导入测试不需要 API Key、网络服务或数据库。图构建、调查和路由明确抛出 `NotImplementedError`；Registry、Executor、ResultStore 是未实现的 Protocol。类型不提供权限、引用完整性或事务保证。真实推理、Tool Calling、调查策略、Result Store 数据库操作、快照并发与重建、Checkpoint 恢复由项目负责人后续实现。LangGraph 的状态与图接口依据[官方 Graph API](https://docs.langchain.com/oss/python/langgraph/graph-api)，本次仅引用类型，不组装可运行流程。

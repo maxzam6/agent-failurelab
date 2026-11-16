@@ -2,7 +2,7 @@
 
 **Autonomous Investigation & Recovery Agent**
 
-本文记录 v0.1 的项目定位和已确定的架构边界。M0 已具备 FastAPI 健康检查和 Docker Compose 中的 PostgreSQL 17。`agent`、`gateway`、`fault_injector`、`evaluation` 目前是预留包。现有 Migration 是尚未执行的旧设计草案。M1 等待架构评审通过。
+本文记录 v0.1 的项目定位和已确定的架构边界。M0 已具备 FastAPI 健康检查和 Docker Compose 中的 PostgreSQL 17。`agent`、`gateway`、`runtime` 已建立类型、协议和函数签名脚手架；`fault_injector`、`evaluation` 仍是预留包。现有 Migration 是尚未执行的旧设计草案。LangGraph 依赖已加入，M1 的 LLM、工具调用和持久化逻辑尚未实现，等待项目负责人编写。
 
 ## 1. 项目目标与范围
 
@@ -55,9 +55,25 @@ Agent 决定调查方向与拟采取的动作。Runtime 校验并记录实际调
 
 ### Plan Graph 和线性 Result Store
 
-Plan Graph 表示整个 Task 的执行计划。每个 Plan Version 是独立的有向无环图（DAG）快照。Agent 根据执行结果提出计划调整，Runtime 核验并发布新版本。Plan Node 以 `task_id`、`plan_version_id`、`plan_node_id` 标识，保存计划定义、`required_state`、`preconditions` 和 `declared_effects`。依赖边在同一计划版本内连接前置节点和后继节点。
+Plan Graph 表示整个 Task 的执行计划。每个 Plan Version 是独立的有向无环图（DAG）快照。Agent 根据执行结果提出计划调整，Runtime 核验并发布新版本。ActionNode 以 `task_id`、`plan_version_id`、`action_node_id` 标识，保存计划定义、`required_state`、`preconditions` 和 `declared_effects`。依赖边在同一计划版本内连接前置节点和后继节点。
 
-Result Store 线性保存 Result。每条 Result 以同样的三列直接关联计划节点，并用 `execution_id` 区分执行轮次。Result 是一次节点执行的记录，Result Block 是它与所含 Artifact 的逻辑集合。一次执行对应一条 Result，一个节点可以有多条 Result。计划定义留在 Plan Node，执行状态、输入输出、时间和 `observed_effects` 等实际记录归入 Result Block。通过节点关联查询全部结果或最近一次执行，通过 `execution_id` 和引用追溯证据与推断。详见 [Schema 设计](SCHEMA_DESIGN.md)。
+Result Store 线性保存 Result。每条 Result 以同样的三列直接关联计划节点，并用 `execution_id` 区分执行轮次。Result 是 ResultBlock 的简称，表示一次节点执行及其 Artifact 集合，不另建两层实体。一次执行对应一个 ResultBlock，一个节点可以有多个 ResultBlock。行动定义留在 ActionNode，执行状态、输入输出、时间和 `observed_effects` 等完整记录归入 ResultBlock；ActionNode 另保存已验收执行记录生成的当前状态快照。通过节点关联查询全部结果或最近一次执行，通过 `execution_id` 和引用追溯证据与推断。详见 [Schema 设计](SCHEMA_DESIGN.md)。
+
+### ActionNode 与当前状态快照
+
+ActionNode 的定义字段包括 `action_node_id`、`action_type`、`goal` / `description`、`required_state`、`preconditions`、`declared_effects` 和 `dependencies`，并带任务与版本归属。查询字段包括 `current_status_snapshot`、`latest_execution_id`、`latest_result_block_id`、`snapshot_updated_at` 和 `status_summary`。
+
+快照是从已验收执行记录生成的物化视图，可从历史 ResultBlock 重建，不是独立权威数据。未形成快照时字段可为空，不能误读为已执行。`latest_execution_id` 标记快照来源，相关 ResultBlock 必须属于同一行动及版本。这里“最新”指被验收并允许更新投影的执行，不按响应到达时间排序。迟到结果保留历史，不能无条件覆盖更新的快照。后续 Runtime 必须在同一事务内保存执行记录并条件更新快照；执行排序、并发控制和重建算法仍待评审，脚手架不提供这些保证。
+
+```mermaid
+flowchart LR
+    P["PlanGraph · 每个 PlanVersion 一个 DAG"] --> N["ActionNode · 行动定义与依赖"]
+    N -->|"一次执行一个 execution_id"| R["ResultBlock · 每轮一个块"]
+    R --> A["Artifacts · 来源、时间、引用"]
+    R -->|"验收后物化，可重建"| S["ActionNode 当前状态快照"]
+    S -->|"按需装载"| C["Agent State"]
+    R -->|"必要历史与引用"| C
+```
 
 ### 执行状态
 
@@ -90,11 +106,11 @@ Result Store 线性保存 Result。每条 Result 以同样的三列直接关联�
 - **撤销后如何保留成功。** 成功事件永久记录当时的验收结果。回执被撤销后，独立且充分的提交证据可继续支持当前 `SUCCEEDED`。如果唯一成功依据失效，追加更正，将节点和操作的当前结果恢复为 `UNKNOWN`，直到有新的权威证据。只有明确失败的证据才支持 `FAILED`。更正不触发自动重发。
 - **派发前复核。** MVP 按场景规则检查所用证据和直接前置条件。条件不足时阻塞待执行步骤，对受影响的已派发操作按需对账。沿 DAG 自动定位并传播多级失效属于后续能力。
 
-### Plan Node、Result、Operation 与 Attempt
+### ActionNode、Result、Operation 与 Attempt
 
 | 对象 | 生命周期与标识 |
 | --- | --- |
-| Plan Node | 任务步骤。写节点以任务范围内稳定的 `intent_key` 关联零个或一个已登记 Operation。只读调查可引用所查询的操作。 |
+| ActionNode | 任务步骤。一次行动执行可涉及多个工具调用和 Operation Attempt；每项写业务意图以任务范围内稳定的 `intent_key` 复用已登记 Operation。只读调查可引用所查询的操作。 |
 | Result | 以 `execution_id` 区分一次节点执行，记录上述执行状态及该轮产物。一次执行可包含多个工具调用。 |
 | Operation | 一次具体的业务意图。登记后为 `REGISTERED`，派发许可释放或核实 Sandbox 已接纳后为 `IN_FLIGHT`。结果缺失时进入 `UNKNOWN`。匹配的权威凭据支持 `COMMITTED` 或 `DEFINITELY_NOT_EXECUTED`。证据冲突时冻结受影响的写入，无法维持原判定时更正为 `UNKNOWN` 并保留此前事件。 |
 | Attempt | 一次具体的派发，每个实际请求必须有独立 `attempt_id`，带派发时间、该次请求的响应超时、执行者及传输观察。发送前登记为 `PREPARED`，释放派发许可时进入 `DISPATCHING`。响应落账后为 `RESPONSE_RECEIVED`，超时或恢复时缺少持久响应则为 `UNOBSERVED`，记录具体原因。只有明确撤回未释放的派发许可或有等价证明时，才可标记 `NOT_SENT`。迟到响应作为新证据追加。 |
@@ -112,19 +128,20 @@ Result Store 线性保存 Result。每条 Result 以同样的三列直接关联�
 
 ## 4. Result Store 与 Artifact
 
-Runtime 通过同一 Result Store 保存执行结果和调查历史。每个 Result Block 按执行归集多个 Artifact。Artifact 保留类型、产生者或来源、时间、关联执行及相关证据引用。内容可结构化存储或引用已有记录，物理布局留待 Schema 评审。
+Runtime 通过同一 Result Store 保存执行结果和调查历史。每个 ResultBlock 按执行归集多个 Artifact。Result 与 ResultBlock 在本文表示同一次执行记录，不另建一层实体。执行状态、输入输出、时间与 observed_effects 归入块的执行元数据；Artifact 类型固定为下表八种。Artifact 保留类型、产生者或来源、时间、关联执行及相关证据引用。内容可结构化存储或引用已有记录，物理布局留待 Schema 评审。
 
 ### 记录类型与来源
 
 | 记录 | 产生者 | 取消订单响应丢失示例 |
 | --- | --- | --- |
-| Execution Result | Runtime 根据工具记录、验收条件与状态规则记录。 | 保存执行状态、输入输出、时间及 `observed_effects`。缺少响应时保留 `UNKNOWN`。 |
-| 原始观察（Observation） | Tool Adapter / Runtime 产生或捕获工具原始返回，Runtime 自动记录。 | Gateway 等待响应超时。随后的 Sandbox 查询返回 `COMMITTED` 和提交凭据。 |
-| 证据（Evidence） | Tool Adapter 或 Runtime 为观察附加来源、时间和对象等元数据，形成可引用记录。 | 超时记录支持“截止前未收到响应”。匹配操作 ID 和参数指纹的 Sandbox 凭据支持“订单取消已提交”。 |
-| 假设（Hypothesis） | Agent 提出可验证的解释。 | 请求可能已提交，响应在返回途中丢失。 |
-| 推断（Inference） | Agent 根据证据及其限制推理，附引用和不确定性。 | 权威凭据证实提交，超时说明调用方未及时收到响应，现有信息仍无法定位响应丢失的具体环节。 |
-| 结论建议（Conclusion） | Agent 提议假设验证结果和最终结论，Runtime 校验结构、权限和引用后记录。 | 匹配的凭据支持原取消操作已提交，Agent 建议复用结果并恢复后继节点。响应丢失原因继续保留未判定。 |
-| Other Outputs | 由对应步骤产生，Runtime 记录来源和引用。 | 保存本轮调查摘要或其他可供后续步骤使用的输出。 |
+| `TOOL_INVOCATION` | Gateway / Runtime。 | 保存工具名、参数引用、关联执行及适用的 Operation / Attempt 引用。 |
+| `DECISION` | Agent 提议，Runtime 校验。 | 保存下一步行动选择、依据与停止或升级建议。 |
+| `OBSERVATION` | Tool Adapter / Runtime 产生或捕获工具原始返回，Runtime 自动记录。 | Gateway 等待响应超时。随后的 Sandbox 查询返回 `COMMITTED` 和提交凭据。 |
+| `EVIDENCE` | Tool Adapter 或 Runtime 为观察附加来源、时间和对象等元数据，形成可引用记录。 | 超时记录支持“截止前未收到响应”。匹配操作 ID 和参数指纹的 Sandbox 凭据支持“订单取消已提交”。 |
+| `HYPOTHESIS` | Agent 提出可验证的解释。 | 请求可能已提交，响应在返回途中丢失。 |
+| `INFERENCE` | Agent 根据证据及其限制推理，附引用和不确定性。 | 权威凭据证实提交，超时说明调用方未及时收到响应，现有信息仍无法定位响应丢失的具体环节。 |
+| `CONCLUSION` | Agent 提议假设验证结果和最终结论，Runtime 校验结构、权限和引用后记录。 | 匹配的凭据支持原取消操作已提交，Agent 建议复用结果并恢复后继节点。响应丢失原因继续保留未判定。 |
+| `OTHER` | 由对应步骤产生，Runtime 记录来源和引用。 | 保存本轮调查摘要或其他可供后续步骤使用的输出。 |
 
 Runtime 将假设、推断与结论建议标记为 Agent 生成的判断，并与工具原始观察和外部证据区分。Agent 可以记录使用的 Tool 或 Skill 版本、证据、剩余信息缺口及下一步建议。外部操作的终态由 Runtime 依据 Sandbox 或相应外部系统的权威记录核验。
 
@@ -194,8 +211,8 @@ flowchart TD
 
 | 数据边界 | 主要记录 |
 | --- | --- |
-| Runtime 计划 | `tasks`、`plan_versions`、`plan_nodes`、`plan_node_dependencies` 保存计划版本和 DAG。 |
-| Runtime 执行与调查 | Result 直接关联 Plan Node，按 `execution_id` 归集执行与调查 Artifact。执行事件保留 Attempt、预算、状态迁移与审计。 |
+| Runtime 计划 | `tasks`、`plan_versions`、`action_nodes`、`action_node_dependencies` 保存计划版本和 DAG。 |
+| Runtime 执行与调查 | Result 直接关联 ActionNode，按 `execution_id` 归集执行与调查 Artifact。执行事件保留 Attempt、预算、状态迁移与审计。 |
 | Runtime 派发 | `operations` 保存业务意图及当前已知结果，`outbox_messages` 保存可恢复的派发进度。 |
 | Sandbox | `orders` 和 `operation_bindings` 保存订单、幂等绑定与权威终态。 |
 
@@ -210,7 +227,7 @@ v0.1 采用 LangGraph 作为 Agent 编排基础，从 M1 开始实现。编排�
 | LangGraph | 编排 Agent 节点执行、LLM 调用、Tool Calling、条件路由和调查循环。根据 Agent 对新证据的判断继续调查或调整计划。提供 Checkpoint 和 Interrupt / Resume。恢复时节点可能重跑，外部调用仍经过 Gateway。 [LangGraph Graph API](https://docs.langchain.com/oss/python/langgraph/graph-api) · [持久化](https://docs.langchain.com/oss/python/langgraph/persistence) · [Interrupts](https://docs.langchain.com/oss/python/langgraph/interrupts) |
 | 项目自有逻辑 | Agent 的调查与决策逻辑、证据组织与验证、Result 持久化、Tool Contract 和调用约束、Operation、幂等、Outbox、`UNKNOWN` 对账与安全恢复。 |
 
-Agent State 是当前运行的工作上下文，包括活动节点、必要的计划片段、对话消息、证据引用和当前调查信息。启动或恢复时，从持久化的 Plan、Result 和必要历史组织该上下文，模型只接收本轮所需节点、依赖与证据。Plan Graph 保持任务计划的权威定义。Checkpoint 保存编排状态与恢复位置，恢复后通过 Runtime 重新读取业务状态、Operation 和 Result，核验引用再继续。PostgreSQL 保存 Runtime 的权威业务持久记录，Sandbox 的事务凭据用于确认外部业务结果。
+Agent State 是当前运行的工作上下文，包括活动节点、必要的计划片段、对话消息、证据引用和当前调查信息。启动或恢复时，从 PlanGraph、ActionNode 状态快照、ResultBlock 和必要历史组织该上下文，模型只接收本轮所需节点、依赖与证据。Plan Graph 保持任务计划的权威定义。Checkpoint 保存编排状态与恢复位置，恢复后通过 Runtime 重新读取业务状态、Operation 和 Result，核验引用再继续。PostgreSQL 保存 Runtime 的权威业务持久记录，Sandbox 的事务凭据用于确认外部业务结果。
 
 ## 10. 工程验证与验收
 
@@ -233,7 +250,7 @@ MVP 包含可运行的 LangGraph Agent、明确的 Agent State、至少两个只
 | 阶段 | 交付内容 |
 | --- | --- |
 | M0 基础环境 | 已完成。FastAPI 健康端点、PostgreSQL 连通性及测试。 |
-| M1 最小 Agent 垂直切片 | 架构评审通过后，定义 LangGraph Agent State，运行 LLM Agent Loop 和 Tool Calling。通过 Gateway 注册至少两个只读工具，例如查询已授权的执行事件和探测数据库健康。依据结果选择下一步，通过 Runtime 读取 Result 并追加调查 Artifact。 |
+| M1 最小 Agent 垂直切片 | 当前仅完成工程脚手架。后续由项目负责人实现 LangGraph Agent State 装载，并运行 LLM Agent Loop 和 Tool Calling。通过 Gateway 注册至少两个只读工具，例如查询已授权的执行事件和探测数据库健康。依据结果选择下一步，通过 Runtime 读取 Result 并追加调查 Artifact。 |
 | M2 订单 Sandbox 和可靠执行 | 实现订单操作、Operation、Attempt、Gateway 写派发、Outbox 和幂等执行。 |
 | M3 故障恢复 | 完成 `UNKNOWN` 的权威对账、Checkpoint 恢复、进程崩溃接管与受约束恢复。 |
 | M4 故障注入和工程验证 | 自动化、并发与故障恢复测试，记录恢复成功率、重复副作用、工具调用次数和耗时。 |
