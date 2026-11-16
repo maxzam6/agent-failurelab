@@ -15,6 +15,7 @@ from sqlalchemy.orm import Mapper, Session, sessionmaker
 
 from agent.context_models import (
     ContextPermissionError,
+    ContextReferenceError,
     ContextRequest,
     ContextScope,
     ContextStatus,
@@ -1038,6 +1039,13 @@ async def test_context_bundle_reads_postgres_with_scoped_artifacts(
     assert artifacts.source_refs == (local.artifact_id,)
     assert isinstance(artifacts.content, tuple) and len(artifacts.content) == 1
     assert str(foreign.artifact_id) not in artifacts.model_dump_json()
+    for invalid_scope in (
+        scope.model_copy(update={"execution_id": other_lease.execution_id}),
+        scope.model_copy(update={"plan_version_id": uuid4()}),
+        scope.model_copy(update={"action_node_id": other_action}),
+    ):
+        with pytest.raises(ContextReferenceError):
+            await ContextService(runtime).build_context(invalid_scope, needs[0])
     stranger = PostgresRuntime(database[1], actor_id="another-owner")
     with pytest.raises(ContextPermissionError):
         await ContextService(stranger).build_context(scope, needs[0])

@@ -48,10 +48,12 @@ _TRANSIENT_SQLSTATES = {
 def _is_transient(exc: BaseException) -> bool:
     if isinstance(exc, (ConnectionError, TimeoutError, DatabasePoolTimeout)):
         return True
-    return isinstance(exc, DBAPIError) and (
-        exc.connection_invalidated
-        or getattr(exc.orig, "sqlstate", None) in _TRANSIENT_SQLSTATES
-    )
+    if not isinstance(exc, DBAPIError):
+        return False
+    sqlstate = getattr(exc.orig, "sqlstate", None)
+    if sqlstate is not None:
+        return sqlstate in _TRANSIENT_SQLSTATES
+    return exc.connection_invalidated
 
 
 @dataclass(frozen=True)

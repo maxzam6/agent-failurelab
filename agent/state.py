@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 from typing import Annotated, cast
 from uuid import UUID
 
-from langchain_core.messages import BaseMessage
+from langchain_core.messages import BaseMessage, ToolMessage
 from langgraph.graph.message import Messages, add_messages
 
 
@@ -19,8 +19,16 @@ def merge_messages(
     previous: list[BaseMessage], current: list[BaseMessage]
 ) -> list[BaseMessage]:
     """Preserve LangGraph message ID edits and bound the stored message window."""
-    merged = add_messages(cast(Messages, previous), cast(Messages, current))
-    return cast(list[BaseMessage], merged)[-32:]
+    merged = cast(
+        list[BaseMessage],
+        add_messages(cast(Messages, previous), cast(Messages, current)),
+    )
+    window = merged[-32:]
+    # The corresponding assistant tool call may have fallen outside the window.
+    start = 0
+    while start < len(window) and isinstance(window[start], ToolMessage):
+        start += 1
+    return window[start:]
 
 
 @dataclass

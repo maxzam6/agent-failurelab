@@ -5,7 +5,8 @@ from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
 import pytest
-from langchain_core.messages import BaseMessage, HumanMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
+from psycopg.errors import InsufficientPrivilege
 from sqlalchemy.exc import NoResultFound, OperationalError, ProgrammingError
 
 from agent.context_models import (
@@ -437,3 +438,34 @@ async def test_history_returns_a_bounded_window(
     (item,) = bundle.items
     assert item.status is ContextStatus.INCOMPLETE
     assert item.source_refs == tuple(row.execution_id for row in rows[-50:])
+
+
+def test_message_window_drops_tool_response_if_its_call_was_trimmed() -> None:
+    messages: list[BaseMessage] = [
+        AIMessage(content="", tool_calls=[{"id": "old", "name": "lookup", "args": {}}]),
+        ToolMessage(content="old observation", tool_call_id="old"),
+        *[HumanMessage(content=str(i)) for i in range(29)],
+        AIMessage(content="", tool_calls=[{"id": "new", "name": "lookup", "args": {}}]),
+        ToolMessage(content="current observation", tool_call_id="new"),
+    ]
+    window = merge_messages([], messages)
+    assert window == messages[2:]
+
+
+async def test_explicit_database_permission_failure_does_not_retry_an_invalidated_connection(
+    scope: ContextScope, store: AsyncMock
+) -> None:
+    store.get_action_node.side_effect = OperationalError(
+        "privileged SQL",
+        {},
+        InsufficientPrivilege("secret"),
+        connection_invalidated=True,
+    )
+    sleep = AsyncMock()
+    with pytest.raises(ContextUnavailableError) as caught:
+        await ContextService(store, sleep=sleep).build_context(
+            scope, need(NeedType.ACTION_STATUS)
+        )
+    assert caught.value.attempts == 1
+    assert "secret" not in str(caught.value)
+    sleep.assert_not_awaited()
