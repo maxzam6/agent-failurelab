@@ -1,0 +1,625 @@
+"""事务型 Runtime；每次调用独立 Session，在工作线程执行同步 psycopg。
+
+actor_id 是应用认证后注入的可信身份，不能从模型输出或请求体取值。
+任何网络或模型调用都必须发生在本服务事务外。
+"""
+
+import asyncio
+from collections.abc import Callable
+from datetime import datetime, timedelta
+from typing import Literal, TypeVar
+from uuid import UUID, uuid4
+
+from sqlalchemy import func, select, text
+from sqlalchemy.orm import Session, sessionmaker
+
+from runtime.models import (
+    ActionRow,
+    ArtifactRow,
+    DependencyRow,
+    LedgerRow,
+    PlanRow,
+    ResultRow,
+    RevisionRow,
+    TaskRow,
+)
+from runtime.repositories import (
+    ActionNodeRepository,
+    ArtifactRepository,
+    LedgerRepository,
+    PlanRepository,
+    ResultRepository,
+    TaskRepository,
+)
+from runtime.result_store import (
+    ActionContext,
+    ActionDefinition,
+    ActionLedger,
+    ActionNode,
+    ActionWriterConflict,
+    Artifact,
+    Completion,
+    IdempotencyConflict,
+    InvalidTransition,
+    LedgerRevision,
+    LedgerRevisionConflict,
+    LedgerUpdate,
+    ReferenceError,
+    ResultBlock,
+    WriterLease,
+)
+
+T = TypeVar("T")
+
+
+class PostgresRuntime:
+    def __init__(
+        self,
+        sessions: sessionmaker[Session],
+        *,
+        actor_id: str,
+        lease_seconds: int = 30,
+        producer_kind: Literal["AGENT", "TOOL", "RUNTIME", "EXTERNAL_SYSTEM"] = "AGENT",
+    ) -> None:
+        if not actor_id or lease_seconds <= 0:
+            raise ValueError("actor_id and positive lease_seconds required")
+        self.sessions = sessions
+        self.actor_id = actor_id
+        self.lease_seconds = lease_seconds
+        self.producer_kind = producer_kind
+
+    async def _run(self, operation: Callable[[Session], T]) -> T:
+        def transaction() -> T:
+            with self.sessions.begin() as session:
+                return operation(session)
+
+        return await asyncio.to_thread(transaction)
+
+    def _task(self, session: Session, task_id: UUID, *, lock: bool = False) -> TaskRow:
+        task = TaskRepository(session).get(task_id, lock=lock)
+        if task.requested_by != self.actor_id:
+            raise PermissionError("task belongs to another actor")
+        return task
+
+    def _action(
+        self,
+        session: Session,
+        action_id: UUID,
+        task_id: UUID | None = None,
+        *,
+        lock: bool = True,
+    ) -> ActionRow:
+        action = ActionNodeRepository(session).get(action_id, lock=lock)
+        plan = PlanRepository(session).get(action.plan_version_id)
+        if task_id is not None and plan.task_id != task_id:
+            raise ReferenceError("action/task mismatch")
+        self._task(session, plan.task_id)
+        return action
+
+    @staticmethod
+    def _now(session: Session) -> datetime:
+        return session.scalars(select(func.clock_timestamp())).one()
+
+    def _writer(self, session: Session, lease: WriterLease) -> ActionRow:
+        action = self._action(session, lease.action_node_id)
+        if (
+            action.active_execution_id != lease.execution_id
+            or action.writer_token != lease.writer_token
+            or action.lease_generation != lease.lease_generation
+            or action.lease_expires_at is None
+            or action.lease_expires_at <= self._now(session)
+        ):
+            raise ActionWriterConflict("expired or superseded writer")
+        return action
+
+    @staticmethod
+    def _lease(action: ActionRow) -> WriterLease:
+        assert action.active_execution_id is not None
+        assert action.writer_token is not None
+        assert action.lease_expires_at is not None
+        return WriterLease(
+            action_node_id=action.action_node_id,
+            execution_id=action.active_execution_id,
+            writer_token=action.writer_token,
+            lease_generation=action.lease_generation,
+            lease_expires_at=action.lease_expires_at,
+        )
+
+    def _grant(
+        self, session: Session, action: ActionRow, execution_id: UUID
+    ) -> WriterLease:
+        action.active_execution_id = execution_id
+        action.writer_token = uuid4()
+        action.lease_generation += 1
+        action.lease_expires_at = self._now(session) + timedelta(
+            seconds=self.lease_seconds
+        )
+        session.flush()
+        return self._lease(action)
+
+    def _refs(self, session: Session, action: ActionRow, refs: list[UUID]) -> None:
+        if not refs:
+            return
+        task_id = PlanRepository(session).get(action.plan_version_id).task_id
+        found = session.scalars(
+            select(ArtifactRow.artifact_id)
+            .join(ResultRow, ArtifactRow.execution_id == ResultRow.execution_id)
+            .join(ActionRow, ResultRow.action_node_id == ActionRow.action_node_id)
+            .join(PlanRow, ActionRow.plan_version_id == PlanRow.plan_version_id)
+            .where(ArtifactRow.artifact_id.in_(refs), PlanRow.task_id == task_id)
+        ).all()
+        if set(found) != set(refs):
+            raise ReferenceError("artifact reference missing or outside task")
+
+    def _context(
+        self, session: Session, action: ActionRow, since_revision: int | None = None
+    ) -> ActionContext:
+        ledger = LedgerRepository(session).get(action.action_node_id)
+        if since_revision is not None and not 0 <= since_revision <= ledger.revision:
+            raise ValueError("invalid since_revision")
+        query = select(RevisionRow).where(
+            RevisionRow.action_node_id == action.action_node_id
+        )
+        if since_revision is not None:
+            query = query.where(RevisionRow.revision > since_revision)
+        revisions = session.scalars(query.order_by(RevisionRow.revision)).all()
+        return ActionContext(
+            action=ActionNode.model_validate(action),
+            ledger=ActionLedger.model_validate(ledger),
+            result_blocks=[
+                ResultBlock.model_validate(r)
+                for r in ResultRepository(session).for_action(action.action_node_id)
+            ],
+            ledger_revisions=[LedgerRevision.model_validate(r) for r in revisions],
+        )
+
+    async def create_task(self, *, objective: str) -> UUID:
+        def work(session: Session) -> UUID:
+            task_id = uuid4()
+            session.add(
+                TaskRow(
+                    task_id=task_id, objective=objective, requested_by=self.actor_id
+                )
+            )
+            return task_id
+
+        return await self._run(work)
+
+    async def create_plan(self, *, task_id: UUID) -> UUID:
+        def work(session: Session) -> UUID:
+            self._task(session, task_id, lock=True)
+            version = (
+                session.scalar(
+                    select(func.max(PlanRow.version_no)).where(
+                        PlanRow.task_id == task_id
+                    )
+                )
+                or 0
+            )
+            plan_id = uuid4()
+            session.add(
+                PlanRow(
+                    plan_version_id=plan_id,
+                    task_id=task_id,
+                    version_no=version + 1,
+                    status="DRAFT",
+                )
+            )
+            return plan_id
+
+        return await self._run(work)
+
+    async def initialize_action(self, *, action: ActionDefinition) -> ActionContext:
+        def work(session: Session) -> ActionContext:
+            plan = PlanRepository(session).get(action.plan_version_id, lock=True)
+            self._task(session, plan.task_id)
+            if plan.status != "DRAFT":
+                raise InvalidTransition("action creation requires draft")
+            row = ActionRow(**action.model_dump())
+            session.add(row)
+            session.flush()
+            session.add(LedgerRow(action_node_id=row.action_node_id))
+            session.flush()
+            return self._context(session, row)
+
+        return await self._run(work)
+
+    async def add_dependency(
+        self, *, plan_version_id: UUID, action_node_id: UUID, depends_on_id: UUID
+    ) -> None:
+        def work(session: Session) -> None:
+            plan = PlanRepository(session).get(plan_version_id, lock=True)
+            self._task(session, plan.task_id)
+            if plan.status != "DRAFT":
+                raise InvalidTransition("published dependencies immutable")
+            session.add(
+                DependencyRow(
+                    plan_version_id=plan_version_id,
+                    action_node_id=action_node_id,
+                    depends_on_id=depends_on_id,
+                )
+            )
+            session.flush()
+
+        await self._run(work)
+
+    async def remove_dependency(
+        self, *, plan_version_id: UUID, action_node_id: UUID, depends_on_id: UUID
+    ) -> bool:
+        """Delete a draft edge. Return False if the edge is already absent."""
+
+        def work(session: Session) -> bool:
+            plan = PlanRepository(session).get(plan_version_id, lock=True)
+            self._task(session, plan.task_id)
+            if plan.status != "DRAFT":
+                raise InvalidTransition("published dependencies immutable")
+            edge = session.get(
+                DependencyRow, (plan_version_id, action_node_id, depends_on_id)
+            )
+            if edge is None:
+                return False
+            session.delete(edge)
+            return True
+
+        return await self._run(work)
+
+    async def publish_plan(self, *, plan_version_id: UUID) -> None:
+        def work(session: Session) -> None:
+            target = PlanRepository(session).get(plan_version_id)
+            self._task(session, target.task_id, lock=True)
+            target = session.scalars(
+                select(PlanRow)
+                .where(PlanRow.plan_version_id == plan_version_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            ).one()
+            if target.status != "DRAFT":
+                raise InvalidTransition("only draft can be published")
+            nodes = set(
+                session.scalars(
+                    select(ActionRow.action_node_id).where(
+                        ActionRow.plan_version_id == plan_version_id
+                    )
+                )
+            )
+            edges = session.scalars(
+                select(DependencyRow).where(
+                    DependencyRow.plan_version_id == plan_version_id
+                )
+            ).all()
+            pending = {node: set() for node in nodes}
+            for edge in edges:
+                pending[edge.action_node_id].add(edge.depends_on_id)
+            while pending:
+                ready = {node for node, deps in pending.items() if not deps}
+                if not ready:
+                    raise InvalidTransition("plan contains a cycle")
+                pending = {
+                    node: deps - ready
+                    for node, deps in pending.items()
+                    if node not in ready
+                }
+            active = session.scalar(
+                select(PlanRow).where(
+                    PlanRow.task_id == target.task_id, PlanRow.status == "ACTIVE"
+                )
+            )
+            if active is not None:
+                active.status = "SUPERSEDED"
+                session.flush()
+            target.status = "ACTIVE"
+            session.flush()
+
+        await self._run(work)
+
+    async def start_execution(
+        self, *, task_id: UUID, action_node_id: UUID
+    ) -> WriterLease:
+        def work(session: Session) -> WriterLease:
+            plan_id = session.scalars(
+                select(ActionRow.plan_version_id).where(
+                    ActionRow.action_node_id == action_node_id
+                )
+            ).one()
+            # Shared across starts, exclusive against publishing a replacement.
+            status = session.scalars(
+                select(PlanRow.status)
+                .where(PlanRow.plan_version_id == plan_id, PlanRow.task_id == task_id)
+                .with_for_update(read=True)
+            ).one_or_none()
+            if status is None:
+                raise ReferenceError("action/task mismatch")
+            self._task(session, task_id)
+            if status != "ACTIVE":
+                raise InvalidTransition("execution requires active plan")
+            action = self._action(session, action_node_id, task_id)
+            if action.active_execution_id is not None:
+                raise ActionWriterConflict(
+                    "existing execution must finish or be resumed"
+                )
+            number = (
+                session.scalar(
+                    select(func.max(ResultRow.execution_no)).where(
+                        ResultRow.action_node_id == action_node_id
+                    )
+                )
+                or 0
+            )
+            execution_id = uuid4()
+            session.add(
+                ResultRow(
+                    execution_id=execution_id,
+                    action_node_id=action_node_id,
+                    execution_no=number + 1,
+                )
+            )
+            session.flush()
+            action.current_status_snapshot = "RUNNING"
+            action.latest_execution_id = execution_id
+            action.snapshot_updated_at = self._now(session)
+            action.status_summary = ""
+            return self._grant(session, action, execution_id)
+
+        return await self._run(work)
+
+    async def resume_execution(
+        self, *, task_id: UUID, execution_id: UUID
+    ) -> WriterLease:
+        def work(session: Session) -> WriterLease:
+            result = ResultRepository(session).get(execution_id)
+            action = self._action(session, result.action_node_id, task_id)
+            session.refresh(result)
+            if (
+                result.completed_at is not None
+                or action.active_execution_id != execution_id
+            ):
+                raise InvalidTransition("cannot resume closed execution")
+            if (
+                action.lease_expires_at is not None
+                and action.lease_expires_at > self._now(session)
+            ):
+                raise ActionWriterConflict("writer still owns lease")
+            return self._grant(session, action, execution_id)
+
+        return await self._run(work)
+
+    async def renew_lease(self, *, lease: WriterLease) -> WriterLease:
+        def work(session: Session) -> WriterLease:
+            action = self._writer(session, lease)
+            action.lease_expires_at = self._now(session) + timedelta(
+                seconds=self.lease_seconds
+            )
+            session.flush()
+            return self._lease(action)
+
+        return await self._run(work)
+
+    async def update_ledger(
+        self, *, update: LedgerUpdate, lease: WriterLease
+    ) -> ActionLedger:
+        def work(session: Session) -> ActionLedger:
+            # 串行化同 update_id，即使被错误复用到另一行动也不会竞争唯一键后泄漏结果。
+            session.execute(
+                text("SELECT pg_advisory_xact_lock(:key)"),
+                {"key": update.update_id.int % (2**63 - 1)},
+            )
+            action = self._action(session, update.action_node_id)
+            if (
+                lease.action_node_id != update.action_node_id
+                or lease.execution_id != update.execution_id
+            ):
+                raise ReferenceError("update/writer mismatch")
+            payload = update.model_dump(mode="json")
+            repo = LedgerRepository(session)
+            previous = repo.previous(update.update_id)
+            if previous is not None:
+                if (
+                    previous.request_payload != payload
+                    or previous.modified_by != self.actor_id
+                ):
+                    raise IdempotencyConflict(
+                        "update_id already bound to a different request"
+                    )
+                # 已提交请求的只读确认允许租约过期；不会取得写入权。
+                return ActionLedger(
+                    action_node_id=previous.action_node_id,
+                    revision=previous.revision,
+                    items=previous.items,
+                    updated_at=previous.created_at,
+                )
+            self._writer(session, lease)
+            ledger = repo.get(action.action_node_id)
+            if ledger.revision != update.expected_revision:
+                raise LedgerRevisionConflict("expected_revision does not match")
+            ids = [item.item_id for item in update.items]
+            if len(ids) != len(set(ids)):
+                raise ValueError("duplicate LedgerItem id")
+            refs = update.artifact_refs + [
+                ref for item in update.items for ref in item.artifact_refs
+            ]
+            self._refs(session, action, refs)
+            items = [item.model_dump(mode="json") for item in update.items]
+            before = {str(item["item_id"]): item for item in ledger.items}
+            after = {str(item["item_id"]): item for item in items}
+            diff = {
+                "added": [v for k, v in after.items() if k not in before],
+                "removed": [v for k, v in before.items() if k not in after],
+                "changed": [
+                    {"before": before[k], "after": v}
+                    for k, v in after.items()
+                    if k in before and before[k] != v
+                ],
+                "order": [str(item.item_id) for item in update.items],
+            }
+            now = self._now(session)
+            revision = RevisionRow(
+                action_node_id=action.action_node_id,
+                revision=ledger.revision + 1,
+                base_revision=ledger.revision,
+                update_id=update.update_id,
+                execution_id=update.execution_id,
+                request_payload=payload,
+                diff=diff,
+                items=items,
+                modified_by=self.actor_id,
+                artifact_refs=[str(ref) for ref in refs],
+                created_at=now,
+            )
+            ledger.revision += 1
+            ledger.items = items
+            ledger.updated_at = now
+            session.add(revision)
+            session.flush()
+            # 在最终写入边界再次核验数据库时钟；失败会回滚快照及 Revision。
+            self._writer(session, lease)
+            return ActionLedger.model_validate(ledger)
+
+        return await self._run(work)
+
+    async def append_artifact(
+        self, *, artifact: Artifact, lease: WriterLease
+    ) -> Artifact:
+        def work(session: Session) -> Artifact:
+            action = self._writer(session, lease)
+            if (
+                artifact.execution_id != lease.execution_id
+                or artifact.producer_id != self.actor_id
+                or artifact.producer_kind != self.producer_kind
+            ):
+                raise ReferenceError("artifact execution/producer mismatch")
+            refs = artifact.references + (
+                [artifact.supersedes_artifact_id]
+                if artifact.supersedes_artifact_id
+                else []
+            )
+            self._refs(session, action, refs)
+            values = artifact.model_dump()
+            values["references"] = [str(ref) for ref in artifact.references]
+            # created_at 是入库时间；来源事件时间应在 content 中保留。
+            values["created_at"] = self._now(session)
+            row = ArtifactRow(**values)
+            session.add(row)
+            session.flush()
+            self._writer(session, lease)
+            return Artifact.model_validate(row)
+
+        return await self._run(work)
+
+    async def finish_execution(
+        self, *, lease: WriterLease, completion: Completion
+    ) -> ResultBlock:
+        def work(session: Session) -> ResultBlock:
+            action = self._writer(session, lease)
+            result = ResultRepository(session).get(lease.execution_id)
+            if result.completed_at is not None:
+                raise InvalidTransition("execution already closed")
+            result.execution_status = completion.execution_status
+            result.end_reason = completion.end_reason
+            result.output_refs = completion.output_refs
+            result.observed_effects = completion.observed_effects
+            result.status_summary = completion.status_summary
+            # Database wall time can move backwards during a run.
+            result.completed_at = max(result.started_at, self._now(session))
+            session.flush()
+            self._writer(session, lease)
+            action.latest_execution_id = result.execution_id
+            action.current_status_snapshot = (
+                "PAUSED" if result.end_reason == "YIELDED" else result.execution_status
+            )
+            action.status_summary = result.status_summary
+            action.snapshot_updated_at = self._now(session)
+            action.active_execution_id = None
+            action.writer_token = None
+            action.lease_expires_at = None
+            session.flush()
+            return ResultBlock.model_validate(result)
+
+        return await self._run(work)
+
+    async def accept_result(
+        self, *, lease: WriterLease, completion: Completion
+    ) -> ResultBlock:
+        """Persist the supplied completion, update the snapshot and release the lease.
+
+        This is the finish_execution transaction. It does not verify evidence
+        sufficiency, the Agent's reasoning, or the external business outcome.
+        """
+        return await self.finish_execution(lease=lease, completion=completion)
+
+    async def rebuild_snapshot(
+        self, *, task_id: UUID, action_node_id: UUID
+    ) -> ActionNode:
+        def work(session: Session) -> ActionNode:
+            action = self._action(session, action_node_id, task_id)
+            rows = ResultRepository(session).for_action(action_node_id)
+            latest = rows[-1] if rows else None
+            action.latest_execution_id = latest.execution_id if latest else None
+            action.current_status_snapshot = (
+                (
+                    "PAUSED"
+                    if latest.end_reason == "YIELDED"
+                    else latest.execution_status
+                )
+                if latest
+                else "READY"
+            )
+            action.status_summary = latest.status_summary if latest else None
+            action.snapshot_updated_at = self._now(session)
+            session.flush()
+            return ActionNode.model_validate(action)
+
+        return await self._run(work)
+
+    async def read_context(
+        self, *, task_id: UUID, action_node_id: UUID, since_revision: int | None = None
+    ) -> ActionContext:
+        return await self._run(
+            lambda session: self._context(
+                session, self._action(session, action_node_id, task_id), since_revision
+            )
+        )
+
+    async def get_action_node(
+        self, *, task_id: UUID, plan_version_id: UUID, action_node_id: UUID
+    ) -> ActionNode:
+        def work(session: Session) -> ActionNode:
+            action = self._action(session, action_node_id, task_id, lock=False)
+            if action.plan_version_id != plan_version_id:
+                raise ReferenceError("plan mismatch")
+            return ActionNode.model_validate(action)
+
+        return await self._run(work)
+
+    async def list_result_blocks(
+        self,
+        *,
+        task_id: UUID,
+        plan_version_id: UUID,
+        action_node_id: UUID,
+        execution_id: UUID | None = None,
+    ) -> list[ResultBlock]:
+        def work(session: Session) -> list[ResultBlock]:
+            action = self._action(session, action_node_id, task_id, lock=False)
+            if action.plan_version_id != plan_version_id:
+                raise ReferenceError("plan mismatch")
+            return [
+                ResultBlock.model_validate(row)
+                for row in ResultRepository(session).for_action(action_node_id)
+                if execution_id is None or row.execution_id == execution_id
+            ]
+
+        return await self._run(work)
+
+    async def list_artifacts(
+        self, *, task_id: UUID, action_node_id: UUID, execution_id: UUID | None = None
+    ) -> list[Artifact]:
+        def work(session: Session) -> list[Artifact]:
+            self._action(session, action_node_id, task_id, lock=False)
+            return [
+                Artifact.model_validate(row)
+                for row in ArtifactRepository(session).for_action(
+                    action_node_id, execution_id
+                )
+            ]
+
+        return await self._run(work)

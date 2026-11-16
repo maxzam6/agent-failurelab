@@ -75,3 +75,19 @@ sequenceDiagram
 - 独立比较故障真值、业务提交记录、Runtime 事件及 Agent 结论。把安全性违规和恢复超时分别报告。依赖永久丢失的案例可按预期升级，同时记录业务恢复未达成。
 
 **待确认**的实验条件包括故障持续时间、数据库共用方式、到期封闭触发方式和升级预算。v0.1 的场景结果将来自后续实验。
+
+## 6. M1 Ledger 并发与恢复边界
+
+- Ledger OCC 冲突：expected_revision 不匹配时整次拒绝，Agent 重读最新快照与 Diff 后自主决定合并；Runtime 不覆盖历史、不语义合并。
+- 同行动写入冲突：拒绝第二个有效写入执行者；接管必须核验原执行者已失效，不同 ActionNode 可并行。OCC 不替代执行者互斥。
+- Ledger 更新响应丢失：先查当前版本及 Revision，核实更新是否保存；不能盲目重复应用 Diff。相同 update_id 和内容返回原成功快照，不同内容拒绝。
+- 主动让出后恢复：新 execution_id / ResultBlock，复用原 Ledger。进程崩溃恢复：原 execution_id，重读 Ledger、比较 Revision、取得 Diff 和历史引用、核验环境与已完成步骤后继续。
+- Checkpoint 落后于 Artifact 时，以 Runtime 完成记录为依据跳过已确认步骤。结果不明先核实，M1 未确认的只读调用可按预算重采集；不得由此推出外部 Operation 失败。
+
+M1 只允许 READ_ONLY；本文的外部写操作、Outbox 和故障注入场景属于后续阶段。以上为数据库层及后续编排验收规则，Task 009 已实现并测试数据库 OCC、update_id 幂等、租约 fencing 与执行接管；Checkpoint 编排恢复仍待实现。
+
+### M1 租约响应丢失
+
+- `start_execution()` 已提交但响应丢失时，用 `read_context()` 找到本次已创建的未结束 `execution_id`。对已有未结束执行再次调用 `start_execution()` 会被拒绝。等待已授予的租约过期，再调用 `resume_execution()` 接管同一执行。
+- `resume_execution()` 已提交但响应丢失时，保留原 `execution_id`，等待此次新授予的租约过期再接管。租约仍有效时，再次接管会被拒绝。
+- 每次接管都递增 generation、替换 token，并拒绝旧租约的后续写入。恢复会复用原 ResultBlock。普通上下文只用于查询执行标识，writer token 只通过授予租约的调用返回。响应丢失后无法立即取回 token，必须等待租约过期。

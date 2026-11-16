@@ -13,12 +13,18 @@ Agent 可根据证据提出不同调用。Skill 能封装领域经验。写操�
 | Agent | 核心决策主体。通过 LLM Agent Loop 分析证据、提出和验证假设、选择 Skill 和 Tool、动态调整计划，并提出恢复或升级。 |
 | Skill | 版本化的领域调查方法。描述适用场景、目标、必要输入、推荐步骤、所需工具、预期输出和完成条件。由 Agent 决定是否以及如何使用。 |
 | Tool | 一个具体的可调用能力，例如查 Operation 状态、查 Sandbox 提交凭据、读 Gateway 事件或探测数据库。声明输入、权限、时限、副作用及重试契约。 |
-| Runtime | 持有 Plan Graph 和统一的 Result Store，提供计划及结果读取、Artifact 追加和复核能力。负责状态迁移、版本、Checkpoint 协调、权限、预算、Operation、Attempt、Outbox 和审计。 |
+| Runtime | 持有 Plan Graph、行动级 Ledger / Revision 和 Result Store，提供计划及结果读取、Artifact 追加和复核能力。负责状态迁移、版本、Checkpoint 协调、权限、预算、Operation、Attempt、Outbox 和审计。 |
 | Gateway | 工具统一入口，负责注册、路由、参数与授权校验、凭据、幂等和可靠派发。通过 Runtime 登记 Operation 与 Outbox，捕获工具结果和执行事件供 Runtime 持久化。 |
 
 Agent 通过 Runtime 读取相关 Result、证据和未解决事项，并提交假设、推断、结论建议和复核请求。Runtime 从受信上下文识别提交者，校验权限、`execution_id` 所属执行和引用，将产物追加到相关 Result Block。工具观察和证据保留来源，Agent 判断单独标记，后续修订保留原记录。Agent 无数据库访问权限。调查语义推理和路径选择由 Agent 完成，Runtime 执行状态和证据规则。
 
 Agent、Runtime 和 Gateway 在同一应用内协作。外部工具调用经 Gateway，首个业务适配器 Trading Sandbox 保留 HTTP 边界并提供权威业务结果。LangGraph 编排 Agent 节点、LLM 和工具调用、条件路由与调查循环。Agent State 从必要的计划与结果组织上下文，Checkpoint 保存编排进度。业务恢复从 Runtime 的持久记录及 Sandbox 权威凭据核验状态。详见[架构文档](../ARCHITECTURE.md)。
+
+ActionNode 是 PlanGraph 中的行动单元，其快照由已验收 ResultBlock 生成。Agent State 按需读取这些快照和必要历史；每轮 execution_id 对应一个 ResultBlock，多个 Artifact 保留观察、证据、假设、推断、决策和结论的来源与修订。快照及 Agent State 均不替代完整执行记录。Task 009 已实现数据库事务与最小任务归属校验；真实 LLM 决策、工具调用、完整权限预算和编排恢复仍待实现。
+
+## Task 008 对齐
+
+Agent 决定 Ledger 内容、行动提案与暂停时机。Runtime 初始化行动与唯一 Ledger，管理执行生命周期、OCC、单行动有效写入者、Artifact 和快照，并提供恢复读取接口；它不做调查判断或语义合并。Gateway 在 M1 拒绝 SIDE_EFFECT，负责工具验证、权限、执行及返回 / 异常捕获，提交 Runtime 保存，不修改 Ledger 调查结论。详见[架构文档](../ARCHITECTURE.md)。
 
 ## 备选方案
 
@@ -37,3 +43,8 @@ Agent、Runtime 和 Gateway 在同一应用内协作。外部工具调用经 Gat
 - Sandbox 能承诺哪些操作结果、幂等键作用域与保留期？
 - 初期角色、目标资源和恢复操作的授权粒度如何定义？
 - 哪些审计字段可持久化原始内容，哪些只保存脱敏载荷或受控引用？
+
+
+## Task 009 落地
+
+Ledger 使用 action_node_id 主键；ResultBlock 使用 execution_id 主键，execution_no 在行动内唯一；Artifact 不重复保存行动和任务。跨版本使用不同 ActionNode，Ledger 不共享。Task 无当前版本指针，发布计划在事务内协调，部分唯一索引限制单个 ACTIVE 版本。expected_revision 与 update_id 分别处理 OCC 和重试；租约 token / generation 排除过期执行者。新正式 Migration 不加载历史稿，具体字段与保证见[Schema Design](../SCHEMA_DESIGN.md)。

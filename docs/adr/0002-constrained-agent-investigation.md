@@ -15,6 +15,12 @@
 - 默认优先只读取证。可恢复性依赖工具契约和现有授权。无法获得关键证据或预算耗尽时按恢复策略暂停。
 - LangGraph 编排节点、LLM 调用、Tool Calling、条件路由和调查循环，提供 Checkpoint 和 Interrupt / Resume。调查约束、证据规则与预算由项目维护。恢复时从 Runtime 重新读取权威业务状态。
 
+ActionNode 是 PlanGraph 中的行动单元，其快照由已验收 ResultBlock 生成。Agent State 按需读取这些快照和必要历史；每轮 execution_id 对应一个 ResultBlock，多个 Artifact 保留观察、证据、假设、推断、决策和结论的来源与修订。快照及 Agent State 均不替代完整执行记录。Task 009 已实现数据库事务与最小任务归属校验；真实 LLM 决策、工具调用、完整权限预算和编排恢复仍待实现。
+
+## Task 008 对齐
+
+Agent 负责维护每个 ActionNode 唯一 Ledger 的调查项、发现与 Artifact 引用，提交更新携带 expected_revision。遇到 OCC 冲突，Agent 重读最新状态和 Diff 后自主决定合并；Runtime 只校验与持久化。M1 用至少两个读取 PostgreSQL 业务数据的只读工具验收真实模型选择与决策。执行与恢复生命周期见[架构文档](../ARCHITECTURE.md)。
+
 ## 备选方案
 
 | 方案 | 取舍 |
@@ -31,3 +37,8 @@ Agent 可根据证据走不同调查路径并复用有效结果。验收须覆�
 - 各故障类别的步骤、时限和 token 上限如何校准？
 - 缺少权威来源时，哪些证据足以支持中间诊断，哪些结论应保留为未知？
 - 哪些 Skill 产物具备可复用的稳定格式？
+
+
+## Task 009 落地
+
+Ledger 使用 action_node_id 主键；ResultBlock 使用 execution_id 主键，execution_no 在行动内唯一；Artifact 不重复保存行动和任务。跨版本使用不同 ActionNode，Ledger 不共享。Task 无当前版本指针，发布计划在事务内协调，部分唯一索引限制单个 ACTIVE 版本。expected_revision 与 update_id 分别处理 OCC 和重试；租约 token / generation 排除过期执行者。新正式 Migration 不加载历史稿，具体字段与保证见[Schema Design](../SCHEMA_DESIGN.md)。
