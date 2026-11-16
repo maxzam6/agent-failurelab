@@ -18,7 +18,7 @@ flowchart LR
     S --> P
 ```
 
-Plan Graph 保存版本化任务计划。每次 ActionNode 执行以 `execution_id` 唯一标识，直接关联一个 ResultBlock。每个 ActionNode 初始化唯一 Ledger，跨执行复用，Agent 管理内容，Runtime 通过 expected_revision 校验并保存完整快照与追加 Diff / Revision。ActionNode 保存行动定义与从已验收记录生成的当前状态快照；快照记录来源执行，可由完整历史重建。迟到结果不能无条件覆盖更新状态，执行结束与快照更新已在同一事务实现。Result Block 可包含多个 Artifact，例如工具观察、证据和 Agent 的调查判断。Runtime 通过 Result Store 统一持久化这些记录。Agent State 从 PlanGraph、ActionNode 快照、最新 Ledger、ResultBlock 和必要历史组织工作上下文，LangGraph Checkpoint 保存编排进度。外部调用经 Gateway，Trading Sandbox 提供权威业务结果和提交凭据。详见[架构文档](docs/ARCHITECTURE.md)。
+Plan Graph 保存版本化任务计划。每次 ActionNode 执行以 `execution_id` 唯一标识，直接关联一个 ResultBlock。每个 ActionNode 初始化唯一 Ledger，跨执行复用，Agent 管理内容，Runtime 通过 expected_revision 校验并保存完整快照与追加 Diff / Revision。ActionNode 保存行动定义与从已验收记录生成的当前状态快照；快照记录来源执行，可由完整历史重建。迟到结果不能无条件覆盖更新状态，执行结束与快照更新已在同一事务实现。Result Block 可包含多个 Artifact，例如工具观察、证据和 Agent 的调查判断。Runtime 通过 Result Store 统一持久化这些记录。Agent State 只保存执行范围、引用、已观察版本和有界消息窗口。Context Service 按需通过 Runtime 组装临时 ContextBundle。外部调用经 Gateway，Trading Sandbox 提供权威业务结果和提交凭据。详见[架构文档](docs/ARCHITECTURE.md)。
 
 ## 技术栈与进度
 
@@ -27,7 +27,7 @@ Plan Graph 保存版本化任务计划。每次 ActionNode 执行以 `execution_
 | 阶段 | 交付内容 | 进度 |
 | --- | --- | --- |
 | M0 基础环境 | FastAPI 健康端点、PostgreSQL 连通性和测试。 | 已完成 |
-| M1 最小 Agent 垂直切片 | 定义 LangGraph Agent State，跑通 LLM Agent Loop、至少两个只读调查工具、动态决策、Ledger OCC、执行与证据持久化及 API 查询。 | 数据库层已实现并集成测试，Agent 闭环待实现 |
+| M1 最小 Agent 垂直切片 | 定义 LangGraph Agent State，跑通 LLM Agent Loop、至少两个只读调查工具、动态决策、Ledger OCC、执行与证据持久化及 API 查询。 | 数据库和进程内上下文查询已实现并集成测试，Agent 闭环待实现 |
 | M2 订单 Sandbox 和可靠执行 | 扩展订单写操作与权威提交凭据、Operation、Attempt、Gateway 派发、Outbox 与幂等执行。 | 接口有草案，待实现 |
 | M3 故障恢复 | 实现 `UNKNOWN` 的权威对账、Checkpoint 恢复、进程崩溃接管和受约束恢复。 | 待实现 |
 | M4 故障注入和工程验证 | 增加自动化、并发与故障恢复测试，记录恢复成功率、重复副作用、工具调用次数和耗时。 | 待实现 |
@@ -79,7 +79,9 @@ Remove-Item Env:RUNTIME_TEST_DATABASE_URL, Env:TEST_DATABASE_URL
 
 ```text
 agent/
-  state.py                  # Agent State 工作上下文类型
+  state.py                  # 引用式 Agent State
+  context_models.py         # 查询、范围、结果和错误契约
+  context_service.py        # 只读查询与重试
   graph.py                  # LangGraph 构建签名，尚未组装图
   nodes/__init__.py
   nodes/investigate.py       # 调查节点占位
@@ -100,13 +102,14 @@ tests/
   test_agent_state.py
   test_agent_graph.py
   test_gateway.py
+  test_context_service.py
   test_runtime_contracts.py
   test_postgres_runtime.py
 ```
 
 PlanGraph → ActionNode → ResultBlock → Artifacts；一个行动可多轮执行，一个结果块可含多个产物。Artifact 类型为 `TOOL_INVOCATION`、`OBSERVATION`、`EVIDENCE`、`HYPOTHESIS`、`INFERENCE`、`DECISION`、`CONCLUSION`、`OTHER`。`execution_id` 与外部 Operation 派发的 `attempt_id` 独立。
 
-本次未选择 LLM Provider，基础导入测试不需要 API Key、网络服务或数据库。图构建、调查和路由明确抛出 `NotImplementedError`；Registry、Executor 仍为 Protocol，ResultStore 由 PostgresRuntime 实现。真实推理、Tool Calling、调查策略与 Checkpoint 恢复仍待实现。LangGraph 的状态与图接口依据[官方 Graph API](https://docs.langchain.com/oss/python/langgraph/graph-api)，本次仅引用类型，不组装可运行流程。
+本次未选择 LLM Provider，基础导入测试不需要 API Key、网络服务或数据库。图构建、调查和路由明确抛出 `NotImplementedError`；Registry、Executor 仍为 Protocol，ResultStore 由 PostgresRuntime 实现。真实推理、Tool Calling、调查策略与 Checkpoint 恢复仍待实现。LangGraph 的状态与图接口依据[官方 Graph API](https://docs.langchain.com/oss/python/langgraph/graph-api)，图组装仍待实现。
 
 Task 008 补充 ActionLedger、LedgerItem、LedgerRevision、OCC 更新提案及执行生命周期接口。旧 SQL 已原样归档为非迁移文件，见[迁移说明](migrations/README.md)。M0 健康检查保持可用；Task 009 已实现正式 Migration、Ledger 事务与执行者数据库接管。真实业务工具、模型和编排恢复尚未实现。
 
@@ -120,3 +123,9 @@ Task 008 补充 ActionLedger、LedgerItem、LedgerRevision、OCC 更新提案及
 本地迁移与真实 PostgreSQL 测试命令见[迁移运行说明](migrations/README.md)，表、范式及事务说明见[Schema Design](docs/SCHEMA_DESIGN.md)。运行服务前通过 `DatabaseSettings.from_env()` 读取 DATABASE_URL 和 RUNTIME_LEASE_SECONDS（默认 30），使用 `create_database()` 建立连接池，再构造 `PostgresRuntime(sessions, actor_id=可信身份, lease_seconds=settings.lease_seconds)`。构造器不会提供 HTTP 认证；不得从 LLM 内容取得 actor_id、producer_kind 或 writer_token。
 
 测试使用独立 PostgreSQL 17 容器，每次创建新空库并运行正式迁移，不修改 M0 数据库。没有测试连接时集成测试明确跳过。后续仍需真实只读 Sandbox 工具、LLM Agent Loop、查询 API、完整权限预算策略和独立 Checkpoint Backend。
+
+## M1.2 上下文查询
+
+可信编排层构造 `ContextScope`；调用方通过 `validate_request()` 校验一项 `ContextRequest`。再执行 `await ContextService(runtime).build_context(scope, request)`，也可传入最多八项需求。四类需求是行动状态、当前 Ledger、执行历史和指定 Artifact。结果是临时 `ContextBundle`，每项有状态、来源引用和观察时间。恢复 Checkpoint 后按当前授权重新读取 Runtime，已观察 Ledger 版本只用于比较。
+
+请求校验反馈支持初次生成加两次修正，M1.2 不调用 LLM。基础设施重试只处理可明确分类的临时读取错误，最多三次尝试，带退避、抖动和每次查询时限。失败耗尽时返回 `CONTEXT_UNAVAILABLE`，依赖该上下文的步骤由后续编排层暂停或改道。详细接口与范围见[架构文档](docs/ARCHITECTURE.md#m12-context-service)。

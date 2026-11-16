@@ -13,6 +13,14 @@ from sqlalchemy import Connection, Engine, event, select, text
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.orm import Mapper, Session, sessionmaker
 
+from agent.context_models import (
+    ContextPermissionError,
+    ContextRequest,
+    ContextScope,
+    ContextStatus,
+    NeedType,
+)
+from agent.context_service import ContextService
 from runtime.database import DatabaseSettings, create_database
 from runtime.models import (
     Base,
@@ -977,3 +985,63 @@ async def test_lost_takeover_response_requires_lease_expiry(
     assert [result.execution_id for result in context.result_blocks] == [
         original.execution_id
     ]
+
+
+async def test_context_bundle_reads_postgres_with_scoped_artifacts(
+    database: Database, runtime: PostgresRuntime
+) -> None:
+    task, plan, action = await setup_action(runtime)
+    lease = await runtime.start_execution(task_id=task, action_node_id=action)
+    await runtime.update_ledger(update=update_for(lease), lease=lease)
+    other_task, _, other_action = await setup_action(runtime)
+    other_lease = await runtime.start_execution(
+        task_id=other_task, action_node_id=other_action
+    )
+    local = Artifact(
+        artifact_id=uuid4(),
+        execution_id=lease.execution_id,
+        artifact_type="OBSERVATION",
+        source="test",
+        producer_id="integration-test",
+        producer_kind="AGENT",
+        created_at=datetime.now(UTC),
+        content={"state": "unknown"},
+        references=[],
+    )
+    foreign = local.model_copy(
+        update={"artifact_id": uuid4(), "execution_id": other_lease.execution_id}
+    )
+    await runtime.append_artifact(artifact=local, lease=lease)
+    await runtime.append_artifact(artifact=foreign, lease=other_lease)
+    scope = ContextScope(
+        task_id=task,
+        plan_version_id=plan,
+        action_node_id=action,
+        execution_id=lease.execution_id,
+    )
+    needs = [
+        ContextRequest(need_type=NeedType.ACTION_STATUS, purpose="read action"),
+        ContextRequest(need_type=NeedType.CURRENT_LEDGER, purpose="read ledger"),
+        ContextRequest(need_type=NeedType.EXECUTION_HISTORY, purpose="read execution"),
+        ContextRequest(
+            need_type=NeedType.ARTIFACTS,
+            purpose="read evidence",
+            artifact_refs=(local.artifact_id, foreign.artifact_id),
+        ),
+    ]
+    bundle = await ContextService(runtime).build_context(scope, needs)
+    status, ledger, history, artifacts = bundle.items
+    assert status.status is ContextStatus.FOUND
+    assert ledger.revision == 1
+    assert history.source_refs == (lease.execution_id,)
+    assert artifacts.status is ContextStatus.INCOMPLETE
+    assert artifacts.source_refs == (local.artifact_id,)
+    assert isinstance(artifacts.content, tuple) and len(artifacts.content) == 1
+    assert str(foreign.artifact_id) not in artifacts.model_dump_json()
+    stranger = PostgresRuntime(database[1], actor_id="another-owner")
+    with pytest.raises(ContextPermissionError):
+        await ContextService(stranger).build_context(scope, needs[0])
+    with pytest.raises(ContextPermissionError):
+        await ContextService(stranger).build_context(
+            scope.model_copy(update={"task_id": uuid4()}), needs[0]
+        )

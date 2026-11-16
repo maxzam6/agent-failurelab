@@ -236,7 +236,26 @@ v0.1 采用 LangGraph 作为 Agent 编排基础，从 M1 开始实现。编排�
 | LangGraph | 编排 Agent 节点执行、LLM 调用、Tool Calling、条件路由和调查循环。根据 Agent 对新证据的判断继续调查或调整计划。提供 Checkpoint 和 Interrupt / Resume。恢复时节点可能重跑，外部调用仍经过 Gateway。 [LangGraph Graph API](https://docs.langchain.com/oss/python/langgraph/graph-api) · [持久化](https://docs.langchain.com/oss/python/langgraph/persistence) · [Interrupts](https://docs.langchain.com/oss/python/langgraph/interrupts) |
 | 项目自有逻辑 | Agent 的调查与决策逻辑、证据组织与验证、Result 持久化、Tool Contract 和调用约束、Operation、幂等、Outbox、`UNKNOWN` 对账与安全恢复。 |
 
-Agent State 是当前运行的工作上下文，包括活动节点、必要的计划片段、对话消息、证据引用和当前调查信息。启动或恢复时，从 PlanGraph、ActionNode 状态快照、最新 Ledger、ResultBlock 和必要历史组织该上下文，模型只接收本轮所需节点、依赖与证据。Plan Graph 保持任务计划的权威定义。Checkpoint 保存编排状态与恢复位置，恢复后通过 Runtime 重新读取业务状态、Operation 和 Result，核验引用再继续。PostgreSQL 保存 Runtime 的权威业务持久记录，Sandbox 的事务凭据用于确认外部业务结果。
+Agent State 保存 task_id、plan_version_id、active_action_node_id、execution_id、observed_ledger_revision、result_refs、artifact_refs、messages、current_focus。引用窗口每类保留最多 50 项并整体替换，消息 reducer 使用 LangGraph 的 add_messages 合并消息 ID，再保留最近 32 条。State 保留会话消息与工作焦点，Ledger、执行、Artifact、ContextBundle 和租约凭据留在各自的读取或执行边界。PostgreSQL 保存权威数据；Checkpoint 恢复后，编排层按当前授权重新读取 Runtime。已观察 revision 仅用于比较，不授予写权限。
+
+### M1.2 Context Service
+
+`ContextService.build_context(scope, request)` 是进程内 Python API。可信编排层构造不可变的 `ContextScope`（Task、PlanVersion、ActionNode 和可选 Execution UUID），与模型输入分开传递。`ContextRequest` 限定 `need_type`、`purpose` 以及适用的 execution_id、artifact_refs、min_ledger_revision，拒绝额外字段。purpose 只描述目的。模型不提供身份或查询指令。服务接受单项或最多八项请求。
+
+Context Service 先校验范围和需求，由 Runtime 确认 Task 所有权、PlanVersion 与 ActionNode 关系，并核验范围中的执行。然后按固定路径通过 ResultStore 读取：
+
+| 需求 | 读取内容 |
+| --- | --- |
+| ACTION_STATUS | 行动状态快照与其更新时间。 |
+| CURRENT_LEDGER | 当前 Ledger 与 revision，可指定最小 revision。 |
+| EXECUTION_HISTORY | 当前行动的执行历史，最多返回最近 50 条；Scope 指定执行时只读取该轮。 |
+| ARTIFACTS | 最多 50 个去重 UUID，按授权行动及指定执行过滤。 |
+
+`ContextBundle` 记录 Scope、生成时间和每项 `ContextItem`。每项分别记录状态、内容、来源引用、观察时间与适用的 revision。FOUND 表示找到，NOT_FOUND 表示授权读取无匹配项，INCOMPLETE 表示只得到部分引用、历史被截断或 Ledger revision 未达到要求。授权范围外的 Artifact ID 与不存在的 ID 同样不会出现在结果中。明确与执行 Scope 冲突的请求直接拒绝。各读取事务有独立时间与来源，Bundle 不保证跨项原子快照。服务只读 Runtime，不写入业务记录，不持久化 Bundle，不调用 Gateway 或 LLM，当前没有缓存或独立 HTTP 服务。
+
+- **请求校验**由编排层在调用前执行。单次 `validate_request()` 返回结构化 `REQUEST_INVALID` 反馈，包含字段、规则和剩余修正次数。初次加两次修正最多生成三次。第三次仍无效则终止该请求，不执行查询；重组调查需求和任务级预算留到 M1.3。
+- **读取重试**由 Context Service 独占。连接中断、选定的临时 PostgreSQL SQLSTATE（如序列化失败和死锁）及读取超时可重试，默认一次加两次重试，指数退避并带抖动，默认每次完整查询时限 10 秒。可配置时限与退避以及 0 至 2 次重试。每次重新执行全部读取，丢弃失败尝试的部分观察。数据库连接或事务错误只有能明确识别为暂时故障时才重试。
+- **拒绝与耗尽**：权限和引用错误分别返回稳定错误代码，不重试。成功查无记录也不重试。不可恢复的数据库错误立即返回 `CONTEXT_UNAVAILABLE`，临时故障耗尽同样返回此错误。错误提供安全的原因分类和适用的尝试次数，不返回 SQL、凭据或空 Bundle。编排层据此停止依赖该上下文的步骤。当前等待时限约束调用方，等待超时后底层同步只读查询仍可能完成。
 
 ### Checkpoint 与两类恢复
 

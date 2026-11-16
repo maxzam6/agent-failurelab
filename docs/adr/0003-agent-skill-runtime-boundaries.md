@@ -20,7 +20,7 @@ Agent 通过 Runtime 读取相关 Result、证据和未解决事项，并提交�
 
 Agent、Runtime 和 Gateway 在同一应用内协作。外部工具调用经 Gateway，首个业务适配器 Trading Sandbox 保留 HTTP 边界并提供权威业务结果。LangGraph 编排 Agent 节点、LLM 和工具调用、条件路由与调查循环。Agent State 从必要的计划与结果组织上下文，Checkpoint 保存编排进度。业务恢复从 Runtime 的持久记录及 Sandbox 权威凭据核验状态。详见[架构文档](../ARCHITECTURE.md)。
 
-ActionNode 是 PlanGraph 中的行动单元，其快照由已验收 ResultBlock 生成。Agent State 按需读取这些快照和必要历史；每轮 execution_id 对应一个 ResultBlock，多个 Artifact 保留观察、证据、假设、推断、决策和结论的来源与修订。快照及 Agent State 均不替代完整执行记录。Task 009 已实现数据库事务与最小任务归属校验；真实 LLM 决策、工具调用、完整权限预算和编排恢复仍待实现。
+ActionNode 是 PlanGraph 中的行动单元，其快照由已验收 ResultBlock 生成。Context Service 按需读取这些快照和必要历史；每轮 execution_id 对应一个 ResultBlock，多个 Artifact 保留观察、证据、假设、推断、决策和结论的来源与修订。快照及 Agent State 均不替代完整执行记录。Task 009 已实现数据库事务与最小任务归属校验；真实 LLM 决策、工具调用、完整权限预算和编排恢复仍待实现。
 
 ## Task 008 对齐
 
@@ -48,3 +48,6 @@ Agent 决定 Ledger 内容、行动提案与暂停时机。Runtime 初始化行�
 ## Task 009 落地
 
 Ledger 使用 action_node_id 主键；ResultBlock 使用 execution_id 主键，execution_no 在行动内唯一；Artifact 不重复保存行动和任务。跨版本使用不同 ActionNode，Ledger 不共享。Task 无当前版本指针，发布计划在事务内协调，部分唯一索引限制单个 ACTIVE 版本。expected_revision 与 update_id 分别处理 OCC 和重试；租约 token / generation 排除过期执行者。新正式 Migration 不加载历史稿，具体字段与保证见[Schema Design](../SCHEMA_DESIGN.md)。
+
+
+M1.2 通过进程内 Context Service 组织只读查询。可信编排层提供 Scope，模型提出固定类型的 ContextRequest，Runtime 验证任务归属并读取权威数据。Agent State 保留引用，临时 ContextBundle 保留每次观察的来源和时间。服务单独处理有限的基础设施重试，编排层负责有上限的模型请求修正。详见 [M1.2 Context Service](../ARCHITECTURE.md#m12-context-service)。

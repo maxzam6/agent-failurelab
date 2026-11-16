@@ -15,7 +15,7 @@
 - 默认优先只读取证。可恢复性依赖工具契约和现有授权。无法获得关键证据或预算耗尽时按恢复策略暂停。
 - LangGraph 编排节点、LLM 调用、Tool Calling、条件路由和调查循环，提供 Checkpoint 和 Interrupt / Resume。调查约束、证据规则与预算由项目维护。恢复时从 Runtime 重新读取权威业务状态。
 
-ActionNode 是 PlanGraph 中的行动单元，其快照由已验收 ResultBlock 生成。Agent State 按需读取这些快照和必要历史；每轮 execution_id 对应一个 ResultBlock，多个 Artifact 保留观察、证据、假设、推断、决策和结论的来源与修订。快照及 Agent State 均不替代完整执行记录。Task 009 已实现数据库事务与最小任务归属校验；真实 LLM 决策、工具调用、完整权限预算和编排恢复仍待实现。
+ActionNode 是 PlanGraph 中的行动单元，其快照由已验收 ResultBlock 生成。Context Service 按需读取这些快照和必要历史；每轮 execution_id 对应一个 ResultBlock，多个 Artifact 保留观察、证据、假设、推断、决策和结论的来源与修订。快照及 Agent State 均不替代完整执行记录。Task 009 已实现数据库事务与最小任务归属校验；真实 LLM 决策、工具调用、完整权限预算和编排恢复仍待实现。
 
 ## Task 008 对齐
 

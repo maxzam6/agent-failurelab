@@ -15,7 +15,7 @@
 - ActionStatus 使用 READY、RUNNING、PAUSED、SUCCEEDED、FAILED、UNKNOWN、BLOCKED；ExecutionStatus 独立使用 RUNNING、SUCCEEDED、FAILED、UNKNOWN。Evidence Validity 按主张与用途独立评估，使用 `VALID`、`STALE`、`REVOKED`、`CONFLICTED`。
 - 写节点跨重规划复用稳定意图。Operation 和 Outbox 同事务登记。每次实际 HTTP 派发使用独立 `attempt_id`，通过执行事件追踪。安全重发保留 `operation_id`、`idempotency_key`、`payload_hash` 与 `dispatch_deadline`。 [Sandbox 接口契约](../SANDBOX_CONTRACT.md)
 - 原始证据及执行事件只追加。观察过期只影响要求当前有效的依赖。撤销或冲突也可能影响历史主张。若缺少独立证据支撑已记录的成功，追加更正当前投影并保留成功事件。MVP 在派发前核验直接依赖与证据，复用通过当前验收的输出。复杂 DAG 失效传播后续实现。
-- Agent State 是从 PlanGraph、ActionNode 快照、最新 Ledger、ResultBlock 和必要历史组织的当次工作上下文，只需把本轮相关计划内容交给模型。PostgreSQL 保存权威的业务状态与历史，LangGraph Checkpoint 保存编排进度。恢复时重新读取业务记录并核验引用。
+- Agent State 保存执行 Scope 所需的标识、已观察 Ledger revision 和有界引用、消息窗口。模型需要业务快照时通过 Context Service 临时读取。PostgreSQL 保存权威的业务状态与历史，LangGraph Checkpoint 保存编排进度。恢复时重新读取业务记录并核验引用。
 
 ## Task 008 对齐
 

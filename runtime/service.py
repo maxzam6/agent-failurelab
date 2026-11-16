@@ -11,6 +11,7 @@ from typing import Literal, TypeVar
 from uuid import UUID, uuid4
 
 from sqlalchemy import func, select, text
+from sqlalchemy.exc import NoResultFound
 from sqlalchemy.orm import Session, sessionmaker
 
 from runtime.models import (
@@ -583,10 +584,34 @@ class PostgresRuntime:
         self, *, task_id: UUID, plan_version_id: UUID, action_node_id: UUID
     ) -> ActionNode:
         def work(session: Session) -> ActionNode:
+            # Check the trusted task before inspecting an action reference.
+            try:
+                self._task(session, task_id)
+            except NoResultFound:
+                raise PermissionError("task unavailable") from None
+            action = session.scalars(
+                select(ActionRow)
+                .join(PlanRow)
+                .where(
+                    ActionRow.action_node_id == action_node_id,
+                    PlanRow.plan_version_id == plan_version_id,
+                    PlanRow.task_id == task_id,
+                )
+            ).one()
+            return ActionNode.model_validate(action)
+
+        return await self._run(work)
+
+    async def read_ledger(
+        self, *, task_id: UUID, plan_version_id: UUID, action_node_id: UUID
+    ) -> ActionLedger:
+        def work(session: Session) -> ActionLedger:
             action = self._action(session, action_node_id, task_id, lock=False)
             if action.plan_version_id != plan_version_id:
                 raise ReferenceError("plan mismatch")
-            return ActionNode.model_validate(action)
+            return ActionLedger.model_validate(
+                LedgerRepository(session).get(action_node_id)
+            )
 
         return await self._run(work)
 
@@ -604,21 +629,27 @@ class PostgresRuntime:
                 raise ReferenceError("plan mismatch")
             return [
                 ResultBlock.model_validate(row)
-                for row in ResultRepository(session).for_action(action_node_id)
-                if execution_id is None or row.execution_id == execution_id
+                for row in ResultRepository(session).for_action(
+                    action_node_id, execution_id
+                )
             ]
 
         return await self._run(work)
 
     async def list_artifacts(
-        self, *, task_id: UUID, action_node_id: UUID, execution_id: UUID | None = None
+        self,
+        *,
+        task_id: UUID,
+        action_node_id: UUID,
+        execution_id: UUID | None = None,
+        artifact_ids: tuple[UUID, ...] | None = None,
     ) -> list[Artifact]:
         def work(session: Session) -> list[Artifact]:
             self._action(session, action_node_id, task_id, lock=False)
             return [
                 Artifact.model_validate(row)
                 for row in ArtifactRepository(session).for_action(
-                    action_node_id, execution_id
+                    action_node_id, execution_id, artifact_ids=artifact_ids
                 )
             ]
 

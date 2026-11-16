@@ -1,30 +1,38 @@
-"""LangGraph 工作上下文占位；权威记录由 Runtime 提供。"""
+"""Reference-based LangGraph state. Rehydrate from Runtime after checkpoint restore."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import Annotated, cast
 from uuid import UUID
 
 from langchain_core.messages import BaseMessage
-from pydantic import JsonValue
+from langgraph.graph.message import Messages, add_messages
 
-from runtime.result_store import ActionLedger, ActionNode
+
+def replace_refs(
+    _previous: tuple[UUID, ...], current: tuple[UUID, ...]
+) -> tuple[UUID, ...]:
+    """Store only the current investigation's reference window."""
+    return tuple(dict.fromkeys(current))[:50]
+
+
+def merge_messages(
+    previous: list[BaseMessage], current: list[BaseMessage]
+) -> list[BaseMessage]:
+    """Preserve LangGraph message ID edits and bound the stored message window."""
+    merged = add_messages(cast(Messages, previous), cast(Messages, current))
+    return cast(list[BaseMessage], merged)[-32:]
 
 
 @dataclass
 class AgentState:
-    """只装载当前需要的计划片段、快照及历史引用。
-
-    TODO：确定消息 reducer、预算引用和恢复装载边界。
-    Ledger 副本与版本仅用于工作上下文，恢复必须重读 Runtime。
-    Checkpoint 不替代 Ledger、ResultBlock，也不保存数据库凭据。
-    """
+    """Working references. Observing a ledger revision grants no write authority."""
 
     task_id: UUID
     plan_version_id: UUID
-    active_action_node_id: UUID | None
-    execution_id: UUID | None
-    ledger_context: ActionLedger | None
-    action_context: list[ActionNode]
-    execution_refs: list[UUID]
-    evidence_refs: list[UUID]
-    messages: list[BaseMessage]
-    investigation_context: dict[str, JsonValue]
+    active_action_node_id: UUID | None = None
+    execution_id: UUID | None = None
+    observed_ledger_revision: int | None = None
+    result_refs: Annotated[tuple[UUID, ...], replace_refs] = ()
+    artifact_refs: Annotated[tuple[UUID, ...], replace_refs] = ()
+    messages: Annotated[list[BaseMessage], merge_messages] = field(default_factory=list)
+    current_focus: str | None = None

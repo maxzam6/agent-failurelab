@@ -184,6 +184,9 @@ class ResultStore(Protocol):
     async def get_action_node(
         self, *, task_id: UUID, plan_version_id: UUID, action_node_id: UUID
     ) -> ActionNode: ...
+    async def read_ledger(
+        self, *, task_id: UUID, plan_version_id: UUID, action_node_id: UUID
+    ) -> ActionLedger: ...
     async def list_result_blocks(
         self,
         *,
@@ -193,5 +196,10 @@ class ResultStore(Protocol):
         execution_id: UUID | None = None,
     ) -> list[ResultBlock]: ...
     async def list_artifacts(
-        self, *, task_id: UUID, action_node_id: UUID, execution_id: UUID | None = None
+        self,
+        *,
+        task_id: UUID,
+        action_node_id: UUID,
+        execution_id: UUID | None = None,
+        artifact_ids: tuple[UUID, ...] | None = None,
     ) -> list[Artifact]: ...
