@@ -18,7 +18,7 @@ Agent 可根据证据提出不同调用。Skill 能封装领域经验。写操�
 
 Agent 通过 Runtime 读取相关 Result、证据和未解决事项，并提交假设、推断、结论建议和复核请求。Runtime 从受信上下文识别提交者，校验权限、`execution_id` 所属执行和引用，将产物追加到相关 Result Block。工具观察和证据保留来源，Agent 判断单独标记，后续修订保留原记录。Agent 无数据库访问权限。调查语义推理和路径选择由 Agent 完成，Runtime 执行状态和证据规则。
 
-Agent、Runtime 和 Gateway 在同一应用内协作。外部工具调用经 Gateway，首个业务适配器 Trading Sandbox 保留 HTTP 边界并提供权威业务结果。LangGraph 编排 Agent 节点、LLM 和工具调用、条件路由与调查循环。Agent State 保存必要的标识与引用，Context Service 按需组装临时上下文，Checkpoint 保存编排进度。业务恢复从 Runtime 的持久记录及 Sandbox 权威凭据核验状态。详见[架构文档](../ARCHITECTURE.md)。
+Agent、Runtime 和 Gateway 在同一应用内协作。外部工具调用经 Gateway，首个业务适配器 Exchange Infrastructure Sandbox 保留 HTTP 边界并提供权威运维结果。首个场景及阶段见 [ADR-0005](0005-exchange-infrastructure-sandbox.md)。LangGraph 编排 Agent 节点、LLM 和工具调用、条件路由与调查循环。Agent State 保存必要的标识与引用，Context Service 按需组装临时上下文，Checkpoint 保存编排进度。业务恢复从 Runtime 的持久记录及 Sandbox 权威凭据核验状态。详见[架构文档](../ARCHITECTURE.md)。
 
 ActionNode 是 PlanGraph 中的行动单元，其快照由已验收 ResultBlock 生成。Context Service 按需读取这些快照和必要历史；每轮 execution_id 对应一个 ResultBlock，多个 Artifact 保留观察、证据、假设、推断、决策和结论的来源与修订。快照及 Agent State 均不替代完整执行记录。Task 009 已实现数据库事务与最小任务归属校验；真实 LLM 决策、工具调用、完整权限预算和编排恢复仍待实现。
 

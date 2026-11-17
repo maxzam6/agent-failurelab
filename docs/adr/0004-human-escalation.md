@@ -13,7 +13,7 @@
 - 追加记录 `manual_resolution`，包含决策人、角色及授权范围、时间、依据、理由、动作、约束、适用操作和有效期。允许提供新证据、批准具体合规动作、延期或结束任务。批准约束在受审查的计划及参数上，可过期或被后续决议替代。用于触发写入时，关联稳定操作标识和消费记录，重复提交可读回原处置。
 - `recovery_case` 与 `manual_resolution` 描述升级和处置记录的逻辑用途。通过 Task、相关 Result、证据和 Operation 追溯依据。物理存储随目标 Schema 一并评审。 [Schema 设计](../SCHEMA_DESIGN.md)
 - **Agent YIELD** 是模型决策，结束当前 Execution 为 YIELDED，行动可标记 PAUSED。继续时新建 execution_id / ResultBlock，复用原行动与 Ledger。崩溃接管沿用原 execution_id。
-- **人工 Task PAUSE** 由可信控制端发起，默认覆盖指定 Task 的全部 Agent。停止新决策及派发，等待运行中的持久化事务结束。已派发操作等待、核验或保留 UNKNOWN。其他 Task 不受影响。人工升级的暂停范围按处置授权确定，不能隐式视为 Task PAUSE。
+- **人工 Task PAUSE / RESUME** 属于独立的 `TaskControlCommand`，由可信控制端发起。PAUSE 默认覆盖指定 Task 的全部 Agent。停止新决策及派发，等待运行中的持久化事务结束。已派发操作等待、核验或保留 UNKNOWN。其他 Task 不受影响。人工升级的暂停范围按处置授权确定，不能隐式视为 Task PAUSE。
 - 达到一致性边界后生成不可变 **Pause Snapshot**，记录 Task、PlanVersion、各行动状态与 Ledger revision、ResultBlock 和 Artifact 引用、各 Agent Checkpoint 引用、未完成 Operation / Attempt 状态及 Event Cursor。快照是逻辑引用清单，不复制完整业务数据。若仍有未受约束的写入，清单不得声称完整。
 - 续跑按清单定位 Checkpoint，再重读 Runtime、Ledger 和权威外部状态并核验授权、预算及已触发的动作，然后进入同一个 Agent Loop。授权失效时保留阻塞，预算耗尽时须由有权人员明确追加预算或结束，并保留原消费记录。Checkpoint 集成、跨 Agent 协调与快照存储待实现。详见[架构文档](../ARCHITECTURE.md#7-人工-task-pause-与-pause-snapshot)。
 
