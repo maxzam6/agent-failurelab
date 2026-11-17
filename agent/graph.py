@@ -30,13 +30,26 @@ class RunOutcome:
 
 async def _drain(task: asyncio.Task[T]) -> bool:
     task.cancel()
-    result = (await asyncio.gather(task, return_exceptions=True))[0]
+    result = (await asyncio.shield(asyncio.gather(task, return_exceptions=True)))[0]
     return not (
         isinstance(result, WorkerCleanupTimeout)
         or isinstance(result, DecisionResult)
         and result.error is not None
         and result.error.code == "WORKER_STATE_UNCONFIRMED"
     )
+
+
+async def _join_cleanup(cleanup: asyncio.Task[None]) -> None:
+    # Keep waiting if the caller is cancelled again during cleanup.
+    cancelled: asyncio.CancelledError | None = None
+    while not cleanup.done():
+        try:
+            await asyncio.shield(cleanup)
+        except asyncio.CancelledError as exc:
+            cancelled = exc
+    cleanup.result()
+    if cancelled is not None:
+        raise cancelled
 
 
 class _Loop:
@@ -275,9 +288,7 @@ async def run_agent(
     async def heartbeat() -> None:
         while True:
             await asyncio.sleep(renewal_interval_seconds)
-            renewed = await orchestrator.store.renew_lease(lease=orchestrator.lease)
-            # The token and generation are fixed while this runner owns the execution.
-            orchestrator.lease = renewed
+            await orchestrator.renew_lease()
 
     async def execute() -> None:
         async with asyncio.timeout(orchestrator.budget.remaining_seconds()):
@@ -290,14 +301,22 @@ async def run_agent(
 
     running = asyncio.create_task(execute())
     renewing = asyncio.create_task(heartbeat())
+
+    async def cleanup() -> None:
+        await asyncio.gather(loop.stop_work(), _drain(running), _drain(renewing))
+        orchestrator.cache.clear()
+
     try:
         await asyncio.wait({running, renewing}, return_when=asyncio.FIRST_COMPLETED)
         ownership_lost = renewing.done() and not orchestrator.finalized
         work_clean = await loop.stop_work()
         if ownership_lost:
             clean = await _drain(running)
+            renewal_clean = await _drain(renewing)
             return RunOutcome(
-                "LEASE_LOST" if work_clean and clean else "WORKER_STATE_UNCONFIRMED"
+                "LEASE_LOST"
+                if work_clean and clean and renewal_clean
+                else "WORKER_STATE_UNCONFIRMED"
             )
         if (
             not await _drain(renewing) or not work_clean
@@ -325,7 +344,5 @@ async def run_agent(
                 return RunOutcome("SAFE_STOP_UNCONFIRMED")
         return RunOutcome(loop.stop or "AGENT_EXECUTION_FAILED", loop.last)
     finally:
-        await loop.stop_work()
-        await _drain(running)
-        await _drain(renewing)
-        orchestrator.cache.clear()
+        orchestrator.stopping = True
+        await _join_cleanup(asyncio.create_task(cleanup()))

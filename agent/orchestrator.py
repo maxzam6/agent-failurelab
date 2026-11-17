@@ -1,5 +1,6 @@
 """Dispatches one validated decision within a trusted execution scope."""
 
+import asyncio
 import json
 from collections.abc import Mapping
 from datetime import UTC, datetime
@@ -7,7 +8,7 @@ from typing import cast
 from uuid import UUID, uuid4, uuid5
 
 from pydantic import JsonValue
-from sqlalchemy.exc import IntegrityError, OperationalError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 
 from agent.budget import ExecutionBudget
 from agent.context_cache import (
@@ -61,7 +62,16 @@ from runtime.result_store import (
     ReferenceError as RuntimeReferenceError,
 )
 
-AMBIGUOUS_WRITE = (TimeoutError, ConnectionError, OperationalError)
+WRITE_TRANSPORT_ERRORS = (TimeoutError, ConnectionError, DBAPIError)
+
+
+def _write_ack_unknown(error: BaseException) -> bool:
+    if isinstance(error, DBAPIError):
+        sqlstate = getattr(error.orig, "sqlstate", None)
+        return error.connection_invalidated or (
+            isinstance(sqlstate, str) and sqlstate.startswith("08")
+        )
+    return isinstance(error, (TimeoutError, ConnectionError))
 
 
 class DecisionRejected(Exception):
@@ -132,8 +142,18 @@ class DecisionOrchestrator:
         self._service_id = service_id
         self.selected_skill: Skill | None = None
         self._artifact_refs: list[UUID] = []
+        self._lease_lock = asyncio.Lock()
         self.finalized = False
         self.stopping = False
+
+    async def renew_lease(self) -> bool:
+        # A committed finish releases the lease. Wait until its outcome has been
+        # confirmed before a heartbeat can interpret that release as ownership loss.
+        async with self._lease_lock:
+            if self.finalized or self.stopping:
+                return False
+            self.lease = await self.store.renew_lease(lease=self.lease)
+            return True
 
     async def read_ledger(self) -> ActionLedger:
         return await self.store.read_ledger(
@@ -345,8 +365,10 @@ class DecisionOrchestrator:
                 return result
         try:
             result = await writer.append_artifact(artifact=artifact, lease=self.lease)
-        except (*AMBIGUOUS_WRITE, IntegrityError):
-            if artifact_id is None:
+        except WRITE_TRANSPORT_ERRORS as exc:
+            if artifact_id is None or not (
+                isinstance(exc, IntegrityError) or _write_ack_unknown(exc)
+            ):
                 raise
             existing = await self._find_optional(artifact_id)
             if existing is None:
@@ -511,7 +533,9 @@ class DecisionOrchestrator:
         try:
             try:
                 saved = await self.store.update_ledger(update=update, lease=self.lease)
-            except AMBIGUOUS_WRITE:
+            except WRITE_TRANSPORT_ERRORS as exc:
+                if not _write_ack_unknown(exc):
+                    raise
                 # Reuse the exact candidate and id; Runtime may read back an already committed update.
                 saved = await self.store.update_ledger(update=update, lease=self.lease)
         except LedgerRevisionConflict:
@@ -530,7 +554,8 @@ class DecisionOrchestrator:
 
     async def _complete(self, decision: Complete) -> DecisionResult:
         # Confirm ownership against the database before evaluating evidence; final writes recheck fencing.
-        self.lease = await self.store.renew_lease(lease=self.lease)
+        if not await self.renew_lease():
+            raise ActionWriterConflict("Execution is stopping.")
         evidence = await self._artifacts(decision.evidence_refs)
         if not verify_consumer_regression(
             evidence, self._service_id, self._tool_stores.keys()
@@ -595,23 +620,24 @@ class DecisionOrchestrator:
 
     async def _finish(self, completion: Completion, *, accepted: bool = False) -> None:
         finish = self.store.accept_result if accepted else self.store.finish_execution
-        try:
-            await finish(lease=self.lease, completion=completion)
-        except AMBIGUOUS_WRITE:
-            rows = await self._read_execution()
-            if not rows or (
-                rows[0].execution_status,
-                rows[0].end_reason,
-                rows[0].output_refs,
-                rows[0].status_summary,
-            ) != (
-                completion.execution_status,
-                completion.end_reason,
-                completion.output_refs,
-                completion.status_summary,
-            ):
+        async with self._lease_lock:
+            try:
+                try:
+                    await finish(lease=self.lease, completion=completion)
+                except WRITE_TRANSPORT_ERRORS as exc:
+                    if not _write_ack_unknown(exc):
+                        raise
+                    rows = await self._read_execution()
+                    if (
+                        len(rows) != 1
+                        or rows[0].model_dump(include=set(Completion.model_fields))
+                        != completion.model_dump()
+                    ):
+                        raise
+            except WorkerCleanupTimeout:
+                self.stopping = True
                 raise
-        self.finalized = True
+            self.finalized = True
 
     async def _read_execution(self) -> list[ResultBlock]:
         return await self.store.list_result_blocks(

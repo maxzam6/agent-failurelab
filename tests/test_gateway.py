@@ -3,12 +3,14 @@ from datetime import UTC, datetime
 from typing import Literal
 from uuid import uuid4
 
+import httpx
 import pytest
 from pydantic import BaseModel, ConfigDict, JsonValue
 
 from gateway.contracts import OperationBinding, ToolContract, ToolRequest, ToolResponse
 from gateway.executor import ToolExecutor, ToolFailure
 from gateway.registry import RegisteredTool, ToolRegistry
+from gateway.sandbox_tools import SANDBOX_READ, sandbox_registry
 
 pytestmark = pytest.mark.anyio
 
@@ -133,3 +135,62 @@ async def test_timeout_is_bounded_and_never_leaks_exception() -> None:
         "read", {"resource": "allowed"}, reserve_attempt=lambda: True
     )
     assert outcome.code == "TOOL_TIMEOUT" and outcome.attempts == 2
+
+
+async def test_sandbox_gateway_rejects_resource_and_route_overrides_without_dispatch() -> (
+    None
+):
+    requests: list[httpx.Request] = []
+
+    def redirect(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(
+            302, headers={"Location": "http://different.invalid/v1/operations"}
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(redirect),
+        base_url="http://sandbox.invalid",
+        follow_redirects=True,
+    ) as client:
+        registry = sandbox_registry(
+            client,
+            execution_id=uuid4(),
+            services=frozenset({"allowed"}),
+            groups=frozenset({"allowed-group"}),
+        )
+        executor = ToolExecutor(registry, permissions=frozenset({SANDBOX_READ}))
+        cases: tuple[tuple[str, dict[str, JsonValue], str], ...] = (
+            ("get_service_health", {"service_id": "another"}, "TOOL_RESOURCE_DENIED"),
+            (
+                "get_consumer_group_metrics",
+                {"group_id": "another"},
+                "TOOL_RESOURCE_DENIED",
+            ),
+            ("list_active_alerts", {}, "TOOL_RESOURCE_DENIED"),
+            (
+                "get_service_health",
+                {"service_id": "allowed/../../operations"},
+                "TOOL_INPUT_INVALID",
+            ),
+            (
+                "get_service_health",
+                {"service_id": "allowed", "method": "POST"},
+                "TOOL_INPUT_INVALID",
+            ),
+        )
+        for name, args, code in cases:
+            outcome = await executor.execute(name, args, reserve_attempt=lambda: True)
+            assert outcome.code == code and outcome.attempts == 0
+        assert not requests
+        outcome = await executor.execute(
+            "get_service_health",
+            {"service_id": "allowed"},
+            reserve_attempt=lambda: True,
+        )
+        assert outcome.response is None and not outcome.retryable
+    [request] = requests
+    assert (
+        request.method == "GET"
+        and str(request.url) == "http://sandbox.invalid/v1/services/allowed/health"
+    )

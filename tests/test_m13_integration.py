@@ -9,6 +9,7 @@ from uuid import uuid4
 import httpx
 import pytest
 from sqlalchemy import Engine
+from sqlalchemy.exc import InterfaceError
 from sqlalchemy.orm import Session, sessionmaker
 
 from agent.budget import ExecutionBudget, ExecutionLimits
@@ -382,7 +383,12 @@ async def test_response_loss_reuses_ledger_update_and_confirms_conclusion(
         updates.append(update)
         saved = await update_ledger(update=update, lease=lease)
         if len(updates) == 1:
-            raise ConnectionError("response lost")
+            raise InterfaceError(
+                None,
+                None,
+                ConnectionError("Ledger response lost"),
+                connection_invalidated=True,
+            )
         return saved
 
     monkeypatch.setattr(store, "update_ledger", lost_update)
@@ -615,3 +621,124 @@ async def test_history_request_can_read_previous_execution_of_same_action(
     old_payload = old_evidence["content"]
     assert isinstance(old_payload, list) and isinstance(old_payload[0], dict)
     assert "producer_id" not in old_payload[0]
+
+
+async def test_complete_lost_receipt_is_confirmed_before_next_heartbeat(
+    investigation: tuple[DecisionOrchestrator, PostgresRuntime, PostgresRuntime],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    agent, store, _ = investigation
+    history = await dispatch(agent, tool("get_deployment_history", service_id=CONSUMER))
+    log = await dispatch(agent, logs())
+    refs = [last_ref(history.output), last_ref(log.output)]
+    closing = asyncio.Event()
+    heartbeat_attempted = asyncio.Event()
+    renew = agent.renew_lease
+    accept = store.accept_result
+    persisted = 0
+
+    async def lost_receipt(*, completion: Completion, lease: WriterLease) -> None:
+        nonlocal persisted
+        closing.set()
+        await accept(completion=completion, lease=lease)
+        persisted += 1
+        await heartbeat_attempted.wait()
+        raise InterfaceError(
+            None,
+            None,
+            ConnectionError("completion response lost"),
+            connection_invalidated=True,
+        )
+
+    async def observe_renewal() -> bool:
+        if closing.is_set():
+            heartbeat_attempted.set()
+        return await renew()
+
+    monkeypatch.setattr(store, "accept_result", lost_receipt)
+    monkeypatch.setattr(agent, "renew_lease", observe_renewal)
+    model = AsyncMock(
+        return_value=proposal(
+            "COMPLETE",
+            conclusion="Correlated deployment and parser errors.",
+            evidence_refs=refs,
+            unresolved_items=[],
+        )
+    )
+    async with asyncio.timeout(8):
+        outcome = await run_agent(agent, model, renewal_interval_seconds=0.01)
+    assert outcome.code == "COMPLETE"
+    assert persisted == 1 and heartbeat_attempted.is_set()
+    rows = await store.list_artifacts(
+        task_id=agent.scope.task_id,
+        action_node_id=agent.scope.action_node_id,
+    )
+    [conclusion] = [row for row in rows if row.artifact_type == "CONCLUSION"]
+    [execution] = await store.list_result_blocks(
+        task_id=agent.scope.task_id,
+        plan_version_id=agent.scope.plan_version_id,
+        action_node_id=agent.scope.action_node_id,
+        execution_id=agent.scope.execution_id,
+    )
+    assert execution.output_refs == [str(conclusion.artifact_id)]
+
+
+async def test_second_cancellation_waits_for_active_work_and_clears_cache(
+    investigation: tuple[DecisionOrchestrator, PostgresRuntime, PostgresRuntime],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    agent, store, _ = investigation
+    await dispatch(agent, tool("get_service_health", service_id=CONSUMER))
+    assert agent.cache.get_index()
+    writing, cleaning, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def blocked_append(*, artifact: Artifact, lease: WriterLease) -> Artifact:
+        writing.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cleaning.set()
+            await release.wait()
+        raise AssertionError
+
+    monkeypatch.setattr(store, "append_artifact", blocked_append)
+    model = AsyncMock(return_value=tool("get_service_health", service_id=CONSUMER))
+    task = asyncio.create_task(run_agent(agent, model, renewal_interval_seconds=10))
+    try:
+        async with asyncio.timeout(8):
+            await writing.wait()
+            task.cancel()
+            await cleaning.wait()
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+    assert agent.budget.tool_calls == 1
+    assert not agent.cache.get_index()
+
+
+async def test_unconfirmed_renewal_cleanup_has_distinct_outcome(
+    investigation: tuple[DecisionOrchestrator, PostgresRuntime, PostgresRuntime],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    agent, store, _ = investigation
+    calling_model = asyncio.Event()
+
+    async def unconfirmed_renewal(*, lease: WriterLease) -> WriterLease:
+        await calling_model.wait()
+        raise WorkerCleanupTimeout("renewal transaction still active")
+
+    async def blocked_model(_context: dict[str, object]) -> object:
+        calling_model.set()
+        await asyncio.Event().wait()
+        raise AssertionError
+
+    monkeypatch.setattr(store, "renew_lease", unconfirmed_renewal)
+    async with asyncio.timeout(8):
+        outcome = await run_agent(agent, blocked_model, renewal_interval_seconds=0.01)
+    assert outcome.code == "WORKER_STATE_UNCONFIRMED"
