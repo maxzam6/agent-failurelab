@@ -2,7 +2,7 @@
 
 **Autonomous Investigation & Recovery Agent**
 
-本文记录 v0.1 的项目定位和已确定的架构边界。M0 已具备 FastAPI 健康检查和 Docker Compose 中的 PostgreSQL 17。`agent`、`gateway` 保留脚手架；`runtime` 已实现 PostgreSQL 八表、迁移、Repository、OCC、幂等、租约与执行事务；`fault_injector`、`evaluation` 仍是预留包。旧 Migration 已归档；正式 Alembic 迁移使用独立版本文件，不加载历史草案。LangGraph 依赖已加入，M1 的 LLM、工具调用和 Checkpoint 编排恢复尚未实现，数据库层已可独立验证。
+本文记录 v0.1 的项目定位和已确定的架构边界。M0 已具备 FastAPI 健康检查和 Docker Compose 中的 PostgreSQL 17。`agent`、`gateway` 保留脚手架；`runtime` 已实现 PostgreSQL 八表、迁移、Repository、OCC、幂等、租约与执行事务；`fault_injector`、`evaluation` 仍是预留包。旧 Migration 已归档；正式 Alembic 迁移使用独立版本文件，不加载历史草案。当前分支已实现并验证 M1.2 Context Service 及 Task 011.1 修复。M1.3 的 Ledger 驱动循环、AgentDecision 和 Skill Registry 尚待实现。统一编排恢复、外部事件通知、Task PAUSE 与 Pause Snapshot 均已确定逻辑设计，尚无运行实现。下文的设计图与 M2 及后续协议描述目标行为。
 
 ## 1. 项目目标与范围
 
@@ -10,23 +10,25 @@
 
 Agent 是核心交付物。Runtime 是可复用的内部基础设施，提供持久化、执行记录、权限及恢复保障。Trading Sandbox 是第一个业务适配器，提供模拟订单操作和按操作标识查询的权威提交凭据。接入其他领域时，恢复范围取决于对应外部系统的证据与操作契约。见 [Sandbox 接口契约](SANDBOX_CONTRACT.md)和[故障模型](FAILURE_MODEL.md)。
 
-v0.1 将 Agent、Runtime 和 Gateway 放在同一 Python 应用进程内，保留与 Trading Sandbox 的 HTTP 边界以模拟独立进程崩溃和响应丢失。Runtime 对 Agent 提供计划、Ledger 与结果读写能力。故障注入和自动化验收可通过现有 `fault_injector` 和 `evaluation` 包运行。Runtime 和 Sandbox 可共用一个 PostgreSQL 17 实例，各自管理数据库权限和事务。
+v0.1 将 Agent、Runtime 和 Gateway 放在同一 Python 应用进程内，保留与 Trading Sandbox 的 HTTP 边界以模拟独立进程崩溃和响应丢失。Runtime 对 Agent 提供计划、Ledger 与结果读写能力。故障注入与自动化验收计划由预留的 `fault_injector` 和 `evaluation` 包承载。Runtime 和 Sandbox 可共用一个 PostgreSQL 17 实例，各自管理数据库权限和事务。
 
 ```mermaid
 flowchart LR
     U["任务发起方或人工处理者"] --> A
     subgraph App["Agent 应用"]
-        A["LangGraph Agent · LLM Agent Loop"] -->|"选用"| S["Skills"]
+        A["Agent Loop · M1.3 待实现"] -->|"SELECT_SKILL"| S["Skill Registry · 待实现"]
         C["Agent State · 当次工作上下文"] -->|"提供当前上下文"| A
-        C <-->|"保存与恢复编排进度"| K["LangGraph Checkpoint"]
-        A -->|"读计划与 Ledger，提交更新和 Artifact"| R["Runtime · 状态与执行保障"]
-        R -->|"提供所需计划、结果与历史"| C
+        C <-->|"保存与恢复编排进度"| K["LangGraph Checkpoint · 集成待实现"]
+        A -->|"REQUEST_CONTEXT"| X["Context Service"]
+        X -->|"按 Scope 读取"| R["Runtime · 状态与执行保障"]
+        X -->|"临时 ContextBundle"| A
+        A -->|"提交 Ledger 更新与 Artifact"| R
         R --> P1["Plan Graph · 版本化 DAG"]
         R --> L["ActionNode Ledger · 当前工作表与 Revision"]
         R --> P2["Result Store · Result Block / Artifact"]
-        A -->|"Tool Calling"| G["Gateway · 统一工具入口"]
+        A -->|"CALL_TOOL"| G["Gateway · 统一工具入口"]
         G -->|"策略校验与工具记录"| R
-        R -->|"同事务登记 Operation 与消息"| O["Outbox"]
+        R -->|"同事务登记 Operation 与消息"| O["Outbox · M2"]
         O -->|"领取与接管"| D["Dispatcher"]
     end
     D -->|"HTTP 写操作"| T["Trading Sandbox"]
@@ -46,6 +48,9 @@ flowchart LR
 | 组件 | 职责与权限边界 |
 | --- | --- |
 | Agent | 通过 LLM Agent Loop 理解任务和故障，分析证据、提出与修正假设，动态选用 Tool 和 Skill，调整调查计划并决定提出继续、恢复或升级。 |
+| Python Orchestrator | 承载循环和路由，校验结构并构造可信调用范围。M1.3 待实现。 |
+| Context Service | 按信息需求与可信 Scope 读取 Runtime，组织临时 ContextBundle。M1.2 已实现。 |
+| Checkpoint | 保存 LangGraph 编排进度，恢复时重读权威记录。集成待实现。 |
 | Runtime | 管理 ActionNode 生命周期，初始化并持久化唯一 Ledger、校验 Revision，创建 Execution / ResultBlock 并持久化 Artifact 和行动快照。维护状态迁移、版本、Checkpoint 协调、权限与预算、Operation、Attempt、Outbox、恢复状态和审计。 |
 | Gateway | 统一注册和路由工具，校验参数与授权，管理凭据，通过 Runtime 的 Operation / Outbox 执行幂等登记与可靠派发，并捕获工具返回和执行事件。 |
 | Trading Sandbox | 模拟外部订单系统，提供业务操作、权威状态查询、幂等和业务事务。以可核验的终态凭据确认实际业务结果。 |
@@ -72,12 +77,15 @@ flowchart LR
     P["PlanGraph · 每个 PlanVersion 一个 DAG"] --> N["ActionNode · 行动定义与依赖"]
     N -->|"唯一；跨轮次复用"| L["ActionLedger · 当前快照与 revision"]
     L -->|"追加"| V["LedgerRevision · Diff / 修改者 / 引用"]
-    L -->|"最新工作表"| C
+    L -->|"当前工作表"| X["Context Service"]
     N -->|"一次执行一个 execution_id"| R["ResultBlock · 每轮一个块"]
     R --> A["Artifacts · 来源、时间、引用"]
     R -->|"验收后物化，可重建"| S["ActionNode 当前状态快照"]
-    S -->|"按需装载"| C["Agent State"]
-    R -->|"必要历史与引用"| C
+    S -->|"按需读取"| X
+    R -->|"执行历史"| X
+    A -->|"指定证据"| X
+    X -->|"临时上下文"| G["Agent Loop · 待实现"]
+    C["Agent State · 标识与引用"] --> G
 ```
 
 ### ActionNode Ledger 与生命周期
@@ -114,12 +122,14 @@ ActionStatus 独立表示行动当前投影：READY、RUNNING、PAUSED、SUCCEED
 - **撤销后如何保留成功。** 成功事件永久记录当时的验收结果。回执被撤销后，独立且充分的提交证据可继续支持当前 `SUCCEEDED`。如果唯一成功依据失效，追加更正，将节点和操作的当前结果恢复为 `UNKNOWN`，直到有新的权威证据。只有明确失败的证据才支持 `FAILED`。更正不触发自动重发。
 - **派发前复核。** MVP 按场景规则检查所用证据和直接前置条件。条件不足时阻塞待执行步骤，对受影响的已派发操作按需对账。沿 DAG 自动定位并传播多级失效属于后续能力。
 
-### ActionNode、Result、Operation 与 Attempt
+### ActionNode、Execution、LLM Turn、Operation 与 Attempt
 
 | 对象 | 生命周期与标识 |
 | --- | --- |
 | ActionNode | 任务步骤。一次行动执行可涉及多个工具调用和 Operation Attempt；每项写业务意图以任务范围内稳定的 `intent_key` 复用已登记 Operation。只读调查可引用所查询的操作。 |
-| Result | 以 `execution_id` 区分一次节点执行，记录上述执行状态及该轮产物。一次执行可包含多个工具调用。 |
+| Execution | 对一个 ActionNode 的一次完整执行，由 `execution_id` 标识。可包含多轮 LLM Turn、多个 Tool 调用和多个 Artifact。 |
+| ResultBlock | 与一次 Execution 一对一对应的持久化记录。单次模型决策或 Tool 调用不创建新 ResultBlock。 |
+| LLM Turn | Execution 内一次模型分析和决策，按需要产生 Artifact。 |
 | Operation | 一次具体的业务意图。登记后为 `REGISTERED`，派发许可释放或核实 Sandbox 已接纳后为 `IN_FLIGHT`。结果缺失时进入 `UNKNOWN`。匹配的权威凭据支持 `COMMITTED` 或 `DEFINITELY_NOT_EXECUTED`。证据冲突时冻结受影响的写入，无法维持原判定时更正为 `UNKNOWN` 并保留此前事件。 |
 | Attempt | 一次具体的派发，每个外部 Operation 派发必须有独立 `attempt_id`，带派发时间、该次请求的响应超时、执行者及传输观察。发送前登记为 `PREPARED`，释放派发许可时进入 `DISPATCHING`。响应落账后为 `RESPONSE_RECEIVED`，超时或恢复时缺少持久响应则为 `UNOBSERVED`，记录具体原因。只有明确撤回未释放的派发许可或有等价证明时，才可标记 `NOT_SENT`。迟到响应作为新证据追加。 |
 
@@ -165,9 +175,9 @@ Runtime 将假设、推断与结论建议标记为 Agent 生成的判断，并�
 
 Runtime 按时间、版本、撤销事件与明确规则执行确定性校验，维护来源、时间、版本、引用、评估依据和状态变化。Agent 可提出语义上的失效或冲突线索，附上理由和证据请求复核。Runtime 追加记录请求和处理结果，证据状态变更依赖规则和可核验证据。无法消解的权威冲突保留双方并升级。Sandbox 查无记录时保留 `UNKNOWN`，确定未执行依赖可核验的封闭终态。
 
-### Skill 注册
+### Skill Registry 与 Tool Registry
 
-每份 Skill 定义包含名称和版本、目的、适用条件、必要输入、可用工具、执行步骤、输出 schema、权限要求及完成标准。下表给出建议的最小版本。
+设计已确定，Skill Registry 尚待实现。它独立于 Gateway 的 Tool Registry，首版读取仓库内版本化定义，不新增 Skill 表或服务。每份 Skill 包含适用场景、目标、输入、推荐方法、可用工具、预期输出及完成条件。Agent 通过 `SELECT_SKILL` 选用，可按 Ledger 跳过、调整或重排建议步骤。Skill 可引用 Tool，工具调用仍由 `CALL_TOOL` 经 Gateway 授权和执行。Skill 不拥有独立权限。下表为候选定义，工具亦待接入。
 
 | Skill | 目的、适用条件与输入 | 工具、权限与执行说明 | 预期输出及完成标准 |
 | --- | --- | --- | --- |
@@ -180,25 +190,65 @@ Skill 的步骤供 Agent 按调查需要选用，完成条件描述本次调查�
 
 ## 5. 调查策略与执行流程
 
-v0.1 采用受约束的自主调查。LLM Agent Loop 从 Agent State 获取当前工作上下文，按需通过 Runtime 读取计划和历史 Result，动态选择 Tool 和 Skill。取得新观察后，Agent 提交带证据引用的分析，Runtime 将其追加到相关 Result。Agent 据此决定继续调查、重规划、提出恢复方案或升级。
+### Ledger 驱动的 Agent Loop
 
-Runtime 按案例维护允许范围、证据验收规则、墙钟时间、工具调用和 token 预算、最大决策步数以及停止条件。一次 Agent 决策计一步，含被策略拒绝的提案。工具调用单独计数。派发前核销预算并限制单次超时，恢复后继续使用持久化的预算记录。业务终态和恢复动作须通过相应验收与授权。参见 [ADR-0002](adr/0002-constrained-agent-investigation.md)。
+**设计已确定，实现待完成（M1.3）。** 下一步主要依据当前 ActionNode 的 Ledger，由 LLM 自主决定。Python Orchestrator 负责循环、路由和结构校验，Runtime 负责权限、范围、依赖、预算、状态、并发和幂等约束。被治理规则拒绝时，原因回到同一个循环供 LLM 判断。被拒绝的提案仍计入决策步数，实际工具调用单独计数。达到次数、时间或 Token 等预算上限时停止或升级。Runtime 不选择调查方向、不推理业务语义、不合并 Ledger 含义。详见 [ADR-0002](adr/0002-constrained-agent-investigation.md)。
+
+每轮先获取当前 PlanGraph、ActionNode、Ledger 及相关 Result 与 Artifact，将必要记录交给 LLM。模型分析待调查项、现有证据和信息缺口，提出结构化决策。Orchestrator 校验结构、构造可信范围并路由，Runtime 校验执行约束，再通过 Context Service、Gateway 或 Runtime 进行相应操作。Runtime 持久化观察、证据和判断及适用的 Ledger 更新，下一轮读取新的工作状态。Skill 给出可调整的方法，调查没有固定步骤顺序。
 
 ```mermaid
 flowchart TD
-    A["Agent 经 API 读取计划、证据和预算"] --> B["LLM 分析证据并选择下一步"]
-    B -->|"工具调用或恢复动作"| C{"Runtime 与 Gateway 校验"}
-    C -->|"通过"| D["执行只读查询或经 Outbox 派发"]
-    C -->|"拒绝"| F["Runtime 记录拒绝和原因"]
-    D --> E["Runtime 追加观察、证据和执行事件"]
-    E --> A
+    R["正常进入、崩溃接管或收到外部状态变化"] --> A["读取当前 PlanGraph、ActionNode、Ledger 与证据"]
+    A --> B["LLM 识别缺口并选择下一步"]
+    B --> C["Orchestrator 校验结构与路由"]
+    C --> D{"Runtime 治理校验"}
+    D -->|"拒绝"| F["反馈拒绝原因"]
     F --> A
-    B -->|"提交假设、推断、结论或重规划"| L["Runtime 校验并记录"]
-    L --> A
-    B -->|"提出结束"| H["Runtime 校验并记录终态"]
-    B -->|"请求升级"| K["Runtime 暂停并记录案例"]
-    K -->|"人工决定已记录并通过校验"| A
+    D -->|"取证或更新"| E["Context Service、Skill Registry、Gateway 或 Runtime"]
+    E --> P["Runtime 持久化观察、判断及 Ledger 变更"]
+    P --> A
+    D -->|"接受 COMPLETE 或 YIELD"| H["结束当前 Execution"]
 ```
+
+### AgentDecision 与 Ledger Patch
+
+以下六种决策都是 LLM 的结构化提案。**AgentDecision 接口待实现**。后续评审的编排 `ActionContext` 和 `GovernanceResult` 字段尚未冻结。现有 Runtime 同名 `ActionContext` 是内部读模型，不代表编排契约已冻结。
+
+| Decision | 意图 |
+| --- | --- |
+| `REQUEST_CONTEXT` | 请求补充信息，经 Context Service 读取。 |
+| `SELECT_SKILL` | 选用版本化领域方法，经 Skill Registry 解析。 |
+| `CALL_TOOL` | 提出具体工具调用，经 Gateway 执行。M1 仅只读。 |
+| `UPDATE_LEDGER` | 提交 Ledger Patch / Diff。 |
+| `COMPLETE` | 提出当前 ActionNode 已满足完成条件。 |
+| `YIELD` | 主动让出当前执行权。 |
+
+`UPDATE_LEDGER` 携带基线版本（`base_revision` / `expected_revision`）、稳定 `update_id`、修改项和 Artifact 引用。LLM 提交 Patch / Diff，可信编排层将在已核验基线上应用补丁，构造现有 Runtime `LedgerUpdate` 所需的完整候选 `items`。Runtime 继续执行 OCC、请求幂等、引用校验和 Revision 追加。版本冲突后重新读取最新 Ledger 与所需 Diff，由 LLM 决定如何合并。Patch 载荷及其基线到存储接口的转换待实现。现有 Runtime 接口与表结构保持现状。
+
+### 完成状态与证据
+
+以下是完成判定的语义区分，**待接入 M1.3 验收**，不新增数据库状态枚举。LLM 可提出 COMPLETE，Runtime 基于执行状态、证据引用及约束验收是否结束当前行动。当前 `accept_result()` 只负责受租约保护的落账，尚未实现这些验收规则。
+
+| 判定 | 所需依据 |
+| --- | --- |
+| `GOAL_SATISFIED` | 预期目标状态满足。没有专门执行记录时，Agent 可以只读核验权威外部系统，完整结果须满足所有预期条件。目标可能由其他 Agent 或外部行为达成。 |
+| `OPERATION_CONFIRMED` | 权威记录匹配指定 Operation 的身份、目标、参数和终态，证明该操作已成功执行。目标已满足或模型下结论都不足以归因到该操作。 |
+
+先读已有相关 Operation、Attempt 或 Result 记录，并核验证据。查询不完整、状态未知或证据不满足条件时，不能宣告完成。Ledger 与外部状态冲突时，先记录缺口并重新核验，再更新 Ledger。重复派发不能作为冲突处理。完成当前 ActionNode 只结束相应行动，Task 完成另按计划和任务条件核验。
+
+### Tool 操作前的三层核验
+
+1. LLM 依据 Ledger 与 Context 判断什么值得执行。
+2. Orchestrator、Runtime 与 Gateway 在派发前校验权限、行动范围、依赖、预算和执行状态。
+3. 在 M2 写契约中，Sandbox 或实际产生副作用的权威系统在自身事务边界内重新核对业务前置条件。例如 Agent 预计订单为 OPEN，Sandbox 必须在取消事务内确认订单仍为 OPEN、版本仍匹配。先前读到的状态无法替代这次复核。
+
+M1 仍限只读工具，治理整合和权威写入复核待对应阶段实现。[Sandbox 接口契约](SANDBOX_CONTRACT.md)
+
+### 外部状态变化通知
+
+逻辑设计已确定，传递机制待评审。若 Agent A 改变外部资源，只通知与该资源或 ActionNode 相关的 Agent B、C，可按 `declared_effects`、资源关联和订阅关系选择接收方。事件至少携带唯一事件 ID、资源身份、变化版本或来源、变化字段、来源操作标识与发生时间。
+
+接收方检查 Ledger 与相关证据，将可能过期的观察作为信息缺口交给同一个 Agent Loop，按需重新查询权威系统。通知是核验提示，不是业务凭据。实现须考虑重复、乱序与遗漏，未收到通知不能证明状态未变。本文只约定逻辑和事件契约，传递方式及可靠性保证待评审。当前不增加消息队列、独立事件服务或数据表。
 
 ## 6. 有副作用工具的执行契约（M2 及后续）
 
@@ -209,11 +259,18 @@ flowchart TD
 
 表关系、租约状态、故障恢复与可配置参数见 [Schema 设计](SCHEMA_DESIGN.md)。Sandbox 接口和证据要求见 [Sandbox 接口契约](SANDBOX_CONTRACT.md)。
 
-## 7. 人工升级与恢复
+## 7. 人工 Task PAUSE 与 Pause Snapshot
 
-优先使用允许的只读取证及已授权的低风险恢复动作。遇到无法消解的权威冲突、外部证据不足、不可逆或高风险动作、预算耗尽或需要业务判断时，创建恢复案例并暂停受影响执行。达到高风险门槛时先保护副作用边界，可以继续合规的只读取证。
+**逻辑设计已确定，控制端和快照实现待完成。** 人工 PAUSE 来自可信外部控制端，默认暂停指定 Task 的所有 Agent，不影响其他 Task。它独立于模型的 `YIELD`，也不会取消已派发的 Operation。
 
-人工记录包括决策人和权限范围、时间、原任务、恢复案例、操作标识、依据、理由、决策和适用范围。支持提供新证据、批准一项具体且合规的动作、推迟或结束任务。恢复时读取已记录的决定，重查当前计划、相关 Result、证据、Operation、权限和预算，再从有效的步骤继续。人工意见可改变业务处置，外部提交状态依旧由权威证据判定。恢复案例与人工决议的物理存储待评审。参见 [ADR-0004](adr/0004-human-escalation.md)。
+| 动作 | 边界及恢复 |
+| --- | --- |
+| Agent `YIELD` | 结束当前 Execution 并记录 `YIELDED`，ActionNode 可处于 PAUSED。恢复时新建 execution_id 和 ResultBlock，复用原 ActionNode 和 Ledger。 |
+| 人工 Task PAUSE | 停止此 Task 的新模型决策和新派发，等待进行中的持久化事务结束。已派发操作可等待完成、核验或以 UNKNOWN 进入快照。PAUSE 不要求将当前 Execution 结束为 YIELDED。 |
+
+Task 达到一致性边界后生成不可变 Pause Snapshot 清单，记录 Task ID、当前 PlanVersion、全部 ActionNode 状态和各自 Ledger revision、相关 ResultBlock / Artifact 引用、全部 Agent 的 LangGraph Checkpoint 引用、执行中或未完成 Operation / Attempt 状态，以及 Event Cursor 或已处理事件位置。清单保存引用与边界所需状态，不复制完整业务数据。部分 Agent 仍能继续写入时不能宣告快照完整。跨 Agent 协调方式、暂停边界内如何处理有效写租约、快照存储与失败时的处置待实现评审，目前没有 PauseSnapshot 表或 Checkpoint 数据库。
+
+恢复按快照定位编排位置，仍须重新读取 Runtime、Ledger 和相关权威外部状态，再回到同一个 Agent Loop。授权、预算、人工处置与升级规则见 [ADR-0004](adr/0004-human-escalation.md)。
 
 ## 8. PostgreSQL 逻辑数据模型
 
@@ -221,7 +278,7 @@ flowchart TD
 | --- | --- |
 | Runtime 计划 | `tasks`、`plan_versions`、`action_nodes`、`action_node_dependencies` 保存计划版本和 DAG。 |
 | Runtime 行动工作状态 | 每个 ActionNode 唯一 ActionLedger，保存完整当前快照；LedgerRevision 追加 Diff、身份、时间与引用。 |
-| Runtime 执行与调查 | Result 直接关联 ActionNode，按 `execution_id` 归集执行与调查 Artifact。M1 用追加 Artifact 记录观察与判断；M2 Attempt、预算和派发审计尚未实现。 |
+| Runtime 执行与调查 | Result 直接关联 ActionNode，按 `execution_id` 归集执行与调查 Artifact。M1 用追加 Artifact 记录观察与判断；M1.3 完整预算治理待实现，M2 Attempt 与派发审计待实现。 |
 | Runtime 派发（M2，未实现） | `operations` 保存业务意图及当前已知结果，`outbox_messages` 保存可恢复的派发进度。 |
 | Sandbox（后续业务表，未实现） | `orders` 和 `operation_bindings` 保存订单、幂等绑定与权威终态。 |
 
@@ -236,16 +293,58 @@ v0.1 采用 LangGraph 作为 Agent 编排基础，从 M1 开始实现。编排�
 | LangGraph | 编排 Agent 节点执行、LLM 调用、Tool Calling、条件路由和调查循环。根据 Agent 对新证据的判断继续调查或调整计划。提供 Checkpoint 和 Interrupt / Resume。恢复时节点可能重跑，外部调用仍经过 Gateway。 [LangGraph Graph API](https://docs.langchain.com/oss/python/langgraph/graph-api) · [持久化](https://docs.langchain.com/oss/python/langgraph/persistence) · [Interrupts](https://docs.langchain.com/oss/python/langgraph/interrupts) |
 | 项目自有逻辑 | Agent 的调查与决策逻辑、证据组织与验证、Result 持久化、Tool Contract 和调用约束、Operation、幂等、Outbox、`UNKNOWN` 对账与安全恢复。 |
 
-Agent State 是当前运行的工作上下文，包括活动节点、必要的计划片段、对话消息、证据引用和当前调查信息。启动或恢复时，从 PlanGraph、ActionNode 状态快照、最新 Ledger、ResultBlock 和必要历史组织该上下文，模型只接收本轮所需节点、依赖与证据。Plan Graph 保持任务计划的权威定义。Checkpoint 保存编排状态与恢复位置，恢复后通过 Runtime 重新读取业务状态、Operation 和 Result，核验引用再继续。PostgreSQL 保存 Runtime 的权威业务持久记录，Sandbox 的事务凭据用于确认外部业务结果。
+Agent State 保存 task_id、plan_version_id、active_action_node_id、execution_id、observed_ledger_revision、result_refs、artifact_refs、messages、current_focus。引用窗口每类保留最多 50 项并整体替换，消息 reducer 使用 LangGraph 的 add_messages 合并消息 ID，再保留最近 32 条。State 保留会话消息与工作焦点，Ledger、执行、Artifact、ContextBundle 和租约凭据留在各自的读取或执行边界。PostgreSQL 保存权威数据；Checkpoint 恢复后，编排层按当前授权重新读取 Runtime。已观察 revision 仅用于比较，不授予写权限。
 
-### Checkpoint 与两类恢复
+### M1.2 Context Service
 
-采用 LangGraph 原生 Checkpoint，保存编排进度和工作上下文，不能替代 Runtime 的 Ledger、ResultBlock、Artifact。恢复顺序为：加载 Checkpoint → 重读最新 Ledger → 比较 Revision → 获取必要 Diff 与历史引用 → 重新核验环境、权限和预算 → 从有效位置继续。
+`ContextService.build_context(scope, request)` 是进程内 Python API。可信编排层构造不可变的 `ContextScope`（Task、PlanVersion、ActionNode 和可选 Execution UUID），与模型输入分开传递。`ContextRequest` 限定 `need_type`、`purpose`、`freshness_requirement` 以及适用的 execution_id、artifact_refs、min_ledger_revision，拒绝额外字段。purpose 只描述目的。模型不提供身份或查询指令。服务接受单项或最多八项请求。
 
-- 主动让出执行权：Runtime 保存本轮结果、更新行动快照并释放写入权。本轮以 YIELDED 结束；恢复创建新的 execution_id / ResultBlock，复用原 Ledger。
-- 进程崩溃：确认旧执行者失效后接管原 execution_id，从其 Checkpoint 恢复。核对已持久化完成的步骤和 Artifact，不能重复执行已确认完成的步骤。无法确认是否完成时先核实；M1 未确认的只读调用可在预算内重新采集并记录新观察。后续写操作仍遵循 Operation 对账契约。
+Context Service 先校验范围和需求，由 Runtime 确认 Task 所有权、PlanVersion 与 ActionNode 关系，并核验范围中的执行。然后按固定路径通过 ResultStore 读取：
 
-Execution 指执行轮次，由 ResultBlock 表示，不新增 NodeRun 表。YIELDED / COMPLETED 描述轮次结束原因，与业务 execution_status 独立；暂停不等于失败。Checkpoint 与业务事务不承诺原子提交，缺口通过 Runtime 重读与核验处理，数据库层已实现原执行接管；Checkpoint 的具体关联和编排重放测试仍属于后续实现。
+| 需求 | 读取内容 |
+| --- | --- |
+| ACTION_STATUS | 行动状态快照与其更新时间。 |
+| CURRENT_LEDGER | 当前 Ledger 与 revision，可指定最小 revision。新建空 Ledger 返回 FOUND、revision=0、items=[]。已存在行动的 Ledger 行缺失返回 CONTEXT_DATA_INTEGRITY（ledger_missing），立即失败。 |
+| EXECUTION_HISTORY | 当前行动的执行历史。PostgreSQL 按执行序号倒序取最多 51 条；Context Service 以多出的一条判定 INCOMPLETE，仅按原顺序返回最近 50 条。Scope 指定执行时只读该轮。 |
+| ARTIFACTS | 最多 50 个去重 UUID，按授权行动及指定执行过滤。 |
+
+`ContextBundle` 记录 Scope、生成时间和每项 `ContextItem`。每项分别记录状态、内容、来源引用、观察时间与适用的 revision。FOUND 表示找到，NOT_FOUND 表示授权读取无匹配项，INCOMPLETE 表示只得到部分引用、历史被截断或 Ledger revision 未达到要求。授权范围外的 Artifact ID 与不存在的 ID 同样不会出现在结果中。明确与执行 Scope 冲突的请求直接拒绝。各读取事务有独立时间与来源，Bundle 不保证跨项原子快照。服务只读 Runtime，不写入业务记录，不持久化 Bundle，不调用 Gateway 或 LLM，当前没有缓存或独立 HTTP 服务。
+
+- **请求校验**由编排层在调用前执行。单次 `validate_request()` 返回结构化 `REQUEST_INVALID` 反馈，包含字段、规则和剩余修正次数。初次加两次修正最多生成三次。第三次仍无效则终止该请求，不执行查询；重组调查需求和任务级预算留到 M1.3。
+- **读取重试**由 Context Service 独占。连接中断及选定的临时 PostgreSQL SQLSTATE（如序列化失败、死锁、锁超时和语句取消）可重试。应用读取超时需确认 Worker 已完成后才可重试。默认一次加两次重试，指数退避并带抖动，默认每次完整查询时限 10 秒。可配置时限与退避以及 0 至 2 次重试。每次重新执行全部读取，丢弃失败尝试的部分观察。数据库连接或事务错误只有能明确识别为暂时故障时才重试。
+- **拒绝与耗尽**：权限和引用错误分别返回稳定错误代码，不重试。成功查无记录也不重试。不可恢复的数据库错误立即返回 `CONTEXT_UNAVAILABLE`，临时故障耗尽同样返回此错误。错误提供安全的原因分类和适用的尝试次数，不返回 SQL、凭据或空 Bundle。编排层据此停止依赖该上下文的步骤。
+
+Runtime 为每次同步事务保留独立 asyncio Worker Task，用 `asyncio.shield()` 保护其生命周期。应用到达尝试时限或调用方取消时，Runtime 等待原 Worker 退出 Session／事务上下文并归还或弃用连接。清理后，应用超时可按策略重试整组读取，外部取消继续传播。清理期间收到的确定性故障按原类型处理。等待超过清理宽限期（默认 5 秒）时，返回 `CONTEXT_UNAVAILABLE`（`database_worker_cleanup_unconfirmed`），本次请求结束，Worker 保持登记直至实际完成。Python 无法强制终止同步线程，丧失连接等极端故障仍可能延迟资源释放。
+
+生产连接工厂默认设 PostgreSQL statement_timeout 3 秒、lock_timeout 1 秒、psycopg 连接超时 3 秒、SQLAlchemy 连接池等待超时 3 秒。这些单项上限配合默认 10 秒的尝试时限和 5 秒清理宽限。调整自定义时限时应留出数据库失败与连接清理的时间。没有启用 transaction_timeout，也没有把多项读取改为同一个事务。
+
+#### Dynamic Freshness Policy
+
+`ContextRequest.freshness_requirement` 表达模型对信息时效的需求。模型可选择四个枚举值，不能提交 TTL、时间窗口、风险级别或最低要求。可信 Python 调用层可在 `build_context(..., freshness_policy=...)` 为该行动传入 `DynamicFreshnessPolicy`，或使用服务构造时的默认策略。策略按数据类型与可信来源评估。操作策略可增加 CURRENT 或 RECENT 约束。请求与策略分别需要 CURRENT 和 RECENT 时，两项都须满足。
+
+| 需求 | M1 评估依据 |
+| --- | --- |
+| CURRENT | 行动状态和 Ledger 以本次 Runtime 权威读取确认内部状态，即使上次修改时间很早。执行历史和归档 Artifact 无法证明当前状态，标记 UNVERIFIED。 |
+| RECENT | M1 的可配置窗口分别为行动快照 5 分钟、Ledger 15 分钟、执行记录 30 分钟。依据快照更新时间、Ledger 更新时间或执行结束时间（进行中取开始时间）。历史列表按所返回记录中最早的可信时间评估。Artifact 入库时间和自由载荷时间不能证明来源近期，标记 UNVERIFIED。 |
+| HISTORICAL | 数据可用于相应历史语境，时间经过本身不会使记录失效。 |
+| LATEST_AVAILABLE | 默认返回当前可获取的记录或指定引用，不承诺时间窗口或外部现状。 |
+
+`ContextItem` 分别记录原请求和 `FreshnessAssessment`，后者含实际要求、状态、原因、适用的时间依据与窗口、是否需要执行时复核。查询状态与新鲜度独立，找到的记录仍可能为 STALE（窗口或最低 revision 不满足）或 UNVERIFIED（来源、时间或完整性不足），其内容与来源仍保留。SATISFIED 仅表示满足该次时效要求。`observed_at` 是 Context Service 观察记录的时间，`data_as_of` 是记录可证明的来源时间。行动快照用更新时间，Ledger 用更新时间，执行记录用完成或开始时间，Artifact 缺少可信来源时间时为空。CURRENT 成功也保留原来源时间，且仅确认 Runtime 内部权威记录。各项不构成跨项原子快照。
+
+可信调用层将高风险写操作标记为 `high_risk_write` 后，策略只为行动状态和 Ledger 增加 CURRENT 要求。历史执行记录和 Artifact 按显式要求评估，且所有结果均标记必须执行时复核。实际执行方须在产生副作用的权威系统重新验证前置条件，不能以 ContextBundle、历史记录或时效评估替代。M1 仅实现只读评估和复核标记，写操作执行层留待后续阶段。策略不使用统一 TTL、缓存或规则引擎。
+
+### Checkpoint 与统一恢复入口
+
+**编排集成待实现。** 正常执行、崩溃接管和外部状态变化后的继续执行共享[同一个 Agent Loop](#ledger-驱动的-agent-loop)。M3 验收接管、权威对账与续跑能力，业务调查仍用该循环，不为 Sandbox、数据库或 Artifact 单独建立恢复工作流，也不引入 Recovery Agent。
+
+1. 恢复时加载已有 Checkpoint（人工暂停时可由 Pause Snapshot 定位），只取编排进度。外部变化中仍在运行的 Agent 直接重读。
+2. 重读最新 PlanGraph、ActionNode、Ledger、Result 与 Artifact，比较 Ledger revision，取必要 Diff，并重新核对权限、预算与环境。
+3. 核验已有执行记录。缺少专门记录时，按需只读查询权威外部系统；不能用 Checkpoint 或 Ledger 替代外部凭据。
+4. 将缺口或不一致交给 LLM，由它决定补充查询、补录证据、更新 Ledger、调整计划或继续。Runtime 约束权限、版本、状态、并发和幂等，并持久化结果。
+
+数据库租约接管已实现。原执行仍开放且旧租约过期后，接管沿用原 execution_id / ResultBlock，发放新令牌并递增 generation，旧执行者失去写入权。Agent 主动 YIELD 后新开 execution_id / ResultBlock，复用 Ledger。人工 PAUSE 按其清单续接，执行归属仍受 Runtime 核验。Checkpoint 与业务事务独立提交，不能靠重放编排步骤推断业务结果。
+
+发现操作可能已执行但尚未落账时，先核验实际结果，再以稳定身份幂等补录 Artifact 和 Ledger 更新，避免重复业务效果或重复记录。当前已实现 Ledger 的 `update_id` 和 Artifact 主键唯一约束；编排层仍须确定恢复时的稳定引用、补录去重与回读规则，M2 的 Operation / Outbox 契约负责外部写入边界。
 
 ## 10. 工程验证与验收
 
@@ -268,9 +367,9 @@ MVP 包含可运行的 LangGraph Agent、明确的 Agent State、至少两个只
 | 阶段 | 交付内容 |
 | --- | --- |
 | M0 基础环境 | 已完成。FastAPI 健康端点、PostgreSQL 连通性及测试。 |
-| M1 最小 Agent 垂直切片 | 当前数据库层已实现，Agent / Gateway 仍为脚手架。后续由项目负责人实现 LangGraph Agent State 装载，并运行 LLM Agent Loop 和 Tool Calling。通过 Gateway 注册至少两个只读工具，例如查询 Operation 状态和 Order 状态。依据结果选择下一步，工具须经 Sandbox 读取 PostgreSQL 业务数据；通过 Runtime 保存 Artifact，并以 OCC 更新 Ledger。提供 Task、Ledger、结果和证据查询 API。 |
+| M1 最小 Agent 垂直切片 | 当前分支已实现 Runtime 数据库层及 M1.2 Context Service（含 Task 011.1）；M1.3 Agent Loop 与 Gateway 工具执行尚待实现。后续由项目负责人实现 LangGraph Agent State 装载，并运行 LLM Agent Loop 和 Tool Calling。通过 Gateway 注册至少两个只读工具，例如查询 Operation 状态和 Order 状态。依据结果选择下一步，工具须经 Sandbox 读取 PostgreSQL 业务数据；通过 Runtime 保存 Artifact，并以 OCC 更新 Ledger。提供 Task、Ledger、结果和证据查询 API。 |
 | M2 订单 Sandbox 和可靠执行 | 在 M1 只读业务查询基础上实现订单写操作、Operation、Attempt、Gateway 写派发、Outbox 和幂等执行。 |
-| M3 故障恢复 | 完成 `UNKNOWN` 的权威对账、Checkpoint 恢复、进程崩溃接管与受约束恢复。 |
+| M3 故障恢复 | 在同一 Agent Loop 内验收 `UNKNOWN` 权威对账、Checkpoint 续跑、崩溃接管与受约束恢复。 |
 | M4 故障注入和工程验证 | 自动化、并发与故障恢复测试，记录恢复成功率、重复副作用、工具调用次数和耗时。 |
 | M5 可选扩展 | Bug Investigation & Repair Skill 和其他领域适配器。 |
 
@@ -290,6 +389,6 @@ M1 的只读调查闭环先于订单写入。复杂 DAG 失效传播、多 Agent
 2. **Runtime 接口**：实现 Ledger OCC、单行动有效写入者、执行开始 / 让出 / 接管及快照更新；验证冲突全拒绝、历史追加和两种恢复的 execution_id 规则。
 3. **只读业务工具**：Sandbox 提供至少两个真实查询（Operation、Order 或 Order Events），读取 PostgreSQL 持久数据；Gateway 校验契约、权限、超时、预算并拒绝 SIDE_EFFECT，保存返回和异常。测试数据可预置，但 Agent 不硬编码查询结果。
 4. **真实 Agent 闭环**：从 Task 创建行动和 Ledger；LLM 自主选择工具、读取 Artifact、更新 Ledger 并决定继续或结束，支持真实 Provider。单元测试可用 Fake LLM，实际验收必须展示真实模型的动态决策。
-5. **恢复与可观测验收**：原生 Checkpoint、Revision / Diff 对齐、环境重验、结构化日志、异常处理、API 查询；补齐数据库集成、端到端测试和完整运行说明。配置用环境变量，输入输出用 Pydantic 验证。
+5. **查询与可观测验收**：Revision / Diff 对齐、结构化日志、异常处理、API 查询，以及数据库集成测试、只读端到端测试和运行说明。Checkpoint 持久化与崩溃续跑留在 M3 验收。配置用环境变量，输入输出用 Pydantic 验证。
 
 上述持久化与 Runtime 数据库事务已在 Task 009 实现；真实 Agent 闭环、工具、HTTP API 和编排恢复仍待后续交付。M1 不要求前端、多 Agent、写操作或分布式 Runtime；M2 的完整 Operation / Outbox 不阻碍只读调查闭环。

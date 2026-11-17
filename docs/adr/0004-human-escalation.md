@@ -1,6 +1,6 @@
 # ADR-0004 人工升级与恢复策略
 
-**状态**　提议，待评审
+**状态**　Task PAUSE 与 Pause Snapshot 逻辑设计已确定，尚未实现。人工升级记录的物理落地待评审。
 
 ## 背景
 
@@ -12,7 +12,10 @@
 - 案例保存任务、节点及操作标识、计划版本、当前状态、证据与冲突、已尝试动作、剩余预算、拟议处置和需要人工决定的问题。受影响操作结果继续按证据记录，可保持 `UNKNOWN`。
 - 追加记录 `manual_resolution`，包含决策人、角色及授权范围、时间、依据、理由、动作、约束、适用操作和有效期。允许提供新证据、批准具体合规动作、延期或结束任务。批准约束在受审查的计划及参数上，可过期或被后续决议替代。用于触发写入时，关联稳定操作标识和消费记录，重复提交可读回原处置。
 - `recovery_case` 与 `manual_resolution` 描述升级和处置记录的逻辑用途。通过 Task、相关 Result、证据和 Operation 追溯依据。物理存储随目标 Schema 一并评审。 [Schema 设计](../SCHEMA_DESIGN.md)
-- 暂定在人工记录入库后，通过 LangGraph interrupt/resume 恢复原线程。主动让出后恢复新建 execution_id / ResultBlock 并复用 Ledger；崩溃接管沿用原 execution_id。恢复入口重读最新 Ledger、比较 Revision 并读取必要 Diff，再读取最新计划、操作状态、证据有效性、权限和预算。授权失效时保留阻塞。预算耗尽的案例需要按权限明确追加预算或结束，保留原消费记录。对已触发动作先对账，再决定下一步。 [LangGraph Interrupts](https://docs.langchain.com/oss/python/langgraph/interrupts)
+- **Agent YIELD** 是模型决策，结束当前 Execution 为 YIELDED，行动可标记 PAUSED。继续时新建 execution_id / ResultBlock，复用原行动与 Ledger。崩溃接管沿用原 execution_id。
+- **人工 Task PAUSE** 由可信控制端发起，默认覆盖指定 Task 的全部 Agent。停止新决策及派发，等待运行中的持久化事务结束。已派发操作等待、核验或保留 UNKNOWN。其他 Task 不受影响。人工升级的暂停范围按处置授权确定，不能隐式视为 Task PAUSE。
+- 达到一致性边界后生成不可变 **Pause Snapshot**，记录 Task、PlanVersion、各行动状态与 Ledger revision、ResultBlock 和 Artifact 引用、各 Agent Checkpoint 引用、未完成 Operation / Attempt 状态及 Event Cursor。快照是逻辑引用清单，不复制完整业务数据。若仍有未受约束的写入，清单不得声称完整。
+- 续跑按清单定位 Checkpoint，再重读 Runtime、Ledger 和权威外部状态并核验授权、预算及已触发的动作，然后进入同一个 Agent Loop。授权失效时保留阻塞，预算耗尽时须由有权人员明确追加预算或结束，并保留原消费记录。Checkpoint 集成、跨 Agent 协调与快照存储待实现。详见[架构文档](../ARCHITECTURE.md#7-人工-task-pause-与-pause-snapshot)。
 
 ## 备选方案
 
@@ -30,4 +33,4 @@
 
 - 谁可以授权哪些恢复动作？哪些不可逆动作必须拒绝自动化或要求额外审批？
 - 等待人工的时限、通知渠道与无人处理后的业务终态是什么？
-- 人工等待期间是否调度独立分支？v0.1 可先暂停该编排线程并保留可复用节点。
+- 如何协调同一 Task 的所有执行者，确认写入收敛并记录完整清单？快照保存方式和跨 Agent 边界失败后如何处理？

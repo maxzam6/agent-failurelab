@@ -12,7 +12,20 @@ from psycopg import sql
 from sqlalchemy import Connection, Engine, event, select, text
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.orm import Mapper, Session, sessionmaker
+from sqlalchemy.pool import QueuePool
 
+from agent.context_models import (
+    ContextDataIntegrityError,
+    ContextPermissionError,
+    ContextReferenceError,
+    ContextRequest,
+    ContextScope,
+    ContextStatus,
+    FreshnessRequirement,
+    FreshnessStatus,
+    NeedType,
+)
+from agent.context_service import ContextService
 from runtime.database import DatabaseSettings, create_database
 from runtime.models import (
     Base,
@@ -24,6 +37,7 @@ from runtime.models import (
 )
 from runtime.result_store import (
     ActionDefinition,
+    ActionLedger,
     ActionWriterConflict,
     Artifact,
     Completion,
@@ -33,6 +47,7 @@ from runtime.result_store import (
     LedgerRevisionConflict,
     LedgerUpdate,
     ReferenceError,
+    ResultBlock,
     ResultStore,
     WriterLease,
 )
@@ -977,3 +992,230 @@ async def test_lost_takeover_response_requires_lease_expiry(
     assert [result.execution_id for result in context.result_blocks] == [
         original.execution_id
     ]
+
+
+async def test_context_bundle_reads_postgres_with_scoped_artifacts(
+    database: Database, runtime: PostgresRuntime
+) -> None:
+    task, plan, action = await setup_action(runtime)
+    lease = await runtime.start_execution(task_id=task, action_node_id=action)
+    await runtime.update_ledger(update=update_for(lease), lease=lease)
+    other_task, _, other_action = await setup_action(runtime)
+    other_lease = await runtime.start_execution(
+        task_id=other_task, action_node_id=other_action
+    )
+    local = Artifact(
+        artifact_id=uuid4(),
+        execution_id=lease.execution_id,
+        artifact_type="OBSERVATION",
+        source="test",
+        producer_id="integration-test",
+        producer_kind="AGENT",
+        created_at=datetime.now(UTC),
+        content={"state": "unknown"},
+        references=[],
+    )
+    foreign = local.model_copy(
+        update={"artifact_id": uuid4(), "execution_id": other_lease.execution_id}
+    )
+    await runtime.append_artifact(artifact=local, lease=lease)
+    await runtime.append_artifact(artifact=foreign, lease=other_lease)
+    scope = ContextScope(
+        task_id=task,
+        plan_version_id=plan,
+        action_node_id=action,
+        execution_id=lease.execution_id,
+    )
+    needs = [
+        ContextRequest(need_type=NeedType.ACTION_STATUS, purpose="read action"),
+        ContextRequest(
+            need_type=NeedType.CURRENT_LEDGER,
+            purpose="read ledger",
+            freshness_requirement=FreshnessRequirement.CURRENT,
+        ),
+        ContextRequest(need_type=NeedType.EXECUTION_HISTORY, purpose="read execution"),
+        ContextRequest(
+            need_type=NeedType.ARTIFACTS,
+            purpose="read evidence",
+            freshness_requirement=FreshnessRequirement.RECENT,
+            artifact_refs=(local.artifact_id, foreign.artifact_id),
+        ),
+    ]
+    bundle = await ContextService(runtime).build_context(scope, needs)
+    status, ledger, history, artifacts = bundle.items
+    assert status.status is ContextStatus.FOUND
+    assert ledger.revision == 1
+    assert ledger.freshness_assessment.status is FreshnessStatus.SATISFIED
+    assert artifacts.freshness_assessment.status is FreshnessStatus.UNVERIFIED
+    assert history.source_refs == (lease.execution_id,)
+    assert artifacts.status is ContextStatus.INCOMPLETE
+    assert artifacts.source_refs == (local.artifact_id,)
+    assert isinstance(artifacts.content, tuple) and len(artifacts.content) == 1
+    assert str(foreign.artifact_id) not in artifacts.model_dump_json()
+    for invalid_scope in (
+        scope.model_copy(update={"execution_id": other_lease.execution_id}),
+        scope.model_copy(update={"plan_version_id": uuid4()}),
+        scope.model_copy(update={"action_node_id": other_action}),
+    ):
+        with pytest.raises(ContextReferenceError):
+            await ContextService(runtime).build_context(invalid_scope, needs[0])
+    stranger = PostgresRuntime(database[1], actor_id="another-owner")
+    with pytest.raises(ContextPermissionError):
+        await ContextService(stranger).build_context(scope, needs[0])
+    with pytest.raises(ContextPermissionError):
+        await ContextService(stranger).build_context(
+            scope.model_copy(update={"task_id": uuid4()}), needs[0]
+        )
+
+
+@pytest.mark.parametrize("count", [49, 50, 63])
+async def test_context_history_limit_reaches_postgres(
+    database: Database, runtime: PostgresRuntime, count: int
+) -> None:
+    task, plan, node = await setup_action(runtime)
+    now = datetime.now(UTC)
+    with database[1].begin() as session:
+        session.add_all(
+            ResultRow(
+                execution_id=uuid4(),
+                action_node_id=node,
+                execution_no=number,
+                execution_status="SUCCEEDED",
+                started_at=now,
+                completed_at=now,
+                end_reason="COMPLETED",
+            )
+            for number in range(1, count + 1)
+        )
+    engine, _ = database
+    statements: list[str] = []
+    row_counts: list[int] = []
+
+    def capture(_conn, cursor, statement, _params, _execution, _many) -> None:
+        if "FROM runtime.result_blocks" in statement:
+            statements.append(statement)
+            row_counts.append(cursor.rowcount)
+
+    event.listen(engine, "after_cursor_execute", capture)
+    try:
+        bundle = await ContextService(runtime).build_context(
+            ContextScope(
+                task_id=task,
+                plan_version_id=plan,
+                action_node_id=node,
+                execution_id=None,
+            ),
+            ContextRequest(
+                need_type=NeedType.EXECUTION_HISTORY, purpose="Read history"
+            ),
+        )
+    finally:
+        event.remove(engine, "after_cursor_execute", capture)
+    (item,) = bundle.items
+    assert len(statements) == 1 and "LIMIT" in statements[0]
+    assert row_counts == [min(count, 51)]
+    assert item.status is (
+        ContextStatus.INCOMPLETE if count > 50 else ContextStatus.FOUND
+    )
+    assert isinstance(item.content, tuple)
+    assert all(isinstance(row, ResultBlock) for row in item.content)
+    assert [
+        row.execution_no for row in item.content if isinstance(row, ResultBlock)
+    ] == list(range(max(1, count - 49), count + 1))
+
+
+async def test_context_empty_and_missing_ledger_are_distinguished(
+    database: Database, runtime: PostgresRuntime
+) -> None:
+    task, plan, node = await setup_action(runtime)
+    scope = ContextScope(
+        task_id=task, plan_version_id=plan, action_node_id=node, execution_id=None
+    )
+    request = ContextRequest(
+        need_type=NeedType.CURRENT_LEDGER, purpose="Inspect initial state"
+    )
+    service = ContextService(runtime)
+    (item,) = (await service.build_context(scope, request)).items
+    assert item.status is ContextStatus.FOUND
+    assert item.revision == 0
+    assert isinstance(item.content, ActionLedger) and item.content.items == []
+    # Deliberately violate the invariant in this isolated database.
+    with database[0].begin() as conn:
+        conn.execute(
+            text("DELETE FROM runtime.action_ledgers WHERE action_node_id=:id"),
+            {"id": node},
+        )
+    with pytest.raises(ContextDataIntegrityError, match="ledger_missing"):
+        await service.build_context(scope, request)
+
+
+async def test_runtime_statement_timeout_releases_connection(
+    database: Database, runtime: PostgresRuntime
+) -> None:
+    engine, _ = database
+    with engine.connect() as conn:
+        assert conn.scalar(text("SHOW server_version_num")).startswith("17")
+        assert conn.scalar(text("SHOW statement_timeout")) == "3s"
+        assert conn.scalar(text("SHOW lock_timeout")) == "1s"
+
+    with pytest.raises(DBAPIError) as caught:
+        await asyncio.wait_for(
+            runtime._run(lambda session: session.execute(text("SELECT pg_sleep(20)"))),
+            timeout=6,
+        )
+    assert getattr(caught.value.orig, "sqlstate", None) == "57014"
+    assert await runtime._run(lambda session: session.scalar(select(1))) == 1
+
+
+async def test_context_deadline_joins_postgres_statement_timeout(
+    database: Database, runtime: PostgresRuntime
+) -> None:
+    engine, _ = database
+    assert isinstance(engine.pool, QueuePool)
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    deadline = asyncio.Timeout(None)
+
+    def work(session: Session) -> None:
+        # Use a short server deadline for this test transaction only.
+        session.execute(text("SET LOCAL statement_timeout = '500ms'"))
+        loop.call_soon_threadsafe(started.set)
+        session.execute(text("SELECT pg_sleep(20)"))
+
+    async def read() -> None:
+        async with deadline:
+            await runtime._run(work)
+
+    attempt = asyncio.create_task(read())
+    await asyncio.wait_for(started.wait(), 2)
+    deadline.reschedule(loop.time())
+    with pytest.raises(TimeoutError) as caught:
+        await asyncio.wait_for(attempt, 3)
+    cancellation = caught.value.__cause__
+    assert isinstance(cancellation, asyncio.CancelledError)
+    failure = cancellation.__cause__
+    assert isinstance(failure, DBAPIError)
+    assert getattr(failure.orig, "sqlstate", None) == "57014"
+    assert engine.pool.checkedout() == 0
+
+
+async def test_runtime_lock_timeout_returns_waiting_connection(
+    database: Database, runtime: PostgresRuntime
+) -> None:
+    task, _, _ = await setup_action(runtime)
+    engine, _ = database
+    assert isinstance(engine.pool, QueuePool)
+    statement = text("SELECT task_id FROM runtime.tasks WHERE task_id=:id FOR UPDATE")
+    params = {"id": task}
+
+    with engine.begin() as blocker:
+        blocker.execute(statement, params)
+        with pytest.raises(DBAPIError) as caught:
+            await asyncio.wait_for(
+                runtime._run(lambda session: session.scalar(statement, params)),
+                timeout=4,
+            )
+        assert getattr(caught.value.orig, "sqlstate", None) == "55P03"
+        assert engine.pool.checkedout() == 1  # Only the test's blocking connection.
+    assert await runtime._run(lambda session: session.scalar(statement, params)) == task
+    assert engine.pool.checkedout() == 0
