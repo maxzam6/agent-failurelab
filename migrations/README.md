@@ -14,7 +14,6 @@ uv run --env-file .env alembic check
 ```powershell
 docker run -d --name agent-failurelab-task009-test -e POSTGRES_USER=agentlab -e POSTGRES_PASSWORD=dev_only_password -e POSTGRES_DB=agent_failurelab_test -p 127.0.0.1:55439:5432 postgres:17
 $env:RUNTIME_TEST_DATABASE_URL = 'postgresql+psycopg://agentlab:dev_only_password@127.0.0.1:55439/agent_failurelab_test'
-$env:TEST_DATABASE_URL = $env:RUNTIME_TEST_DATABASE_URL
 uv run pytest
 ```
 

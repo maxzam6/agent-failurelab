@@ -8,7 +8,7 @@ from typing import cast
 from uuid import UUID, uuid4, uuid5
 
 from pydantic import JsonValue
-from sqlalchemy.exc import DBAPIError, IntegrityError
+from sqlalchemy.exc import DBAPIError, IntegrityError, SQLAlchemyError
 
 from agent.budget import ExecutionBudget
 from agent.context_cache import (
@@ -69,9 +69,43 @@ def _write_ack_unknown(error: BaseException) -> bool:
     if isinstance(error, DBAPIError):
         sqlstate = getattr(error.orig, "sqlstate", None)
         return error.connection_invalidated or (
-            isinstance(sqlstate, str) and sqlstate.startswith("08")
+            isinstance(sqlstate, str)
+            and (sqlstate.startswith("08") or sqlstate == "40003")
         )
     return isinstance(error, (TimeoutError, ConnectionError))
+
+
+def _artifact_id_in_use(error: BaseException) -> bool:
+    if not isinstance(error, IntegrityError):
+        return False
+    diag = getattr(error.orig, "diag", None)
+    return (
+        getattr(error.orig, "sqlstate", None) == "23505"
+        and getattr(diag, "constraint_name", None) == "artifacts_pkey"
+    )
+
+
+def _same_json(left: JsonValue, right: JsonValue) -> bool:
+    # JSON has a single number type, but Python treats True and 1 as equal.
+    if isinstance(left, bool) or isinstance(right, bool):
+        return left is right
+    if isinstance(left, dict) and isinstance(right, dict):
+        return left.keys() == right.keys() and all(
+            _same_json(value, right[key]) for key, value in left.items()
+        )
+    if isinstance(left, list) and isinstance(right, list):
+        return len(left) == len(right) and all(
+            _same_json(a, b) for a, b in zip(left, right, strict=True)
+        )
+    return left == right
+
+
+class ArtifactIntegrityConflict(Exception):
+    pass
+
+
+class ArtifactWriteUnconfirmed(Exception):
+    pass
 
 
 class DecisionRejected(Exception):
@@ -231,7 +265,21 @@ class DecisionOrchestrator:
             return failure(
                 decision.type, "REJECTED", exc.code, "Context request was rejected."
             )
-        except (ActionWriterConflict, InvalidTransition):
+        except ArtifactIntegrityConflict:
+            return failure(
+                decision.type,
+                "FATAL_ERROR",
+                "ARTIFACT_INTEGRITY_CONFLICT",
+                "Artifact identity is already bound to different data.",
+            )
+        except ArtifactWriteUnconfirmed:
+            return failure(
+                decision.type,
+                "FATAL_ERROR",
+                "ARTIFACT_WRITE_UNCONFIRMED",
+                "The Artifact write could not be confirmed.",
+            )
+        except ActionWriterConflict:
             return failure(
                 decision.type,
                 "FATAL_ERROR",
@@ -358,31 +406,57 @@ class DecisionOrchestrator:
         )
         writer = self._tool_stores[producer] if producer else self.store
         if artifact_id is not None:
-            existing = await self._find_optional(artifact_id)
+            existing = await self._find_optional(artifact.artifact_id)
             if existing is not None:
                 result = self._confirm_artifact(existing, artifact)
                 self._remember(result.artifact_id)
                 return result
+
+        # Runtime returns transport errors only after the transaction worker exits.
+        # Cancellation and WorkerCleanupTimeout never take this replay path.
+        for attempt in range(2):
+            try:
+                result = await writer.append_artifact(
+                    artifact=artifact, lease=self.lease
+                )
+            except WRITE_TRANSPORT_ERRORS as exc:
+                id_in_use = _artifact_id_in_use(exc)
+                if not id_in_use and not _write_ack_unknown(exc):
+                    raise
+                existing = await self._read_after_artifact_error(artifact.artifact_id)
+                if existing is not None:
+                    result = self._confirm_artifact(existing, artifact)
+                elif id_in_use:
+                    raise ArtifactIntegrityConflict from None
+                elif attempt == 0:
+                    if not await self.renew_lease():
+                        raise ActionWriterConflict("Execution is stopping.") from None
+                    continue
+                else:
+                    raise ArtifactWriteUnconfirmed from None
+            self._remember(result.artifact_id)
+            return result
+        raise AssertionError("Artifact retry budget must return or raise.")
+
+    async def _read_after_artifact_error(self, artifact_id: UUID) -> Artifact | None:
         try:
-            result = await writer.append_artifact(artifact=artifact, lease=self.lease)
-        except WRITE_TRANSPORT_ERRORS as exc:
-            if artifact_id is None or not (
-                isinstance(exc, IntegrityError) or _write_ack_unknown(exc)
-            ):
-                raise
-            existing = await self._find_optional(artifact_id)
-            if existing is None:
-                raise
-            result = self._confirm_artifact(existing, artifact)
-        self._remember(result.artifact_id)
-        return result
+            return await self._find_optional(artifact_id)
+        except (
+            TimeoutError,
+            ConnectionError,
+            SQLAlchemyError,
+            PermissionError,
+            RuntimeReferenceError,
+        ):
+            raise ArtifactWriteUnconfirmed from None
 
     @staticmethod
     def _confirm_artifact(existing: Artifact, expected: Artifact) -> Artifact:
-        if existing.model_dump(exclude={"created_at"}) != expected.model_dump(
-            exclude={"created_at"}
+        if not _same_json(
+            existing.model_dump(mode="json", exclude={"created_at"}),
+            expected.model_dump(mode="json", exclude={"created_at"}),
         ):
-            raise InvalidTransition("Artifact identity conflict.")
+            raise ArtifactIntegrityConflict
         return existing
 
     def _remember(self, ref: UUID) -> None:
@@ -392,7 +466,6 @@ class DecisionOrchestrator:
         found = await self.store.list_artifacts(
             task_id=self.scope.task_id,
             action_node_id=self.scope.action_node_id,
-            execution_id=self.lease.execution_id,
             artifact_ids=(ref,),
         )
         return found[0] if found else None
@@ -653,6 +726,8 @@ class DecisionOrchestrator:
             if execution.execution_status != "RUNNING":
                 self.finalized = True
                 return
+            # Use Runtime's database clock and fencing check; a stale lease cannot close an execution.
+            self.lease = await self.store.renew_lease(lease=self.lease)
             await self._finish(
                 Completion(
                     execution_status="UNKNOWN",

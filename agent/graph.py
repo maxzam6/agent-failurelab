@@ -17,7 +17,7 @@ from agent.nodes.investigate import ModelDecision, investigate
 from agent.nodes.router import route_next
 from agent.orchestrator import DecisionOrchestrator
 from agent.state import AgentState
-from runtime.result_store import WorkerCleanupTimeout
+from runtime.result_store import ActionWriterConflict, WorkerCleanupTimeout
 
 T = TypeVar("T")
 
@@ -283,7 +283,6 @@ async def run_agent(
     if not math.isfinite(renewal_interval_seconds) or renewal_interval_seconds <= 0:
         raise ValueError("Renewal interval must be positive.")
     loop = _Loop(orchestrator, model)
-    graph = build_graph(loop).compile()
 
     async def heartbeat() -> None:
         while True:
@@ -291,13 +290,20 @@ async def run_agent(
             await orchestrator.renew_lease()
 
     async def execute() -> None:
-        async with asyncio.timeout(orchestrator.budget.remaining_seconds()):
-            await graph.ainvoke(
-                orchestrator.initial_state(),
-                config={
-                    "recursion_limit": 4 * orchestrator.budget.limits.llm_turns + 5
-                },
-            )
+        deadline = asyncio.timeout(orchestrator.budget.remaining_seconds())
+        try:
+            async with deadline:
+                graph = build_graph(loop).compile()
+                await graph.ainvoke(
+                    orchestrator.initial_state(),
+                    config={
+                        "recursion_limit": 4 * orchestrator.budget.limits.llm_turns + 5
+                    },
+                )
+        except TimeoutError:
+            if not deadline.expired():
+                raise
+            loop.stop = "TIME_BUDGET_EXHAUSTED"
 
     running = asyncio.create_task(execute())
     renewing = asyncio.create_task(heartbeat())
@@ -324,22 +330,29 @@ async def run_agent(
             return RunOutcome("WORKER_STATE_UNCONFIRMED")
         try:
             running.result()
-        except TimeoutError:
-            loop.stop = "TIME_BUDGET_EXHAUSTED"
         except WorkerCleanupTimeout:
             return RunOutcome("WORKER_STATE_UNCONFIRMED")
+        except ActionWriterConflict:
+            return RunOutcome("LEASE_LOST")
         except Exception:  # noqa: BLE001 - redact errors at the execution boundary
-            return RunOutcome("AGENT_EXECUTION_FAILED")
+            loop.stop = "AGENT_EXECUTION_FAILED"
         if loop.stop in {
             "LLM_BUDGET_EXHAUSTED",
             "SCHEMA_BUDGET_EXHAUSTED",
             "TIME_BUDGET_EXHAUSTED",
             "TOOL_BUDGET_EXHAUSTED",
             "CONTEXT_BUDGET_EXHAUSTED",
+            "AGENT_EXECUTION_FAILED",
+            "DECISION_EXECUTION_FAILED",
+            "ARTIFACT_INTEGRITY_CONFLICT",
         }:
             try:
                 async with asyncio.timeout(5):
                     await orchestrator.stop_safely(loop.stop)
+            except ActionWriterConflict:
+                return RunOutcome("LEASE_LOST", loop.last)
+            except WorkerCleanupTimeout:
+                return RunOutcome("WORKER_STATE_UNCONFIRMED", loop.last)
             except Exception:  # noqa: BLE001 - redact errors at the execution boundary
                 return RunOutcome("SAFE_STOP_UNCONFIRMED")
         return RunOutcome(loop.stop or "AGENT_EXECUTION_FAILED", loop.last)

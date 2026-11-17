@@ -8,8 +8,9 @@ from uuid import uuid4
 
 import httpx
 import pytest
+from psycopg.errors import StatementCompletionUnknown
 from sqlalchemy import Engine
-from sqlalchemy.exc import InterfaceError
+from sqlalchemy.exc import IntegrityError, InterfaceError, OperationalError
 from sqlalchemy.orm import Session, sessionmaker
 
 from agent.budget import ExecutionBudget, ExecutionLimits
@@ -18,7 +19,7 @@ from agent.context_models import ContextScope
 from agent.context_service import ContextService
 from agent.decisions import DecisionEnvelope, DecisionResult
 from agent.graph import run_agent
-from agent.orchestrator import DecisionOrchestrator
+from agent.orchestrator import ArtifactIntegrityConflict, DecisionOrchestrator
 from agent.skill_registry import SkillRegistry
 from gateway.executor import ToolExecutor
 from gateway.sandbox_tools import SANDBOX_PRODUCER, SANDBOX_READ, sandbox_registry
@@ -32,8 +33,8 @@ from runtime.result_store import (
     WriterLease,
 )
 from runtime.service import PostgresRuntime
+from sandbox.database import get_db
 from sandbox.main import app
-from sandbox.observations import read_session
 from sandbox.scenario import CONSUMER, DEMO_SERVICES, GROUP, PROJECTION
 from sandbox.seed import seed_regression
 
@@ -59,7 +60,7 @@ async def client(
             yield session
 
     monkeypatch.setenv("SANDBOX_READ_TOKEN", "test-token")
-    monkeypatch.setitem(app.dependency_overrides, read_session, sandbox_session)
+    monkeypatch.setitem(app.dependency_overrides, get_db, sandbox_session)
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app),
         base_url="http://sandbox",
@@ -742,3 +743,261 @@ async def test_unconfirmed_renewal_cleanup_has_distinct_outcome(
     async with asyncio.timeout(8):
         outcome = await run_agent(agent, blocked_model, renewal_interval_seconds=0.01)
     assert outcome.code == "WORKER_STATE_UNCONFIRMED"
+
+
+@pytest.mark.parametrize("kind", ["TOOL_INVOCATION", "OBSERVATION", "DECISION"])
+async def test_artifact_commit_with_lost_response(
+    investigation: tuple[DecisionOrchestrator, PostgresRuntime, PostgresRuntime],
+    monkeypatch: pytest.MonkeyPatch,
+    kind: str,
+) -> None:
+    agent, store, tool_store = investigation
+    writer = tool_store if kind == "OBSERVATION" else store
+    append = writer.append_artifact
+    submitted: list[Artifact] = []
+
+    async def lost_response(*, artifact: Artifact, lease: WriterLease) -> Artifact:
+        persisted = await append(artifact=artifact, lease=lease)
+        if artifact.artifact_type == kind:
+            submitted.append(artifact)
+            if kind == "OBSERVATION":
+                raise TimeoutError("Artifact response timed out")
+            if kind == "DECISION":
+                raise OperationalError(None, None, StatementCompletionUnknown())
+            raise ConnectionError("Artifact was committed but its response was lost")
+        return persisted
+
+    monkeypatch.setattr(writer, "append_artifact", lost_response)
+    request = (
+        proposal("YIELD", reason="Waiting for more evidence", unresolved_items=[])
+        if kind == "DECISION"
+        else tool("get_service_health", service_id=CONSUMER)
+    )
+    result = await dispatch(agent, request)
+    assert result.status == "SUCCEEDED", result
+    [sent] = submitted
+    rows = await store.list_artifacts(
+        task_id=agent.scope.task_id,
+        action_node_id=agent.scope.action_node_id,
+    )
+    [persisted] = [row for row in rows if row.artifact_type == kind]
+    assert persisted.artifact_id == sent.artifact_id
+    assert persisted.content == sent.content
+
+
+async def test_missing_artifact_replays_once_with_same_id_and_valid_lease(
+    investigation: tuple[DecisionOrchestrator, PostgresRuntime, PostgresRuntime],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    agent, store, _ = investigation
+    append = store.append_artifact
+    renew = store.renew_lease
+    writes: list[Artifact] = []
+    renewed: list[WriterLease] = []
+
+    async def lose_first_write(*, artifact: Artifact, lease: WriterLease) -> Artifact:
+        writes.append(artifact)
+        if len(writes) == 1:
+            raise TimeoutError("First write did not commit")
+        assert renewed and lease == renewed[0]
+        return await append(artifact=artifact, lease=lease)
+
+    async def checked_renewal(*, lease: WriterLease) -> WriterLease:
+        result = await renew(lease=lease)
+        renewed.append(result)
+        return result
+
+    monkeypatch.setattr(store, "append_artifact", lose_first_write)
+    monkeypatch.setattr(store, "renew_lease", checked_renewal)
+    result = await dispatch(agent, tool("get_service_health", service_id=CONSUMER))
+    assert result.status == "SUCCEEDED"
+    assert len(renewed) == 1 and len(writes) == 2 and writes[0] == writes[1]
+    rows = await store.list_artifacts(
+        task_id=agent.scope.task_id,
+        action_node_id=agent.scope.action_node_id,
+        artifact_ids=(writes[0].artifact_id,),
+    )
+    assert len(rows) == 1
+
+
+async def test_artifact_id_collision_rejects_different_content(
+    investigation: tuple[DecisionOrchestrator, PostgresRuntime, PostgresRuntime],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    agent, store, _ = investigation
+    first = await dispatch(agent, tool("get_service_health", service_id=CONSUMER))
+    assert first.status == "SUCCEEDED"
+    rows = await store.list_artifacts(
+        task_id=agent.scope.task_id,
+        action_node_id=agent.scope.action_node_id,
+    )
+    [invocation] = [row for row in rows if row.artifact_type == "TOOL_INVOCATION"]
+    monkeypatch.setattr("agent.orchestrator.uuid4", lambda: invocation.artifact_id)
+    result = await dispatch(agent, tool("get_deployment_history", service_id=CONSUMER))
+    assert result.error and result.error.code == "ARTIFACT_INTEGRITY_CONFLICT"
+    assert agent.budget.tool_calls == 1
+    assert len(
+        await store.list_artifacts(
+            task_id=agent.scope.task_id,
+            action_node_id=agent.scope.action_node_id,
+        )
+    ) == len(rows)
+
+
+async def test_unavailable_artifact_readback_prevents_tool_dispatch(
+    investigation: tuple[DecisionOrchestrator, PostgresRuntime, PostgresRuntime],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    agent, store, _ = investigation
+    append = store.append_artifact
+    find = store.list_artifacts
+    writes: list[Artifact] = []
+
+    async def unacknowledged(*, artifact: Artifact, lease: WriterLease) -> Artifact:
+        writes.append(artifact)
+        await append(artifact=artifact, lease=lease)
+        raise TimeoutError("commit response lost")
+
+    async def database_unavailable(**_kwargs: object) -> list[Artifact]:
+        raise ConnectionError("database unavailable while checking")
+
+    monkeypatch.setattr(store, "append_artifact", unacknowledged)
+    monkeypatch.setattr(store, "list_artifacts", database_unavailable)
+    model = AsyncMock(return_value=tool("get_service_health", service_id=CONSUMER))
+    outcome = await run_agent(agent, model, renewal_interval_seconds=10)
+    assert outcome.code == "ARTIFACT_WRITE_UNCONFIRMED"
+    assert model.await_count == 1 and agent.budget.tool_calls == 0
+    [sent] = writes
+    [row] = await find(
+        task_id=agent.scope.task_id,
+        action_node_id=agent.scope.action_node_id,
+    )
+    assert row.artifact_id == sent.artifact_id
+
+
+@pytest.mark.parametrize("source", ["model", "decision"])
+async def test_ordinary_agent_failure_closes_unknown_and_releases_lease(
+    investigation: tuple[DecisionOrchestrator, PostgresRuntime, PostgresRuntime],
+    monkeypatch: pytest.MonkeyPatch,
+    source: str,
+) -> None:
+    agent, store, _ = investigation
+    if source == "model":
+        model = AsyncMock(side_effect=RuntimeError("sensitive internal details"))
+        expected = "AGENT_EXECUTION_FAILED"
+    else:
+        model = AsyncMock(return_value=tool("get_service_health", service_id=CONSUMER))
+        monkeypatch.setattr(
+            store,
+            "append_artifact",
+            AsyncMock(side_effect=RuntimeError("write rejected")),
+        )
+        expected = "DECISION_EXECUTION_FAILED"
+    outcome = await run_agent(agent, model, renewal_interval_seconds=10)
+    assert outcome.code == expected
+    [row] = await store.list_result_blocks(
+        task_id=agent.scope.task_id,
+        plan_version_id=agent.scope.plan_version_id,
+        action_node_id=agent.scope.action_node_id,
+        execution_id=agent.scope.execution_id,
+    )
+    assert row.execution_status == "UNKNOWN" and row.end_reason == "COMPLETED"
+    assert row.status_summary == expected
+    with pytest.raises(ActionWriterConflict):
+        await store.renew_lease(lease=agent.lease)
+    next_lease = await store.start_execution(
+        task_id=agent.scope.task_id,
+        action_node_id=agent.scope.action_node_id,
+    )
+    assert next_lease.execution_id != row.execution_id
+
+
+@pytest.mark.parametrize(
+    "error, code",
+    [
+        (ActionWriterConflict, "LEASE_LOST"),
+        (WorkerCleanupTimeout, "WORKER_STATE_UNCONFIRMED"),
+    ],
+)
+async def test_unsafe_shutdown_does_not_write_a_terminal_result(
+    investigation: tuple[DecisionOrchestrator, PostgresRuntime, PostgresRuntime],
+    monkeypatch: pytest.MonkeyPatch,
+    error: type[Exception],
+    code: str,
+) -> None:
+    agent, store, _ = investigation
+    monkeypatch.setattr(store, "renew_lease", AsyncMock(side_effect=error("unsafe")))
+    finish = AsyncMock(wraps=store.finish_execution)
+    monkeypatch.setattr(store, "finish_execution", finish)
+    model = AsyncMock(side_effect=RuntimeError("model failed"))
+    outcome = await run_agent(agent, model, renewal_interval_seconds=10)
+    assert outcome.code == code
+    finish.assert_not_awaited()
+    [row] = await store.list_result_blocks(
+        task_id=agent.scope.task_id,
+        plan_version_id=agent.scope.plan_version_id,
+        action_node_id=agent.scope.action_node_id,
+        execution_id=agent.scope.execution_id,
+    )
+    assert row.execution_status == "RUNNING"
+
+
+async def test_deterministic_artifact_database_failure_is_not_retried(
+    investigation: tuple[DecisionOrchestrator, PostgresRuntime, PostgresRuntime],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    agent, store, _ = investigation
+    append = AsyncMock(
+        side_effect=IntegrityError(None, None, ValueError("constraint failed"))
+    )
+    lookup = AsyncMock(wraps=store.list_artifacts)
+    monkeypatch.setattr(store, "append_artifact", append)
+    monkeypatch.setattr(store, "list_artifacts", lookup)
+    result = await dispatch(agent, tool("get_service_health", service_id=CONSUMER))
+    assert result.error and result.error.code == "DECISION_EXECUTION_FAILED"
+    append.assert_awaited_once()
+    lookup.assert_not_awaited()
+    assert agent.budget.tool_calls == 0
+
+
+async def test_graph_construction_failure_still_closes_unknown(
+    investigation: tuple[DecisionOrchestrator, PostgresRuntime, PostgresRuntime],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    agent, store, _ = investigation
+
+    def broken_graph(_loop: object) -> None:
+        raise RuntimeError("graph failed")
+
+    monkeypatch.setattr("agent.graph.build_graph", broken_graph)
+    model = AsyncMock()
+    outcome = await run_agent(agent, model, renewal_interval_seconds=10)
+    assert outcome.code == "AGENT_EXECUTION_FAILED"
+    model.assert_not_awaited()
+    [row] = await store.list_result_blocks(
+        task_id=agent.scope.task_id,
+        plan_version_id=agent.scope.plan_version_id,
+        action_node_id=agent.scope.action_node_id,
+        execution_id=agent.scope.execution_id,
+    )
+    assert row.execution_status == "UNKNOWN" and row.status_summary == outcome.code
+
+
+async def test_artifact_conflict_preserves_json_value_types(
+    investigation: tuple[DecisionOrchestrator, PostgresRuntime, PostgresRuntime],
+) -> None:
+    agent, store, _ = investigation
+    created = await agent._append("DECISION", "agent", {"flag": True})
+    with pytest.raises(ArtifactIntegrityConflict):
+        await agent._append(
+            "DECISION",
+            "agent",
+            {"flag": 1},
+            artifact_id=created.artifact_id,
+        )
+    [persisted] = await store.list_artifacts(
+        task_id=agent.scope.task_id,
+        action_node_id=agent.scope.action_node_id,
+        artifact_ids=(created.artifact_id,),
+    )
+    assert isinstance(persisted.content, dict) and persisted.content["flag"] is True

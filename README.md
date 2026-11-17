@@ -14,7 +14,7 @@ flowchart LR
     C -->|"按 Scope 读取"| R["Runtime · PlanGraph / Ledger / Result Store"]
     C -->|"临时 ContextBundle"| A
     A -->|"提交更新"| R
-    A -->|"选用调查方法"| S["Skill Registry · 待实现"]
+    A -->|"选用调查方法"| S["Skill Registry · 已实现"]
     A -->|"具体工具调用"| G["Gateway · 只读工具"]
     G -->|"治理和执行记录"| R
     G -->|"M1 只读查询"| T["Exchange Infrastructure Sandbox · 只读 API"]
@@ -50,14 +50,14 @@ docker compose up -d --wait db
 uv run --env-file .env uvicorn sandbox.main:app --reload
 ```
 
-Compose 将 PostgreSQL 绑定到 `127.0.0.1:5432`，使用命名卷保存数据。可用 `docker compose stop db` 停止数据库并保留数据卷。将 `.env` 留在本地，示例凭据仅用于开发。
+完成下方 M1.3 的迁移和 Sandbox 只读角色配置后，readiness 和观察接口才能就绪。Compose 将 PostgreSQL 绑定到 `127.0.0.1:5432`，使用命名卷保存数据。可用 `docker compose stop db` 停止数据库并保留数据卷。将 `.env` 留在本地，示例凭据仅用于开发。
 
 | 端点 | 成功 | 数据库不可用 |
 | --- | --- | --- |
 | `GET /health/live` | `200` with `{"status":"alive"}` | `200` |
-| `GET /health/ready` | `200` with `{"status":"ready"}` | `503` with `{"detail":"Database unavailable"}` |
+| `GET /health/ready` | `200` 与 `{"status":"ready"}` | `503` 与脱敏错误原因 |
 
-API 监听 `http://127.0.0.1:8000`。健康检查优先使用 `SANDBOX_DATABASE_URL`，M0 独立运行时可使用 `DATABASE_URL`。Readiness 在请求会话中执行 `SELECT 1`。Liveness 独立于数据库连接。
+API 监听 `http://127.0.0.1:8000`。`/health/ready` 与 `/v1` 共用 `SANDBOX_DATABASE_URL` 和同一个只读会话工厂。配置缺失、连接失败或只读角色无法查询 `sandbox.services` 时返回 503。请先按下文运行迁移并配置 Sandbox 只读角色。Liveness 独立于数据库连接。
 
 ## M1.3 只读诊断演示
 
@@ -78,6 +78,7 @@ CREATE ROLE failurelab_runtime_app LOGIN;
 CREATE ROLE failurelab_sandbox_reader LOGIN;
 GRANT USAGE ON SCHEMA runtime TO failurelab_runtime_app;
 GRANT SELECT, INSERT, UPDATE ON ALL TABLES IN SCHEMA runtime TO failurelab_runtime_app;
+GRANT DELETE ON TABLE runtime.action_node_dependencies TO failurelab_runtime_app;
 GRANT USAGE ON SCHEMA sandbox TO failurelab_sandbox_reader;
 GRANT SELECT ON ALL TABLES IN SCHEMA sandbox TO failurelab_sandbox_reader;
 \password failurelab_runtime_app
@@ -118,15 +119,14 @@ uv run ty check
 uv run pytest
 ```
 
-Runtime 集成测试读取 `RUNTIME_TEST_DATABASE_URL`。请使用独立的本地 PostgreSQL 17 测试实例，地址为 `localhost` 或 `127.0.0.1`，入口库名以 `_test` 结尾，账号具有 `CREATEDB` 权限。启动命令见[迁移运行说明](migrations/README.md)。未配置该变量时，Runtime 和 M1.3 PostgreSQL 集成测试会跳过。
+Runtime、Sandbox readiness 和 M1.3 集成测试均读取 `RUNTIME_TEST_DATABASE_URL`。请使用独立的本地 PostgreSQL 17 测试实例，地址为 `localhost` 或 `127.0.0.1`，入口库名以 `_test` 结尾，账号具有 `CREATEDB` 权限。启动命令见[迁移运行说明](migrations/README.md)。未配置该变量时，PostgreSQL 集成测试会跳过。
 
-每次测试创建一个独立的 `af_test_<随机ID>` 数据库，执行两次 `alembic upgrade head` 和一次 `alembic check`，并保留该数据库供复查。`TEST_DATABASE_URL` 单独供 M0 健康检查集成用例使用，可设为同一独立测试实例的入口库。
+每个集成测试模块创建独立的 `af_test_<随机ID>` 数据库，执行两次 `alembic upgrade head` 和一次 `alembic check`，并保留该数据库供复查。Readiness 测试将迁移后的测试数据库配置为 Sandbox 数据源。
 
 ```powershell
 $env:RUNTIME_TEST_DATABASE_URL = 'postgresql+psycopg://agentlab:dev_only_password@127.0.0.1:55439/agent_failurelab_test'
-$env:TEST_DATABASE_URL = $env:RUNTIME_TEST_DATABASE_URL
 uv run pytest
-Remove-Item Env:RUNTIME_TEST_DATABASE_URL, Env:TEST_DATABASE_URL
+Remove-Item Env:RUNTIME_TEST_DATABASE_URL
 ```
 
 ## Runtime 与 Context Service

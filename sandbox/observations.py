@@ -5,18 +5,17 @@ import hashlib
 import json
 import os
 import secrets
-from collections.abc import Iterator
 from datetime import UTC, datetime
-from functools import lru_cache
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from fastapi.encoders import jsonable_encoder
-from sqlalchemy import Select, create_engine, select, tuple_
+from sqlalchemy import Select, select, tuple_
 from sqlalchemy.engine import RowMapping
-from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.orm import Session
 from sqlalchemy.sql.elements import ColumnElement
 
+from sandbox.database import get_db
 from sandbox.models import (
     alerts,
     consumer_offsets,
@@ -41,34 +40,7 @@ def require_reader(authorization: Annotated[str | None, Header()] = None) -> Non
         raise HTTPException(401, "Sandbox authentication required")
 
 
-@lru_cache(maxsize=1)
-def _sessions() -> sessionmaker[Session]:
-    url = os.getenv("SANDBOX_DATABASE_URL")
-    if not url:
-        raise HTTPException(503, "Sandbox data source is not configured")
-    engine = create_engine(
-        url,
-        pool_pre_ping=True,
-        pool_timeout=3,
-        connect_args={
-            "connect_timeout": 3,
-            "options": "-c statement_timeout=2500 -c default_transaction_read_only=on",
-        },
-    )
-    return sessionmaker(engine)
-
-
-def read_session() -> Iterator[Session]:
-    from sqlalchemy.exc import SQLAlchemyError
-
-    try:
-        with _sessions()() as session:
-            yield session
-    except SQLAlchemyError:
-        raise HTTPException(503, "Sandbox data source unavailable") from None
-
-
-ReadSession = Annotated[Session, Depends(read_session)]
+ReadSession = Annotated[Session, Depends(get_db)]
 router.dependencies.append(Depends(require_reader))
 PageSize = Annotated[int, Query(ge=1, le=MAX_PAGE)]
 Cursor = Annotated[str | None, Query(max_length=400)]
