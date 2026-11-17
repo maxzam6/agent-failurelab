@@ -10,14 +10,14 @@ Agent FailureLab 面向数字资产交易所基础设施，目标是让 Agent �
 
 ```mermaid
 flowchart LR
-    A["Ledger 驱动的 Agent Loop · M1.3 待实现"] -->|"信息需求"| C["Context Service"]
+    A["Ledger 驱动的 Agent Loop · M1.3"] -->|"信息需求"| C["Context Service"]
     C -->|"按 Scope 读取"| R["Runtime · PlanGraph / Ledger / Result Store"]
     C -->|"临时 ContextBundle"| A
     A -->|"提交更新"| R
     A -->|"选用调查方法"| S["Skill Registry · 待实现"]
-    A -->|"具体工具调用"| G["Gateway · 工具执行待实现"]
+    A -->|"具体工具调用"| G["Gateway · 只读工具"]
     G -->|"治理和执行记录"| R
-    G -->|"M1 只读查询"| T["Exchange Infrastructure Sandbox · 业务接口待实现"]
+    G -->|"M1 只读查询"| T["Exchange Infrastructure Sandbox · 只读 API"]
 ```
 
 PlanGraph 保存版本化 DAG。每个 ActionNode 有唯一 Ledger，一次 Execution 对应一个 ResultBlock，可归集多轮模型决策及工具产生的 Artifact。Agent State 保存标识、引用、观察版本与有界消息，Checkpoint 保存编排进度。恢复时重新核验 Runtime 和外部权威记录，再回到同一个 Agent Loop。目标已满足与指定操作已成功是两种判定。在暂停设计中，人工 Task PAUSE 用不可变引用清单记录任务级边界，Agent YIELD 只让出当前 Execution。
@@ -32,7 +32,7 @@ Python 3.11+、LangGraph、FastAPI、Pydantic、SQLAlchemy、psycopg 和 Postgre
 | --- | --- |
 | M0 | 健康端点与 PostgreSQL 连通性已实现。 |
 | M1.2 基线 | Runtime 数据库及进程内 Context Service（含 Task 011.1）已实现并测试。 |
-| M1.3 — Agent Decision Loop & Read-only Diagnosis | 真实 LLM、Ledger 驱动循环和六类 HTTP 只读工具待实现。验收诊断和有证据支持的恢复建议。 |
+| M1.3 — Agent Decision Loop & Read-only Diagnosis | Ledger 驱动循环、六类 HTTP 只读工具和真实模型入口已实现。配置模型后可运行诊断演示。 |
 | M2 — Reliable Operations | 受控 `ROLLBACK_DEPLOYMENT`、Operation、Attempt、Outbox、幂等派发、事务内前置条件复核和提交对账待实现。 |
 | M3 — Recovery & Fault Injection | 在同一个 Agent Loop 内实现 Checkpoint 续跑、崩溃接管、故障注入与恢复评估。 |
 | 后续扩展 | 真实 Kafka 适配、更多基础设施服务及运维操作、多 Agent 协作。 |
@@ -57,7 +57,57 @@ Compose 将 PostgreSQL 绑定到 `127.0.0.1:5432`，使用命名卷保存数据�
 | `GET /health/live` | `200` with `{"status":"alive"}` | `200` |
 | `GET /health/ready` | `200` with `{"status":"ready"}` | `503` with `{"detail":"Database unavailable"}` |
 
-API 监听 `http://127.0.0.1:8000`，通过 `DATABASE_URL` 配置 PostgreSQL 连接。Readiness 在请求会话中执行 `SELECT 1`。Liveness 独立于数据库连接。
+API 监听 `http://127.0.0.1:8000`。健康检查优先使用 `SANDBOX_DATABASE_URL`，M0 独立运行时可使用 `DATABASE_URL`。Readiness 在请求会话中执行 `SELECT 1`。Liveness 独立于数据库连接。
+
+## M1.3 只读诊断演示
+
+在项目根目录启动数据库、执行前向迁移并初始化可重跑的回归样本。初始化只写入缺失的样本记录。演示保留每次 Task 和 Execution。
+
+```powershell
+uv sync --locked --python 3.11
+docker compose up -d --wait db
+uv run --env-file .env alembic upgrade head
+uv run --env-file .env python -m sandbox.seed
+docker compose exec db psql -U agentlab -d agent_failurelab
+```
+
+首次在 psql 中创建两个应用角色，交互设置密码。迁移和样本由 `DATABASE_URL` 的开发所有者执行，Agent 和 Sandbox 分别使用受限角色。
+
+```sql
+CREATE ROLE failurelab_runtime_app LOGIN;
+CREATE ROLE failurelab_sandbox_reader LOGIN;
+GRANT USAGE ON SCHEMA runtime TO failurelab_runtime_app;
+GRANT SELECT, INSERT, UPDATE ON ALL TABLES IN SCHEMA runtime TO failurelab_runtime_app;
+GRANT USAGE ON SCHEMA sandbox TO failurelab_sandbox_reader;
+GRANT SELECT ON ALL TABLES IN SCHEMA sandbox TO failurelab_sandbox_reader;
+\password failurelab_runtime_app
+\password failurelab_sandbox_reader
+\q
+```
+
+在本地 `.env` 中填写 `RUNTIME_DATABASE_URL`（Runtime 应用角色）和 `SANDBOX_DATABASE_URL`（Sandbox 只读角色）。两个 URL 都采用 `postgresql+psycopg://角色:密码@127.0.0.1:5432/agent_failurelab`，对密码中的 URL 特殊字符做编码。填写随机的 `SANDBOX_READ_TOKEN`、`OPENAI_API_KEY`、`OPENAI_MODEL`，并按兼容服务填写 `OPENAI_BASE_URL`。直接使用 OpenAI 时可以留空 Base URL。所选模型须支持函数调用。Sandbox 默认地址在 `.env.example` 中。
+
+分别启动 Sandbox 与 Agent。后者创建 Task、ACTIVE PlanVersion、ActionNode 和 Execution，并输出关联标识及本轮结果。真实模型的调查路径由证据和 Ledger 决定，可能完成诊断或让出执行权。
+
+```powershell
+# 终端 1
+uv run --env-file .env uvicorn sandbox.main:app --host 127.0.0.1 --port 8000
+# 终端 2
+uv run --env-file .env python -m agent.demo
+```
+
+在 PostgreSQL 使用演示输出中的 `execution_id` 检查持久化。将查询中的 `<execution-id>` 替换为实际值。
+
+```sql
+SELECT execution_status, end_reason, status_summary, output_refs
+FROM runtime.result_blocks WHERE execution_id = '<execution-id>';
+SELECT revision, diff FROM runtime.ledger_revisions
+WHERE execution_id = '<execution-id>' ORDER BY revision;
+SELECT artifact_id, artifact_type, producer_kind, source, content, "references"
+FROM runtime.artifacts WHERE execution_id = '<execution-id>' ORDER BY created_at;
+```
+
+`SUCCEEDED` 表示该次只读诊断达到证据检查条件。外部回滚及恢复属于 M2 和 M3。Agent State 的 `context_index` 只保留索引，内存缓存随本次执行结束释放。自动测试用 Fake LLM 和真实 PostgreSQL 核对工具和持久化，真实模型需要单独运行上述演示。
 
 ## 检查与测试
 
@@ -68,7 +118,7 @@ uv run ty check
 uv run pytest
 ```
 
-Runtime 集成测试读取 `RUNTIME_TEST_DATABASE_URL`。请使用独立的本地 PostgreSQL 17 测试实例，地址为 `localhost` 或 `127.0.0.1`，入口库名以 `_test` 结尾，账号具有 `CREATEDB` 权限。启动命令见[迁移运行说明](migrations/README.md)。未配置该变量时，Runtime 集成测试会跳过。
+Runtime 集成测试读取 `RUNTIME_TEST_DATABASE_URL`。请使用独立的本地 PostgreSQL 17 测试实例，地址为 `localhost` 或 `127.0.0.1`，入口库名以 `_test` 结尾，账号具有 `CREATEDB` 权限。启动命令见[迁移运行说明](migrations/README.md)。未配置该变量时，Runtime 和 M1.3 PostgreSQL 集成测试会跳过。
 
 每次测试创建一个独立的 `af_test_<随机ID>` 数据库，执行两次 `alembic upgrade head` 和一次 `alembic check`，并保留该数据库供复查。`TEST_DATABASE_URL` 单独供 M0 健康检查集成用例使用，可设为同一独立测试实例的入口库。
 

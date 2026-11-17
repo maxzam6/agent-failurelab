@@ -5,8 +5,10 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from sandbox.database import check_database_connection, get_db
+from sandbox.observations import router as observation_router
 
 app = FastAPI(title="Agent FailureLab Sandbox")
+app.include_router(observation_router)
 
 
 class HealthResponse(BaseModel):

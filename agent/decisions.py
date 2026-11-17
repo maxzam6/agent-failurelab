@@ -1,0 +1,152 @@
+"""Untrusted model proposals and sanitized dispatch results."""
+
+from typing import Annotated, Literal, Self
+from uuid import UUID
+
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
+
+from agent.context_models import (
+    MAX_NEEDS,
+    MAX_REFS,
+    ContextRequest,
+    FreshnessRequirement,
+    NeedType,
+)
+
+Name = Annotated[str, Field(min_length=1, max_length=100, pattern=r"^[a-zA-Z0-9_-]+$")]
+ShortText = Annotated[str, Field(min_length=1, max_length=300, pattern=r"\S")]
+Text = Annotated[str, Field(min_length=1, max_length=4000, pattern=r"\S")]
+Finding = Annotated[str, Field(max_length=4000)]
+Refs = Annotated[list[UUID], Field(max_length=MAX_REFS)]
+Unresolved = Annotated[list[ShortText], Field(max_length=20)]
+DecisionType = Literal[
+    "REQUEST_CONTEXT", "SELECT_SKILL", "CALL_TOOL", "UPDATE_LEDGER", "COMPLETE", "YIELD"
+]
+DecisionStatus = Literal[
+    "SUCCEEDED", "PARTIAL", "REJECTED", "RETRYABLE_ERROR", "FATAL_ERROR"
+]
+
+
+class Proposal(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class RuntimeNeed(Proposal):
+    need_type: NeedType
+    purpose: ShortText
+    freshness_requirement: FreshnessRequirement = FreshnessRequirement.LATEST_AVAILABLE
+    artifact_refs: Refs = Field(default_factory=list)
+    min_ledger_revision: Annotated[int, Field(ge=0)] | None = None
+
+    def to_request(self) -> ContextRequest:
+        return ContextRequest.model_validate(self.model_dump(mode="json"))
+
+    @model_validator(mode="after")
+    def check_need(self) -> Self:
+        self.to_request()
+        return self
+
+
+class RequestContext(Proposal):
+    type: Literal["REQUEST_CONTEXT"]
+    cache_refs: Annotated[list[UUID], Field(max_length=MAX_NEEDS)]
+    runtime_needs: Annotated[list[RuntimeNeed], Field(max_length=MAX_NEEDS)]
+
+    @model_validator(mode="after")
+    def check_count(self) -> Self:
+        if not 1 <= len(self.cache_refs) + len(self.runtime_needs) <= MAX_NEEDS:
+            raise ValueError("Supply between one and eight total context needs.")
+        return self
+
+
+class SelectSkill(Proposal):
+    type: Literal["SELECT_SKILL"]
+    skill_name: Name
+    purpose: ShortText
+
+
+class CallTool(Proposal):
+    type: Literal["CALL_TOOL"]
+    tool_name: Name
+    arguments: Annotated[dict[str, JsonValue], Field(max_length=16)]
+
+
+class AddItem(Proposal):
+    type: Literal["ADD"]
+    question: ShortText
+    status: ShortText
+    finding: Finding
+    artifact_refs: Refs
+
+
+class ItemChanges(Proposal):
+    question: ShortText | None = None
+    status: ShortText | None = None
+    finding: Finding | None = None
+    artifact_refs: Refs | None = None
+
+    @model_validator(mode="after")
+    def check_changes(self) -> Self:
+        values = self.model_dump(exclude_unset=True)
+        if not values or None in values.values():
+            raise ValueError("Supply at least one non-null field to update.")
+        return self
+
+
+class UpdateItem(Proposal):
+    type: Literal["UPDATE"]
+    item_id: UUID
+    changes: ItemChanges
+
+
+class MarkObsolete(Proposal):
+    type: Literal["MARK_OBSOLETE"]
+    item_id: UUID
+
+
+PatchOperation = Annotated[
+    AddItem | UpdateItem | MarkObsolete, Field(discriminator="type")
+]
+
+
+class UpdateLedger(Proposal):
+    type: Literal["UPDATE_LEDGER"]
+    base_revision: Annotated[int, Field(ge=0)]
+    operations: Annotated[list[PatchOperation], Field(min_length=1, max_length=20)]
+
+
+class Complete(Proposal):
+    type: Literal["COMPLETE"]
+    conclusion: Text
+    evidence_refs: Annotated[list[UUID], Field(min_length=1, max_length=MAX_REFS)]
+    unresolved_items: Unresolved
+
+
+class Yield(Proposal):
+    type: Literal["YIELD"]
+    reason: ShortText
+    unresolved_items: Unresolved
+
+
+AgentDecision = Annotated[
+    RequestContext | SelectSkill | CallTool | UpdateLedger | Complete | Yield,
+    Field(discriminator="type"),
+]
+
+
+class DecisionEnvelope(Proposal):
+    decision: AgentDecision
+
+
+class DecisionError(BaseModel):
+    code: str
+    message: str
+    retryable: bool = False
+
+
+class DecisionResult(BaseModel):
+    decision_type: DecisionType
+    status: DecisionStatus
+    summary: str
+    output: JsonValue = None
+    error: DecisionError | None = None

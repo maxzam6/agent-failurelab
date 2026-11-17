@@ -163,6 +163,8 @@ class ActionContext(Record):
 
 
 class ResultStore(Protocol):
+    async def get_task_objective(self, *, task_id: UUID) -> str: ...
+
     async def initialize_action(self, *, action: ActionDefinition) -> ActionContext: ...
     async def start_execution(
         self, *, task_id: UUID, action_node_id: UUID

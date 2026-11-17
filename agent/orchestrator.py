@@ -1,0 +1,636 @@
+"""Dispatches one validated decision within a trusted execution scope."""
+
+import json
+from collections.abc import Mapping
+from datetime import UTC, datetime
+from typing import cast
+from uuid import UUID, uuid4, uuid5
+
+from pydantic import JsonValue
+from sqlalchemy.exc import IntegrityError, OperationalError
+
+from agent.budget import ExecutionBudget
+from agent.context_cache import (
+    CacheEntryTooLarge,
+    CacheHit,
+    CacheMetadata,
+    ExecutionContextCache,
+)
+from agent.context_models import (
+    ContextError,
+    ContextScope,
+    ContextStatus,
+    ContextUnavailableError,
+)
+from agent.context_service import ContextService
+from agent.decisions import (
+    AddItem,
+    AgentDecision,
+    CallTool,
+    Complete,
+    DecisionError,
+    DecisionResult,
+    DecisionStatus,
+    DecisionType,
+    MarkObsolete,
+    RequestContext,
+    SelectSkill,
+    UpdateLedger,
+    Yield,
+)
+from agent.diagnosis import verify_consumer_regression
+from agent.skill_registry import Skill, SkillRegistry
+from agent.state import AgentState
+from gateway.executor import ToolExecutor
+from runtime.result_store import (
+    ActionLedger,
+    ActionWriterConflict,
+    Artifact,
+    ArtifactType,
+    Completion,
+    InvalidTransition,
+    LedgerItem,
+    LedgerRevisionConflict,
+    LedgerUpdate,
+    ResultBlock,
+    ResultStore,
+    WorkerCleanupTimeout,
+    WriterLease,
+)
+from runtime.result_store import (
+    ReferenceError as RuntimeReferenceError,
+)
+
+AMBIGUOUS_WRITE = (TimeoutError, ConnectionError, OperationalError)
+
+
+class DecisionRejected(Exception):
+    def __init__(self, code: str, message: str) -> None:
+        self.code = code
+        super().__init__(message)
+
+
+def failure(
+    kind: DecisionType,
+    status: DecisionStatus,
+    code: str,
+    message: str,
+    *,
+    output: JsonValue = None,
+) -> DecisionResult:
+    return DecisionResult(
+        decision_type=kind,
+        status=status,
+        summary=message,
+        output=output,
+        error=DecisionError(
+            code=code, message=message, retryable=status == "RETRYABLE_ERROR"
+        ),
+    )
+
+
+def success(
+    kind: DecisionType, summary: str, output: JsonValue = None
+) -> DecisionResult:
+    return DecisionResult(
+        decision_type=kind, status="SUCCEEDED", summary=summary, output=output
+    )
+
+
+class DecisionOrchestrator:
+    def __init__(
+        self,
+        *,
+        store: ResultStore,
+        tool_stores: Mapping[str, ResultStore],
+        context_service: ContextService,
+        cache: ExecutionContextCache,
+        skills: SkillRegistry,
+        gateway: ToolExecutor,
+        scope: ContextScope,
+        lease: WriterLease,
+        agent_producer: str,
+        budget: ExecutionBudget,
+        service_id: str,
+    ) -> None:
+        if (
+            scope.execution_id != lease.execution_id
+            or scope.action_node_id != lease.action_node_id
+        ):
+            raise ValueError("Execution scope must match the trusted lease.")
+        self.store = store
+        self._tool_stores = tool_stores
+        self._context = context_service
+        cache.bind(lease.execution_id)
+        self.cache = cache
+        self.skills = skills
+        self.gateway = gateway
+        self.scope = scope
+        self.lease = lease
+        self._agent_producer = agent_producer
+        self.budget = budget
+        self._service_id = service_id
+        self.selected_skill: Skill | None = None
+        self._artifact_refs: list[UUID] = []
+        self.finalized = False
+        self.stopping = False
+
+    async def read_ledger(self) -> ActionLedger:
+        return await self.store.read_ledger(
+            task_id=self.scope.task_id,
+            plan_version_id=self.scope.plan_version_id,
+            action_node_id=self.scope.action_node_id,
+        )
+
+    def state_update(self) -> dict[str, object]:
+        return {
+            "context_index": self.cache.get_index(),
+            "artifact_refs": tuple(self._artifact_refs[-50:]),
+        }
+
+    def initial_state(self) -> AgentState:
+        return AgentState(
+            task_id=self.scope.task_id,
+            plan_version_id=self.scope.plan_version_id,
+            active_action_node_id=self.scope.action_node_id,
+            execution_id=self.lease.execution_id,
+            result_refs=(self.lease.execution_id,),
+        )
+
+    def _reserve_tool(self) -> bool:
+        return not self.stopping and self.budget.reserve_tool()
+
+    async def dispatch(self, decision: AgentDecision) -> DecisionResult:
+        try:
+            if self.finalized or self.stopping:
+                raise DecisionRejected(
+                    "EXECUTION_CLOSED", "Execution is already closed."
+                )
+            match decision:
+                case RequestContext():
+                    return await self._request_context(decision)
+                case SelectSkill():
+                    skill = self.skills.get(decision.skill_name)
+                    if skill is None:
+                        return failure(
+                            decision.type,
+                            "REJECTED",
+                            "SKILL_NOT_FOUND",
+                            "Choose a registered Skill.",
+                            output=list(self.skills.catalog()),
+                        )
+                    self.selected_skill = skill
+                    return success(
+                        decision.type, "Skill selected.", skill.model_dump(mode="json")
+                    )
+                case CallTool():
+                    return await self._call_tool(decision)
+                case UpdateLedger():
+                    return await self._update_ledger(decision)
+                case Complete():
+                    return await self._complete(decision)
+                case Yield():
+                    return await self._yield(decision)
+        except DecisionRejected as exc:
+            return failure(decision.type, "REJECTED", exc.code, str(exc))
+        except ContextUnavailableError as exc:
+            if exc.reason == "database_worker_cleanup_unconfirmed":
+                return failure(
+                    decision.type,
+                    "FATAL_ERROR",
+                    "WORKER_STATE_UNCONFIRMED",
+                    "Context read worker cleanup is unconfirmed.",
+                )
+            return failure(
+                decision.type,
+                "RETRYABLE_ERROR",
+                exc.code,
+                "Context is temporarily unavailable.",
+            )
+        except ContextError as exc:
+            return failure(
+                decision.type, "REJECTED", exc.code, "Context request was rejected."
+            )
+        except (ActionWriterConflict, InvalidTransition):
+            return failure(
+                decision.type,
+                "FATAL_ERROR",
+                "EXECUTION_OWNERSHIP_LOST",
+                "Execution cannot safely continue.",
+            )
+        except (PermissionError, RuntimeReferenceError):
+            return failure(
+                decision.type,
+                "REJECTED",
+                "SCOPE_OR_REFERENCE_INVALID",
+                "Scope or evidence reference is unavailable.",
+            )
+        except WorkerCleanupTimeout:
+            return failure(
+                decision.type,
+                "FATAL_ERROR",
+                "WORKER_STATE_UNCONFIRMED",
+                "Persistence worker cleanup is unconfirmed.",
+            )
+        except Exception:  # noqa: BLE001 - redact errors at the execution boundary
+            return failure(
+                decision.type,
+                "FATAL_ERROR",
+                "DECISION_EXECUTION_FAILED",
+                "Decision could not be completed safely.",
+            )
+
+    async def _request_context(self, decision: RequestContext) -> DecisionResult:
+        count = len(decision.runtime_needs) + len(decision.cache_refs)
+        if self.budget.context_needs + count > self.budget.limits.context_needs:
+            raise DecisionRejected(
+                "CONTEXT_BUDGET_EXHAUSTED", "Context need budget is exhausted."
+            )
+        self.budget.context_needs += count
+        output: list[JsonValue] = []
+        missing = 0
+        for ref in decision.cache_refs:
+            entry = self.cache.get(ref)
+            if isinstance(entry, CacheHit):
+                output.append(
+                    {
+                        "metadata": entry.metadata.model_dump(mode="json"),
+                        "content": entry.content,
+                    }
+                )
+            else:
+                missing += 1
+                output.append({"cache_ref": str(ref), "error": entry.code})
+        if decision.runtime_needs:
+            bundle = await self._context.build_context(
+                # The model can request history, but only within this trusted ActionNode.
+                self.scope.model_copy(update={"execution_id": None}),
+                tuple(need.to_request() for need in decision.runtime_needs),
+            )
+            for item in bundle.items:
+                payload: dict[str, JsonValue] = item.model_dump(mode="json")
+                items = payload.get("content")
+                if isinstance(items, list) and item.need_type == "ARTIFACTS":
+                    for artifact in items:
+                        if isinstance(artifact, dict):
+                            artifact.pop("producer_id", None)
+                metadata = CacheMetadata(
+                    description=item.need_type.value,
+                    source_type="RUNTIME",
+                    source_name=item.need_type.value,
+                    fetched_at=bundle.generated_at,
+                    observed_at=item.observed_at,
+                    source_version=str(item.revision)
+                    if item.revision is not None
+                    else None,
+                    completeness=item.status.value,
+                    artifact_refs=item.source_refs
+                    if item.need_type == "ARTIFACTS"
+                    else (),
+                )
+                if item.status != ContextStatus.NOT_FOUND:
+                    try:
+                        entry_index = self.cache.put(payload, metadata)
+                        payload = {**payload, "cache_ref": str(entry_index.cache_ref)}
+                    except CacheEntryTooLarge:
+                        payload = {
+                            "need_type": item.need_type.value,
+                            "error": "CONTEXT_ITEM_TOO_LARGE",
+                        }
+                output.append(payload)
+                if item.status != ContextStatus.FOUND or "error" in payload:
+                    missing += 1
+        if missing:
+            return failure(
+                decision.type,
+                "REJECTED" if missing >= len(output) else "PARTIAL",
+                "CACHE_MISS"
+                if all(
+                    isinstance(item, dict) and item.get("error") == "CACHE_MISS"
+                    for item in output
+                )
+                else "CONTEXT_INCOMPLETE",
+                "Some requested context was unavailable or incomplete.",
+                output=output,
+            )
+        return success(decision.type, "Requested context returned.", output)
+
+    async def _append(
+        self,
+        kind: ArtifactType,
+        source: str,
+        content: JsonValue,
+        *,
+        refs: tuple[UUID, ...] = (),
+        producer: str | None = None,
+        artifact_id: UUID | None = None,
+    ) -> Artifact:
+        artifact = Artifact(
+            artifact_id=artifact_id or uuid4(),
+            execution_id=self.lease.execution_id,
+            artifact_type=kind,
+            source=source,
+            producer_id=producer or self._agent_producer,
+            producer_kind="TOOL" if producer else "AGENT",
+            created_at=datetime.now(UTC),
+            content=content,
+            references=list(refs),
+        )
+        writer = self._tool_stores[producer] if producer else self.store
+        if artifact_id is not None:
+            existing = await self._find_optional(artifact_id)
+            if existing is not None:
+                result = self._confirm_artifact(existing, artifact)
+                self._remember(result.artifact_id)
+                return result
+        try:
+            result = await writer.append_artifact(artifact=artifact, lease=self.lease)
+        except (*AMBIGUOUS_WRITE, IntegrityError):
+            if artifact_id is None:
+                raise
+            existing = await self._find_optional(artifact_id)
+            if existing is None:
+                raise
+            result = self._confirm_artifact(existing, artifact)
+        self._remember(result.artifact_id)
+        return result
+
+    @staticmethod
+    def _confirm_artifact(existing: Artifact, expected: Artifact) -> Artifact:
+        if existing.model_dump(exclude={"created_at"}) != expected.model_dump(
+            exclude={"created_at"}
+        ):
+            raise InvalidTransition("Artifact identity conflict.")
+        return existing
+
+    def _remember(self, ref: UUID) -> None:
+        self._artifact_refs = list(dict.fromkeys((*self._artifact_refs, ref)))[-50:]
+
+    async def _find_optional(self, ref: UUID) -> Artifact | None:
+        found = await self.store.list_artifacts(
+            task_id=self.scope.task_id,
+            action_node_id=self.scope.action_node_id,
+            execution_id=self.lease.execution_id,
+            artifact_ids=(ref,),
+        )
+        return found[0] if found else None
+
+    async def _call_tool(self, decision: CallTool) -> DecisionResult:
+        # Persist the proposal before any external dispatch. Arguments are validated by Gateway.
+        invocation = await self._append(
+            "TOOL_INVOCATION",
+            decision.tool_name,
+            {"tool": decision.tool_name, "phase": "PROPOSED"},
+        )
+        outcome = await self.gateway.execute(
+            decision.tool_name,
+            decision.arguments,
+            reserve_attempt=self._reserve_tool,
+        )
+        if outcome.response is None:
+            await self._append(
+                "OBSERVATION",
+                decision.tool_name,
+                {"error_code": outcome.code, "attempts": outcome.attempts},
+                producer=outcome.producer_id,
+                refs=(invocation.artifact_id,),
+            )
+            return failure(
+                decision.type,
+                "RETRYABLE_ERROR" if outcome.retryable else "REJECTED",
+                outcome.code or "TOOL_EXECUTION_ERROR",
+                "Gateway did not return an observation.",
+            )
+        response = outcome.response
+        if (
+            response.execution_id != self.lease.execution_id
+            or response.attempt_id is not None
+            or outcome.producer_id is None
+        ):
+            raise InvalidTransition("Unexpected read-only tool response binding.")
+        artifact = await self._append(
+            "OBSERVATION",
+            decision.tool_name,
+            response.payload,
+            refs=(invocation.artifact_id,),
+            producer=outcome.producer_id,
+        )
+        data = response.payload if isinstance(response.payload, dict) else {}
+        metadata = CacheMetadata(
+            description=decision.tool_name,
+            source_type="TOOL",
+            source_name=response.source,
+            fetched_at=datetime.now(UTC),
+            observed_at=response.observed_at,
+            source_version=str(data["source_version"])
+            if data.get("source_version") is not None
+            else None,
+            completeness=str(data.get("completeness", "UNKNOWN")),
+            artifact_refs=(artifact.artifact_id,),
+        )
+        result: dict[str, JsonValue] = {"artifact_ref": str(artifact.artifact_id)}
+        try:
+            index = self.cache.put(response.payload, metadata)
+            result["cache_ref"] = str(index.cache_ref)
+            result["observation"] = response.payload
+        except CacheEntryTooLarge:
+            return failure(
+                decision.type,
+                "PARTIAL",
+                "CACHE_ENTRY_TOO_LARGE",
+                "Observation persisted but exceeds the cache limit.",
+                output=result,
+            )
+        if metadata.completeness == "PARTIAL":
+            return DecisionResult(
+                decision_type=decision.type,
+                status="PARTIAL",
+                summary="Tool observation persisted. Additional results are available.",
+                output=result,
+            )
+        return success(decision.type, "Tool observation persisted.", result)
+
+    async def _artifacts(self, refs: list[UUID]) -> list[Artifact]:
+        if not refs:
+            return []
+        rows = await self.store.list_artifacts(
+            task_id=self.scope.task_id,
+            action_node_id=self.scope.action_node_id,
+            artifact_ids=tuple(set(refs)),
+        )
+        if {row.artifact_id for row in rows} != set(refs):
+            raise DecisionRejected(
+                "EVIDENCE_REFERENCE_INVALID",
+                "An evidence reference is unavailable in this action.",
+            )
+        return rows
+
+    async def _update_ledger(self, decision: UpdateLedger) -> DecisionResult:
+        ledger = await self.read_ledger()
+        if ledger.revision != decision.base_revision:
+            return self._conflict(ledger)
+        items = {item.item_id: item for item in ledger.items}
+        touched: set[UUID] = set()
+        refs: list[UUID] = []
+        for operation in decision.operations:
+            if isinstance(operation, AddItem):
+                item = LedgerItem(
+                    item_id=uuid4(), **operation.model_dump(exclude={"type"})
+                )
+                items[item.item_id] = item
+                refs.extend(item.artifact_refs)
+                continue
+            if operation.item_id not in items or operation.item_id in touched:
+                raise DecisionRejected(
+                    "LEDGER_ITEM_INVALID",
+                    "Patch must address an existing item at most once.",
+                )
+            touched.add(operation.item_id)
+            old = items[operation.item_id]
+            changes = (
+                {"status": "OBSOLETE"}
+                if isinstance(operation, MarkObsolete)
+                else operation.changes.model_dump(exclude_unset=True)
+            )
+            new = LedgerItem.model_validate({**old.model_dump(), **changes})
+            items[new.item_id] = new
+            refs.extend(new.artifact_refs)
+        if list(items.values()) == ledger.items:
+            raise DecisionRejected(
+                "LEDGER_PATCH_NO_CHANGE", "Patch would not change the Ledger."
+            )
+        await self._artifacts(refs)
+        update = LedgerUpdate(
+            action_node_id=self.scope.action_node_id,
+            execution_id=self.lease.execution_id,
+            update_id=uuid4(),
+            expected_revision=ledger.revision,
+            items=list(items.values()),
+            artifact_refs=list(dict.fromkeys(refs)),
+        )
+        try:
+            try:
+                saved = await self.store.update_ledger(update=update, lease=self.lease)
+            except AMBIGUOUS_WRITE:
+                # Reuse the exact candidate and id; Runtime may read back an already committed update.
+                saved = await self.store.update_ledger(update=update, lease=self.lease)
+        except LedgerRevisionConflict:
+            return self._conflict(await self.read_ledger())
+        return success(decision.type, "Ledger updated.", {"revision": saved.revision})
+
+    @staticmethod
+    def _conflict(ledger: ActionLedger) -> DecisionResult:
+        return failure(
+            "UPDATE_LEDGER",
+            "REJECTED",
+            "LEDGER_REVISION_CONFLICT",
+            "Ledger changed. Reconsider the patch against the latest revision.",
+            output={"revision": ledger.revision},
+        )
+
+    async def _complete(self, decision: Complete) -> DecisionResult:
+        # Confirm ownership against the database before evaluating evidence; final writes recheck fencing.
+        self.lease = await self.store.renew_lease(lease=self.lease)
+        evidence = await self._artifacts(decision.evidence_refs)
+        if not verify_consumer_regression(
+            evidence, self._service_id, self._tool_stores.keys()
+        ):
+            raise DecisionRejected(
+                "DIAGNOSIS_EVIDENCE_INSUFFICIENT",
+                "Cite matching deployment and consumer parser-error observations.",
+            )
+        content: JsonValue = {
+            "diagnosis": decision.conclusion,
+            "unresolved_items": list(decision.unresolved_items),
+            "scope": "READ_ONLY_DIAGNOSIS",
+            "rollback_or_recovery_verified": False,
+        }
+        refs = tuple(sorted(set(decision.evidence_refs)))
+        key = json.dumps([content, [str(ref) for ref in refs]], sort_keys=True)
+        conclusion = await self._append(
+            "CONCLUSION",
+            "agent",
+            content,
+            refs=refs,
+            artifact_id=uuid5(self.lease.execution_id, key),
+        )
+        completion = Completion(
+            execution_status="SUCCEEDED",
+            end_reason="COMPLETED",
+            output_refs=[str(conclusion.artifact_id)],
+            status_summary="Read-only diagnosis completed.",
+        )
+        await self._finish(completion, accepted=True)
+        return success(
+            decision.type,
+            completion.status_summary,
+            {
+                "artifact_ref": str(conclusion.artifact_id),
+                "unresolved_items": cast(JsonValue, decision.unresolved_items),
+            },
+        )
+
+    async def _yield(self, decision: Yield) -> DecisionResult:
+        artifact = await self._append(
+            "DECISION",
+            "agent",
+            {
+                "reason": decision.reason,
+                "unresolved_items": list(decision.unresolved_items),
+            },
+        )
+        await self._finish(
+            Completion(
+                execution_status="UNKNOWN",
+                end_reason="YIELDED",
+                output_refs=[str(artifact.artifact_id)],
+                status_summary="Agent yielded execution.",
+            )
+        )
+        return success(
+            decision.type,
+            "Agent yielded execution.",
+            {"artifact_ref": str(artifact.artifact_id)},
+        )
+
+    async def _finish(self, completion: Completion, *, accepted: bool = False) -> None:
+        finish = self.store.accept_result if accepted else self.store.finish_execution
+        try:
+            await finish(lease=self.lease, completion=completion)
+        except AMBIGUOUS_WRITE:
+            rows = await self._read_execution()
+            if not rows or (
+                rows[0].execution_status,
+                rows[0].end_reason,
+                rows[0].output_refs,
+                rows[0].status_summary,
+            ) != (
+                completion.execution_status,
+                completion.end_reason,
+                completion.output_refs,
+                completion.status_summary,
+            ):
+                raise
+        self.finalized = True
+
+    async def _read_execution(self) -> list[ResultBlock]:
+        return await self.store.list_result_blocks(
+            task_id=self.scope.task_id,
+            plan_version_id=self.scope.plan_version_id,
+            action_node_id=self.scope.action_node_id,
+            execution_id=self.lease.execution_id,
+        )
+
+    async def stop_safely(self, reason: str) -> None:
+        if not self.finalized:
+            [execution] = await self._read_execution()
+            if execution.execution_status != "RUNNING":
+                self.finalized = True
+                return
+            await self._finish(
+                Completion(
+                    execution_status="UNKNOWN",
+                    end_reason="COMPLETED",
+                    status_summary=reason,
+                )
+            )

@@ -65,6 +65,7 @@ class PostgresRuntime:
         lease_seconds: int = 30,
         producer_kind: Literal["AGENT", "TOOL", "RUNTIME", "EXTERNAL_SYSTEM"] = "AGENT",
         worker_cleanup_timeout_seconds: float = 5,
+        producer_id: str | None = None,
     ) -> None:
         if not actor_id or lease_seconds <= 0:
             raise ValueError("actor_id and positive lease_seconds required")
@@ -79,6 +80,9 @@ class PostgresRuntime:
         self.actor_id = actor_id
         self.lease_seconds = lease_seconds
         self.producer_kind = producer_kind
+        self.producer_id = producer_id if producer_id is not None else actor_id
+        if not self.producer_id:
+            raise ValueError("producer_id must not be empty")
 
     async def _run(self, operation: Callable[[Session], T]) -> T:
         def transaction() -> T:
@@ -214,6 +218,9 @@ class PostgresRuntime:
             ],
             ledger_revisions=[LedgerRevision.model_validate(r) for r in revisions],
         )
+
+    async def get_task_objective(self, *, task_id: UUID) -> str:
+        return await self._run(lambda session: self._task(session, task_id).objective)
 
     async def create_task(self, *, objective: str) -> UUID:
         def work(session: Session) -> UUID:
@@ -525,7 +532,7 @@ class PostgresRuntime:
             action = self._writer(session, lease)
             if (
                 artifact.execution_id != lease.execution_id
-                or artifact.producer_id != self.actor_id
+                or artifact.producer_id != self.producer_id
                 or artifact.producer_kind != self.producer_kind
             ):
                 raise ReferenceError("artifact execution/producer mismatch")

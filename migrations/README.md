@@ -1,6 +1,6 @@
 # 正式迁移与历史草案
 
-Alembic 初始版本 `0001_runtime` 加载固定 SQL，前向版本 `0002_draft_dependency_delete` 调整依赖删除触发器；不从 ORM 动态建表，不扫描 archive。版本表记录升级进度，同库部署以事务 advisory lock 串行执行，重复 `upgrade head` 不重复建表。已有旧稿手工建出的 runtime schema 不自动接管，须先人工核查，禁止以 stamp 掩盖结构差异。
+Alembic 初始版本 `0001_runtime` 加载固定 SQL，前向版本 `0002_draft_dependency_delete` 调整依赖删除触发器，`0003_sandbox_observations` 在独立 `sandbox` schema 创建 7 张只读场景数据表；不从 ORM 动态建表，不扫描 archive。版本表记录升级进度，同库部署以事务 advisory lock 串行执行，重复 `upgrade head` 不重复建表。已有旧稿手工建出的 runtime schema 不自动接管，须先人工核查，禁止以 stamp 掩盖结构差异。
 
 ```powershell
 # 仅将 DATABASE_URL 指向你明确选择的本地开发库。

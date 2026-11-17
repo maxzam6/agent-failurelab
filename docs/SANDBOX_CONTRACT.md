@@ -1,6 +1,6 @@
 # Exchange Infrastructure Sandbox 接口契约 v0.1
 
-**状态**　设计提案，待评审。本文约定 Gateway 与 Exchange Infrastructure Sandbox 的 HTTP 接口和事务边界。M1.3 只读，M2 才开放回滚。本文描述目标契约，当前仅有健康检查。领域及模拟推进见 [Sandbox 设计](SANDBOX_DESIGN.md)。
+**状态**　设计提案，待评审。本文约定 Gateway 与 Exchange Infrastructure Sandbox 的 HTTP 接口和事务边界。M1.3 只读，M2 才开放回滚。Task 013 实现 M1.3 六个只读接口；写操作章节仍是 M2 设计。领域及模拟推进见 [Sandbox 设计](SANDBOX_DESIGN.md)。
 
 ## M1.3 只读调查 API
 

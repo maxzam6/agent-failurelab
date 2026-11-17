@@ -1,14 +1,10 @@
 """真实 PostgreSQL 集成测试；每次会话新建专用数据库，不清空已有库。"""
 
 import asyncio
-import os
-import subprocess
-from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
 import pytest
-from psycopg import sql
 from sqlalchemy import Connection, Engine, event, select, text
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.orm import Mapper, Session, sessionmaker
@@ -26,7 +22,6 @@ from agent.context_models import (
     NeedType,
 )
 from agent.context_service import ContextService
-from runtime.database import DatabaseSettings, create_database
 from runtime.models import (
     Base,
     DependencyRow,
@@ -61,57 +56,6 @@ pytestmark = pytest.mark.anyio
 @pytest.fixture
 def anyio_backend() -> str:
     return "asyncio"
-
-
-@pytest.fixture(scope="module")
-def database() -> Iterator[tuple[Engine, sessionmaker[Session]]]:
-    url = os.getenv("RUNTIME_TEST_DATABASE_URL")
-    if not url:
-        pytest.skip(
-            "Set RUNTIME_TEST_DATABASE_URL to a dedicated local PostgreSQL test server"
-        )
-    engine, _ = create_database(DatabaseSettings(url))
-    if not (engine.url.database or "").endswith("_test") or engine.url.host not in {
-        "127.0.0.1",
-        "localhost",
-    }:
-        raise ValueError("Tests require an explicitly named local *_test database")
-    name = "af_test_" + uuid4().hex
-    # 不复用开发数据库：创建本次测试专属空库。
-    raw = engine.raw_connection()
-    try:
-        connection = raw.driver_connection
-        assert connection is not None
-        connection.autocommit = True
-        connection.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
-    finally:
-        raw.close()
-    test_url = engine.url.set(database=name).render_as_string(hide_password=False)
-    env = dict(os.environ, DATABASE_URL=test_url)
-    import sys
-
-    for _ in range(2):
-        subprocess.run(
-            [sys.executable, "-m", "alembic", "upgrade", "head"],
-            env=env,
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-    subprocess.run(
-        [sys.executable, "-m", "alembic", "check"],
-        env=env,
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    test_engine, sessions = create_database(DatabaseSettings(test_url))
-    try:
-        yield test_engine, sessions
-    finally:
-        test_engine.dispose()
-        engine.dispose()
-    # 保留测试库便于审查；不删除任何已有数据或 Docker volume。
 
 
 @pytest.fixture
@@ -166,7 +110,7 @@ async def test_schema_and_migration(
         assert len(tables) == 8
         assert (
             conn.scalar(text("SELECT version_num FROM alembic_version"))
-            == "0002_draft_dependency_delete"
+            == "0003_sandbox_observations"
         )
     contract: ResultStore = runtime
     assert contract is runtime

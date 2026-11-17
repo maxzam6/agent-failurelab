@@ -5,7 +5,7 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
-database_url = os.getenv("DATABASE_URL")
+database_url = os.getenv("SANDBOX_DATABASE_URL") or os.getenv("DATABASE_URL")
 engine = (
     create_engine(database_url, pool_pre_ping=True, connect_args={"connect_timeout": 3})
     if database_url
