@@ -1,8 +1,8 @@
 # Agent FailureLab
 
-**Autonomous Investigation & Recovery Agent**
+**Reliable Autonomous Agent for Exchange Infrastructure**
 
-Agent FailureLab 是一个 AI Agent 工程项目，目标是自主调查执行故障、分析证据，并在安全约束下提出恢复方案。外部工具执行有副作用的操作后，网络超时、响应丢失或进程崩溃都可能让结果变成 `UNKNOWN`。例如，取消订单的请求超时后，订单可能已经取消。
+Agent FailureLab 面向数字资产交易所基础设施，目标是让 Agent 感知状态（Observe）、诊断故障（Diagnose）、制定恢复方案（Plan）、受控执行运维操作（Act）、核验结果（Verify），并从超时、响应丢失和崩溃中安全恢复（Recover）。项目仅使用模拟基础设施，不涉及交易策略、自动买卖或真实资金操作。
 
 目标是实现基于 LangGraph 的自主调查 Agent。每轮由 LLM 根据当前 ActionNode 的 Ledger 和相关证据决定下一步，Python Orchestrator 负责循环与路由，Runtime 负责权限、预算、状态和执行约束。Skill Registry 提供可调整的调查方法，具体 Tool 由 Gateway 统一派发。
 
@@ -17,10 +17,12 @@ flowchart LR
     A -->|"选用调查方法"| S["Skill Registry · 待实现"]
     A -->|"具体工具调用"| G["Gateway · 工具执行待实现"]
     G -->|"治理和执行记录"| R
-    G -->|"M1 只读查询"| T["Trading Sandbox · 业务接口待实现"]
+    G -->|"M1 只读查询"| T["Exchange Infrastructure Sandbox · 业务接口待实现"]
 ```
 
 PlanGraph 保存版本化 DAG。每个 ActionNode 有唯一 Ledger，一次 Execution 对应一个 ResultBlock，可归集多轮模型决策及工具产生的 Artifact。Agent State 保存标识、引用、观察版本与有界消息，Checkpoint 保存编排进度。恢复时重新核验 Runtime 和外部权威记录，再回到同一个 Agent Loop。目标已满足与指定操作已成功是两种判定。在暂停设计中，人工 Task PAUSE 用不可变引用清单记录任务级边界，Agent YIELD 只让出当前 Execution。
+
+首个场景 **Consumer Deployment Regression** 模拟订单事件 Consumer 发布 v2 后因解析错误停止推进 Offset，引发消息积压和下游投影滞后。PostgreSQL 承载 Message Broker Simulator。M1.3 只读诊断，M2 才可受控回滚。回滚已提交与服务已恢复分别核验。 [Sandbox 领域设计](docs/SANDBOX_DESIGN.md) · [HTTP 接口契约](docs/SANDBOX_CONTRACT.md)
 
 ## 技术栈与进度
 
@@ -29,10 +31,11 @@ Python 3.11+、LangGraph、FastAPI、Pydantic、SQLAlchemy、psycopg 和 Postgre
 | 阶段 | 当前分支状态与交付目标 |
 | --- | --- |
 | M0 | 健康端点与 PostgreSQL 连通性已实现。 |
-| M1 | Runtime 数据库及进程内 Context Service（含 Task 011.1）已实现并测试。M1.3 Ledger 驱动循环、AgentDecision、Skill Registry、至少两个真实只读工具与完整治理尚待实现。 |
-| M2 | 订单写操作、Operation、Attempt、Outbox 和权威提交凭据待实现。 |
-| M3 | 在同一个 Agent Loop 内验收 Checkpoint 续跑、崩溃接管和权威对账，编排集成待实现。 |
-| M4 / M5 | 故障注入与工程验证待实现，Bug Investigation & Repair 与其他适配器为可选扩展。 |
+| M1.2 基线 | Runtime 数据库及进程内 Context Service（含 Task 011.1）已实现并测试。 |
+| M1.3 — Agent Decision Loop & Read-only Diagnosis | 真实 LLM、Ledger 驱动循环和六类 HTTP 只读工具待实现。验收诊断和有证据支持的恢复建议。 |
+| M2 — Reliable Operations | 受控 `ROLLBACK_DEPLOYMENT`、Operation、Attempt、Outbox、幂等派发、事务内前置条件复核和提交对账待实现。 |
+| M3 — Recovery & Fault Injection | 在同一个 Agent Loop 内实现 Checkpoint 续跑、崩溃接管、故障注入与恢复评估。 |
+| 后续扩展 | 真实 Kafka 适配、更多基础设施服务及运维操作、多 Agent 协作。 |
 
 Task PAUSE、Pause Snapshot 和定向外部变化通知已有逻辑设计，尚无运行实现。详细契约和阶段边界见[架构文档](docs/ARCHITECTURE.md)、[故障模型](docs/FAILURE_MODEL.md)与[ADR](docs/adr)。
 

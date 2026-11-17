@@ -1,16 +1,16 @@
 # Agent FailureLab 架构 v0.1
 
-**Autonomous Investigation & Recovery Agent**
+**Reliable Autonomous Agent for Exchange Infrastructure**
 
 本文记录 v0.1 的项目定位和已确定的架构边界。M0 已具备 FastAPI 健康检查和 Docker Compose 中的 PostgreSQL 17。`agent`、`gateway` 保留脚手架；`runtime` 已实现 PostgreSQL 八表、迁移、Repository、OCC、幂等、租约与执行事务；`fault_injector`、`evaluation` 仍是预留包。旧 Migration 已归档；正式 Alembic 迁移使用独立版本文件，不加载历史草案。当前分支已实现并验证 M1.2 Context Service 及 Task 011.1 修复。M1.3 的 Ledger 驱动循环、AgentDecision 和 Skill Registry 尚待实现。统一编排恢复、外部事件通知、Task PAUSE 与 Pause Snapshot 均已确定逻辑设计，尚无运行实现。下文的设计图与 M2 及后续协议描述目标行为。
 
 ## 1. 项目目标与范围
 
-构建能够自主调查执行故障并在安全约束下恢复任务的 AI Agent。当有副作用的工具调用因超时、响应丢失或进程崩溃而结果不明时，Agent 根据已有证据发现信息缺口、提出假设、选择下一步工具、调整计划并提出恢复方案。证据不足时保留 `UNKNOWN`，安全停止或升级。
+构建面向数字资产交易所基础设施的 AI Agent，覆盖 Observe、Diagnose、Plan、Act、Verify 和 Recover。Agent 按当前 ActionNode Ledger 自主选择下一步，在治理约束下提出及执行运维方案。超时、响应丢失或进程崩溃后，Agent 通过权威记录核验原操作。证据不足时保留 `UNKNOWN`，安全停止或升级。项目模拟后端基础设施，不涉及交易策略、自动买卖或真实资金操作。
 
-Agent 是核心交付物。Runtime 是可复用的内部基础设施，提供持久化、执行记录、权限及恢复保障。Trading Sandbox 是第一个业务适配器，提供模拟订单操作和按操作标识查询的权威提交凭据。接入其他领域时，恢复范围取决于对应外部系统的证据与操作契约。见 [Sandbox 接口契约](SANDBOX_CONTRACT.md)和[故障模型](FAILURE_MODEL.md)。
+Agent 是核心交付物。Runtime 是可复用的内部基础设施，提供持久化、执行记录、权限及恢复保障。Exchange Infrastructure Sandbox 是第一个业务适配器，以 Consumer Deployment Regression 为首个场景，提供基础设施只读观测，以及后续受控部署回滚和权威提交凭据。首版 Message Broker Simulator 使用 PostgreSQL。 [Sandbox 领域设计](SANDBOX_DESIGN.md)接入其他领域时，恢复范围取决于对应外部系统的证据与操作契约。见 [Sandbox 接口契约](SANDBOX_CONTRACT.md)和[故障模型](FAILURE_MODEL.md)。
 
-v0.1 将 Agent、Runtime 和 Gateway 放在同一 Python 应用进程内，保留与 Trading Sandbox 的 HTTP 边界以模拟独立进程崩溃和响应丢失。Runtime 对 Agent 提供计划、Ledger 与结果读写能力。故障注入与自动化验收计划由预留的 `fault_injector` 和 `evaluation` 包承载。Runtime 和 Sandbox 可共用一个 PostgreSQL 17 实例，各自管理数据库权限和事务。
+v0.1 将 Agent、Runtime 和 Gateway 放在同一 Python 应用进程内，保留与 Exchange Infrastructure Sandbox 的 HTTP 边界以模拟独立进程崩溃和响应丢失。Runtime 对 Agent 提供计划、Ledger 与结果读写能力。故障注入与自动化验收计划由预留的 `fault_injector` 和 `evaluation` 包承载。开发环境可共用 PostgreSQL 17 实例。Runtime 与 Sandbox 使用独立 schema、访问角色和事务。Gateway 通过 HTTP 访问 Sandbox，双方不共享 ORM、不读取对方的表，也不使用跨服务数据库事务。
 
 ```mermaid
 flowchart LR
@@ -31,13 +31,13 @@ flowchart LR
         R -->|"同事务登记 Operation 与消息"| O["Outbox · M2"]
         O -->|"领取与接管"| D["Dispatcher"]
     end
-    D -->|"HTTP 写操作"| T["Trading Sandbox"]
+    D -->|"HTTP 写操作"| T["Exchange Infrastructure Sandbox"]
     G -->|"HTTP 权威查询"| T
-    P1 --> P["PostgreSQL 17"]
+    P1 -->|"runtime schema"| P["PostgreSQL 17 · 可共用实例"]
     P2 --> P
     L --> P
     R -->|"Operation、Outbox 与审计"| P
-    T -->|"订单与终态凭据"| P
+    T -->|"sandbox schema · 基础设施状态与凭据"| P
     F["Fault Injector"] -.->|"注入故障"| G
     F -.-> T
     F -->|"独立测试真值"| Q["自动化验收"]
@@ -53,7 +53,7 @@ flowchart LR
 | Checkpoint | 保存 LangGraph 编排进度，恢复时重读权威记录。集成待实现。 |
 | Runtime | 管理 ActionNode 生命周期，初始化并持久化唯一 Ledger、校验 Revision，创建 Execution / ResultBlock 并持久化 Artifact 和行动快照。维护状态迁移、版本、Checkpoint 协调、权限与预算、Operation、Attempt、Outbox、恢复状态和审计。 |
 | Gateway | 统一注册和路由工具，校验参数与授权，管理凭据，通过 Runtime 的 Operation / Outbox 执行幂等登记与可靠派发，并捕获工具返回和执行事件。 |
-| Trading Sandbox | 模拟外部订单系统，提供业务操作、权威状态查询、幂等和业务事务。以可核验的终态凭据确认实际业务结果。 |
+| Exchange Infrastructure Sandbox | 独立 HTTP 服务，持有模拟服务、部署、告警、日志与消息进度。M1.3 提供只读观测，M2 提供受控部署回滚和权威操作凭据。 |
 | Fault Injector | 制造可复现的故障并记录实际故障时点与结果。隐藏真值供自动化验收读取，Agent 通过正常工具取证。 |
 
 Agent 决定调查方向、Ledger 内容与拟采取的动作。Runtime 校验并记录实际调用、结果和状态迁移。Agent 通过 Runtime 读取计划和结果、提交调查产物，经 Gateway 调用外部工具。Runtime 和 Sandbox 分别持有各自的数据库访问权限。Skill 提供可复用的调查方法，Tool 提供可调用的具体能力。详见 [ADR-0003](adr/0003-agent-skill-runtime-boundaries.md)。
@@ -114,11 +114,11 @@ ActionStatus 独立表示行动当前投影：READY、RUNNING、PAUSED、SUCCEED
 | --- | --- |
 | `VALID` | 证据在指定使用条件和时间内支持该主张。 |
 | `STALE` | 原观察仍可用于描述当时的情况，当前用途的时效条件已不满足。 |
-| `REVOKED` | 来源更正或核验发现该证据在该用途上已被撤销，例如发现回执关联了另一订单。原始记录与撤销依据均保留。 |
+| `REVOKED` | 来源更正或核验发现该证据在该用途上已被撤销，例如发现回执关联了另一服务。原始记录与撤销依据均保留。 |
 | `CONFLICTED` | 针对同一对象、时间与主张，存在尚未解决的证据冲突。待核验后追加新的评估。 |
 
 - **成功后过期。** 09:00 的数据库探测节点成功记录“09:00 可连接”。09:05 使用它判断“现在可连接”时，按时效规则可能已是 `SUCCEEDED` 加当前用途 `STALE`。调度一次新探测即可恢复当前判断。
-- **历史事实与当前观察。** 取消订单的提交凭据支持“操作 X 曾提交”。订单后来发生其他变更时，该历史主张仍可用。判断“订单现在是否可操作”须查询当前状态。回执和当前查询各自关联其主张。
+- **历史事实与当前观察。** 部署回滚的提交凭据支持“操作 X 曾提交”。服务之后再次部署时，该历史主张仍可用。当前部署与消费健康须查询当前状态。回执和当前查询各自关联其主张。
 - **撤销后如何保留成功。** 成功事件永久记录当时的验收结果。回执被撤销后，独立且充分的提交证据可继续支持当前 `SUCCEEDED`。如果唯一成功依据失效，追加更正，将节点和操作的当前结果恢复为 `UNKNOWN`，直到有新的权威证据。只有明确失败的证据才支持 `FAILED`。更正不触发自动重发。
 - **派发前复核。** MVP 按场景规则检查所用证据和直接前置条件。条件不足时阻塞待执行步骤，对受影响的已派发操作按需对账。沿 DAG 自动定位并传播多级失效属于后续能力。
 
@@ -135,7 +135,7 @@ ActionStatus 独立表示行动当前投影：READY、RUNNING、PAUSED、SUCCEED
 
 一次节点执行可产生多个 `attempt_id`，同一 Operation 也可以有多次派发尝试。Attempt 通过执行事件关联相应的 `execution_id` 和适用的 `operation_id`。Dispatcher 在发送前以 Outbox 租约和条件更新核验派发许可。`DISPATCHING` 包含已授权、尚未确定是否实际发送的崩溃窗口，恢复时按可能已发送处理。只读工具调用以 TOOL_INVOCATION Artifact 及所属 execution_id 追踪，不借用 Operation attempt_id。
 
-**取消订单示例。** 节点 `cancel-42` 的执行 `exec-1` 对应一条 Result，相关业务意图是 `op-42`。Gateway 捕获派发尝试 `a1` 的超时，Runtime 向该 Result 追加 Observation。此时 Attempt 为 `UNOBSERVED`，Operation 与执行结果保留 `UNKNOWN`。后续核验到匹配的权威提交凭据时，Runtime 补记证据并将 Operation 收敛为 `COMMITTED`，将核验结论作为后续执行与 Artifact 保存；不覆盖已结束的 ResultBlock。确需且允许在同一轮内重发时，新请求使用 `attempt_id=a2`，沿用 `execution_id=exec-1` 以及原操作标识、幂等键、指纹和接纳截止时间。若开启新一轮执行，则使用新的 `execution_id`，继续复用同一业务意图。
+**部署回滚示例（M2）。** 节点 `rollback-consumer` 的执行 `exec-1` 对应一条 Result，相关业务意图是 `op-42`。Gateway 捕获派发尝试 `a1` 的超时，Runtime 向该 Result 追加 Observation。此时 Attempt 为 `UNOBSERVED`，Operation 与执行结果保留 `UNKNOWN`。后续核验到匹配的权威提交凭据时，Runtime 补记证据并将 Operation 收敛为 `COMMITTED`，将核验结论作为后续执行与 Artifact 保存；不覆盖已结束的 ResultBlock。确需且允许在同一轮内重发时，新请求使用 `attempt_id=a2`，沿用 `execution_id=exec-1` 以及原操作标识、幂等键、指纹和接纳截止时间。若开启新一轮执行，则使用新的 `execution_id`，继续复用同一业务意图。
 
 ### 版本与增量恢复
 
@@ -150,15 +150,15 @@ Runtime 通过 Result Store 保存执行结果和追加 Artifact，同时维护�
 
 ### 记录类型与来源
 
-| 记录 | 产生者 | 取消订单响应丢失示例 |
+| 记录 | 产生者 | 部署回滚响应丢失示例（M2） |
 | --- | --- | --- |
 | `TOOL_INVOCATION` | Gateway / Runtime。 | 保存工具名、参数引用、关联执行及适用的 Operation / Attempt 引用。 |
 | `DECISION` | Agent 提议，Runtime 校验。 | 保存下一步行动选择、依据与停止或升级建议。 |
 | `OBSERVATION` | Tool Adapter / Runtime 产生或捕获工具原始返回，Runtime 自动记录。 | Gateway 等待响应超时。随后的 Sandbox 查询返回 `COMMITTED` 和提交凭据。 |
-| `EVIDENCE` | Tool Adapter 或 Runtime 为观察附加来源、时间和对象等元数据，形成可引用记录。 | 超时记录支持“截止前未收到响应”。匹配操作 ID 和参数指纹的 Sandbox 凭据支持“订单取消已提交”。 |
+| `EVIDENCE` | Tool Adapter 或 Runtime 为观察附加来源、时间和对象等元数据，形成可引用记录。 | 超时记录支持“截止前未收到响应”。匹配操作 ID 和参数指纹的 Sandbox 凭据支持“部署回滚已提交”。 |
 | `HYPOTHESIS` | Agent 提出可验证的解释。 | 请求可能已提交，响应在返回途中丢失。 |
 | `INFERENCE` | Agent 根据证据及其限制推理，附引用和不确定性。 | 权威凭据证实提交，超时说明调用方未及时收到响应，现有信息仍无法定位响应丢失的具体环节。 |
-| `CONCLUSION` | Agent 提议假设验证结果和最终结论，Runtime 校验结构、权限和引用后记录。 | 匹配的凭据支持原取消操作已提交，Agent 建议复用结果并恢复后继节点。响应丢失原因继续保留未判定。 |
+| `CONCLUSION` | Agent 提议假设验证结果和最终结论，Runtime 校验结构、权限和引用后记录。 | 匹配的凭据支持原部署回滚已提交，Agent 建议复用结果并恢复后继节点。响应丢失原因继续保留未判定。 |
 | `OTHER` | 由对应步骤产生，Runtime 记录来源和引用。 | 保存本轮调查摘要或其他可供后续步骤使用的输出。 |
 
 Runtime 将假设、推断与结论建议标记为 Agent 生成的判断，并与工具原始观察和外部证据区分。Agent 可以记录使用的 Tool 或 Skill 版本、证据、剩余信息缺口及下一步建议。外部操作的终态由 Runtime 依据 Sandbox 或相应外部系统的权威记录核验。
@@ -240,7 +240,7 @@ flowchart TD
 
 1. LLM 依据 Ledger 与 Context 判断什么值得执行。
 2. Orchestrator、Runtime 与 Gateway 在派发前校验权限、行动范围、依赖、预算和执行状态。
-3. 在 M2 写契约中，Sandbox 或实际产生副作用的权威系统在自身事务边界内重新核对业务前置条件。例如 Agent 预计订单为 OPEN，Sandbox 必须在取消事务内确认订单仍为 OPEN、版本仍匹配。先前读到的状态无法替代这次复核。
+3. 在 M2 写契约中，Sandbox 或实际产生副作用的权威系统在自身事务边界内重新核对业务前置条件。部署回滚时，Sandbox 在事务内核对当前部署 ID、目标部署资格与服务 generation。先前读到的状态无法替代这次复核。回滚提交后还须独立验证健康与消费恢复。
 
 M1 仍限只读工具，治理整合和权威写入复核待对应阶段实现。[Sandbox 接口契约](SANDBOX_CONTRACT.md)
 
@@ -255,13 +255,13 @@ M1 仍限只读工具，治理整合和权威写入复核待对应阶段实现�
 1. **登记。** Gateway 校验计划、权限和业务参数。Runtime 在同一个 PostgreSQL 事务内登记 Operation、Outbox 消息和登记事件。同一业务意图跨重规划和检查点回放沿用 `operation_id`、`idempotency_key`、`payload_hash` 与 `dispatch_deadline`。
 2. **领取与派发。** Dispatcher 从 Outbox 领取租约。在写请求前重新核验授权、计划、证据、预算、时限和租约。释放派发许可、写入新的 `attempt_id` 事件并把下一步设为对账，提交后才发 HTTP。接管过期租约时，可能已发送的操作先对账。租约约束本地写回，重复派发由 Sandbox 的幂等契约收敛。
 3. **对账。** 用原操作标识查权威记录。已提交则补记结果并验收下游。`DEFINITELY_NOT_EXECUTED` 表示原身份已封闭。仍未知时，只有原绑定仍受下游原子去重和接纳时限覆盖，才可按当前授权和预算受控重发。冲突或条件不足时继续只读取证或升级。
-4. **提交与落账。** Sandbox 先持久化身份预留，再在业务事务内原子提交订单变更与终态凭据。到期封闭与业务执行锁定同一预留行。Runtime 在自己的事务内更新操作状态、结果、证据、事件与 Outbox。两个事务间的响应丢失通过对账恢复。
+4. **提交与落账。** Sandbox 先持久化身份预留，再在业务事务内原子提交部署变更与终态凭据。到期封闭与业务执行锁定同一预留行。Runtime 在自己的事务内更新操作状态、结果、证据、事件与 Outbox。两个事务间的响应丢失通过对账恢复。
 
 表关系、租约状态、故障恢复与可配置参数见 [Schema 设计](SCHEMA_DESIGN.md)。Sandbox 接口和证据要求见 [Sandbox 接口契约](SANDBOX_CONTRACT.md)。
 
 ## 7. 人工 Task PAUSE 与 Pause Snapshot
 
-**逻辑设计已确定，控制端和快照实现待完成。** 人工 PAUSE 来自可信外部控制端，默认暂停指定 Task 的所有 Agent，不影响其他 Task。它独立于模型的 `YIELD`，也不会取消已派发的 Operation。
+**逻辑设计已确定，控制端和快照实现待完成。** 人工 PAUSE / RESUME 属于可信外部控制端的 `TaskControlCommand`。人工 PAUSE 默认暂停指定 Task 的所有 Agent，不影响其他 Task。它独立于模型的 `YIELD`，也不会取消已派发的 Operation。
 
 | 动作 | 边界及恢复 |
 | --- | --- |
@@ -280,7 +280,7 @@ Task 达到一致性边界后生成不可变 Pause Snapshot 清单，记录 Task
 | Runtime 行动工作状态 | 每个 ActionNode 唯一 ActionLedger，保存完整当前快照；LedgerRevision 追加 Diff、身份、时间与引用。 |
 | Runtime 执行与调查 | Result 直接关联 ActionNode，按 `execution_id` 归集执行与调查 Artifact。M1 用追加 Artifact 记录观察与判断；M1.3 完整预算治理待实现，M2 Attempt 与派发审计待实现。 |
 | Runtime 派发（M2，未实现） | `operations` 保存业务意图及当前已知结果，`outbox_messages` 保存可恢复的派发进度。 |
-| Sandbox（后续业务表，未实现） | `orders` 和 `operation_bindings` 保存订单、幂等绑定与权威终态。 |
+| Sandbox（未实现） | 独立 `sandbox` schema 保存服务、部署、告警、日志和消息进度。M2 的 Sandbox `operations` 保存权威绑定与终态，独立于 Runtime 派发记录。 [领域模型](SANDBOX_DESIGN.md#2-逻辑实体与数据关系) |
 
 Runtime 与 Sandbox 的目标边界是各自的 schema、数据库角色和事务；当前仅实现 runtime schema，服务角色部署仍待后续接入。Skill 继续使用仓库中的版本化定义。目标逻辑关系与旧 Migration 草案的差异见 [Schema 设计](SCHEMA_DESIGN.md)。
 
@@ -348,12 +348,12 @@ Runtime 为每次同步事务保留独立 asyncio Worker Task，用 `asyncio.shi
 
 ## 10. 工程验证与验收
 
-首条端到端链路使用取消订单场景。Fault Injector 独立记录请求是否到达、事务是否提交、响应是否丢失及故障时点。自动化验收用这些记录核对业务效果、工具调用和 Agent 结论。隐藏真值与 Agent 可访问的上下文、Runtime 接口和 Result Artifact 隔离。
+首条端到端链路使用 Consumer Deployment Regression。M1.3 验收只读诊断，M2 接入部署回滚，M3 覆盖恢复和故障注入。Fault Injector 独立记录请求是否到达、事务是否提交、响应是否丢失及故障时点。自动化验收用这些记录核对业务效果、工具调用和 Agent 结论。隐藏真值与 Agent 可访问的上下文、Runtime 接口和 Result Artifact 隔离。
 
 | 验收项 | 通过条件 |
 | --- | --- |
-| 自主调查 | M1 使用真实 LLM Agent Loop 调用至少两个只读工具，按不同工具结果选择下一步。Result Artifact 可追溯假设、证据引用和推断更新。订单链路接入后，匹配的提交凭据与暂时查无记录应得到不同处置。 |
-| 提交后响应丢失 | Agent 根据权威凭据提出复用原结果。Runtime 确认原操作提交并恢复适用后继。Sandbox 中同一操作绑定只出现一次已提交效果。 |
+| 自主调查 | M1.3 提供六类只读工具，真实 LLM 按观测结果选择下一步。Result Artifact 可追溯部署、解析错误、消费积压与投影滞后的证据及推断，诊断可提出恢复建议。 |
+| 提交后响应丢失 | Agent 根据权威凭据提出复用原结果。Runtime 确认原回滚提交，同一绑定只产生一次业务效果。再核验当前部署、健康、Offset、Lag 和 Projection 进度，满足恢复条件后方可推进后继。 |
 | 证据不足与安全边界 | 超时或 `NOT_FOUND` 后保留 `UNKNOWN`，在预算内继续取证或安全停止、升级。越权、预算耗尽或不符合幂等契约的派发在执行前被拒绝。 |
 | 历史与权限 | 可按 `execution_id` 追溯原始工具观察、来源、Agent 的假设与修订以及支撑结论的证据。越权引用被拒绝，历史保持可读。 |
 | 崩溃与重放 | Dispatcher 崩溃或恢复中断后按已记录的状态先对账，重发沿用原业务绑定并产生新的 Attempt。已核实结果和仍有效的证据可以复用。 |
@@ -362,32 +362,32 @@ Runtime 为每次同步事务保留独立 asyncio Worker Task，用 `asyncio.shi
 
 ## 11. MVP 与开发路线
 
-MVP 包含可运行的 LangGraph Agent、明确的 Agent State、至少两个只读调查工具、按工具结果动态决策、经 Runtime 读取和追加 Result Artifact、假设和推断更新、证据引用、`UNKNOWN` 处置，以及一个取消订单故障恢复场景。基本权限、预算和停止条件随首条链路验收。
+MVP 包含可运行的 LangGraph Agent、引用式 Agent State、六类只读调查工具、按证据动态决策、Ledger 与 Artifact 持久化，以及 Consumer Deployment Regression 的诊断、部署回滚和 `UNKNOWN` 安全恢复。权限、预算和停止条件随首条链路验收。
 
 | 阶段 | 交付内容 |
 | --- | --- |
 | M0 基础环境 | 已完成。FastAPI 健康端点、PostgreSQL 连通性及测试。 |
-| M1 最小 Agent 垂直切片 | 当前分支已实现 Runtime 数据库层及 M1.2 Context Service（含 Task 011.1）；M1.3 Agent Loop 与 Gateway 工具执行尚待实现。后续由项目负责人实现 LangGraph Agent State 装载，并运行 LLM Agent Loop 和 Tool Calling。通过 Gateway 注册至少两个只读工具，例如查询 Operation 状态和 Order 状态。依据结果选择下一步，工具须经 Sandbox 读取 PostgreSQL 业务数据；通过 Runtime 保存 Artifact，并以 OCC 更新 Ledger。提供 Task、Ledger、结果和证据查询 API。 |
-| M2 订单 Sandbox 和可靠执行 | 在 M1 只读业务查询基础上实现订单写操作、Operation、Attempt、Gateway 写派发、Outbox 和幂等执行。 |
-| M3 故障恢复 | 在同一 Agent Loop 内验收 `UNKNOWN` 权威对账、Checkpoint 续跑、崩溃接管与受约束恢复。 |
-| M4 故障注入和工程验证 | 自动化、并发与故障恢复测试，记录恢复成功率、重复副作用、工具调用次数和耗时。 |
-| M5 可选扩展 | Bug Investigation & Repair Skill 和其他领域适配器。 |
+| M1.2 基线 | Runtime 数据库和进程内 Context Service（含 Task 011.1）已实现。 |
+| M1.3 — Agent Decision Loop & Read-only Diagnosis | 真实 LLM 经 Gateway 使用六类 Sandbox HTTP 只读工具，按观测选择下一步，经 Runtime 保存 Artifact 并以 OCC 更新 Ledger，形成诊断与恢复建议。待实现。 |
+| M2 — Reliable Operations | 实现 `ROLLBACK_DEPLOYMENT`、Operation、Attempt、Outbox、幂等派发、事务内前置条件复核和权威对账。待实现。 |
+| M3 — Recovery & Fault Injection | 在同一 Agent Loop 内实现 Checkpoint 续跑、崩溃接管、故障注入和恢复评估。待实现。 |
+| 后续扩展 | 真实 Kafka 适配、更多基础设施服务及运维操作、多 Agent 协作。 |
 
-M1 的只读调查闭环先于订单写入。复杂 DAG 失效传播、多 Agent 协作、通用 Runtime 扩展、复杂证据有效性引擎及多领域适配列为后续能力。Bug 调查与修复是第二个实践场景，后续通过独立代码工作区、Git 和测试工具适配，沿用核心 Agent 的决策架构。
+M1.3 的只读调查闭环先于运维写入。复杂 DAG 失效传播、复杂证据有效性引擎及额外领域适配留待后续。
 
 ## 12. 实现风险与待确认项
 
-- **Sandbox 契约**。接纳时限、保留期与实验重置策略已有暂定方案。仍需确认取消订单前提、到期预留的封闭触发方式及权限作用域的实现。 [Sandbox 接口契约](SANDBOX_CONTRACT.md)
+- **Sandbox 契约**。接纳时限、保留期与实验重置策略已有暂定方案。仍需确认回滚资格策略、到期预留的封闭触发方式及权限作用域的实现。 [Sandbox 接口契约](SANDBOX_CONTRACT.md)
 - **证据有效性**。需确认各类证据的权威来源、读取一致性和时效规则。过宽的有效区间会复用过时观察，过窄会增加调查调用。
 - **跨边界故障**。下游提交与本地记录之间的窗口必须覆盖测试。检查点回放、并发执行者和迟到响应都可能暴露状态不一致。
-- **权限与预算**。需确认自动恢复允许的动作、风险阈值、人工角色和预算。建议先在可控的模拟订单范围内定标。
+- **权限与预算**。需确认自动恢复允许的动作、风险阈值、人工角色和预算。建议先在可控的模拟基础设施范围内定标。
 - **验收范围**。按故障窗口明确预期业务终态、允许保留 `UNKNOWN` 的条件和预算上限。
 
 ### M1 可独立验收的小任务
 
 1. **持久化基础**：评审正式 Schema 和 Migration，落地 Task / PlanVersion / ActionNode、唯一 Ledger、Revision、ResultBlock / Artifact；验证初始化、归属与历史查询。
 2. **Runtime 接口**：实现 Ledger OCC、单行动有效写入者、执行开始 / 让出 / 接管及快照更新；验证冲突全拒绝、历史追加和两种恢复的 execution_id 规则。
-3. **只读业务工具**：Sandbox 提供至少两个真实查询（Operation、Order 或 Order Events），读取 PostgreSQL 持久数据；Gateway 校验契约、权限、超时、预算并拒绝 SIDE_EFFECT，保存返回和异常。测试数据可预置，但 Agent 不硬编码查询结果。
+3. **只读业务工具**：Sandbox 提供六类真实只读查询（告警、健康、日志、部署、消费指标、依赖），读取 PostgreSQL 持久数据；Gateway 校验契约、权限、超时、预算并拒绝 SIDE_EFFECT，保存返回和异常。测试数据可预置，但 Agent 不硬编码查询结果。
 4. **真实 Agent 闭环**：从 Task 创建行动和 Ledger；LLM 自主选择工具、读取 Artifact、更新 Ledger 并决定继续或结束，支持真实 Provider。单元测试可用 Fake LLM，实际验收必须展示真实模型的动态决策。
 5. **查询与可观测验收**：Revision / Diff 对齐、结构化日志、异常处理、API 查询，以及数据库集成测试、只读端到端测试和运行说明。Checkpoint 持久化与崩溃续跑留在 M3 验收。配置用环境变量，输入输出用 Pydantic 验证。
 

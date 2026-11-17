@@ -1,6 +1,6 @@
 # PostgreSQL Schema 设计 v0.1
 
-**Task 009 实现基线。** Runtime 使用 PostgreSQL 17、SQLAlchemy 2.x、psycopg 3 和 Alembic。八张业务表位于 `runtime` schema；Alembic 自有版本表不属于业务实体。LangGraph Checkpoint 使用独立 Backend，本次未实现。Operation、Outbox、Sandbox 写入留在 M2。
+**Task 009 实现基线。** Runtime 使用 PostgreSQL 17、SQLAlchemy 2.x、psycopg 3 和 Alembic。八张业务表位于 `runtime` schema；Alembic 自有版本表不属于业务实体。LangGraph Checkpoint 使用独立 Backend，本次未实现。Runtime 的 Operation、Outbox 和 Sandbox 运维写入留在 M2。
 
 正式迁移：[0001_runtime.py](../migrations/versions/0001_runtime.py) 与固定 [SQL 快照](../migrations/versions/0001_runtime.sql)。[旧稿](../migrations/archive/0001_initial_schema.sql.txt)只作历史参考，未被迁移加载。DRAFT 依赖删除通过[前向迁移](../migrations/versions/0002_draft_dependency_delete.py)启用。
 
@@ -84,6 +84,10 @@ Runtime 当前按 Task.requested_by 实施最小访问隔离；actor_id 与 prod
 Checkpoint Backend、真实 LLM、工具 HTTP 查询、完整权限预算策略、Task API、M2 Operation / Outbox 均未实现。启动和接管响应丢失的处理见[故障模型](FAILURE_MODEL.md#m1-租约响应丢失)。崩溃后恢复编排仍需后续 Checkpoint 集成。表结构已支持数据库层执行接管，不代表 Agent 恢复闭环已经完成。
 
 Task Pause Snapshot 只定义不可变清单和引用，目前无 PauseSnapshot 表或 Checkpoint 数据库。跨 Agent 一致性、快照保存与 Event Cursor 的物理实现待评审。外部变化通知同样只定义逻辑契约。详见[架构文档](ARCHITECTURE.md#7-人工-task-pause-与-pause-snapshot)。
+
+### Sandbox 数据边界
+
+Exchange Infrastructure Sandbox 的业务数据使用独立的 `sandbox` schema、访问角色和事务。开发环境可共用 PostgreSQL 17 实例。Runtime 保存意图、派发与观察，Sandbox 持有外部环境状态及 M2 操作绑定和权威凭据。两个域可以分别有 `operations`，两域通过 HTTP 契约对账，禁止跨域外键、共享 ORM、读取对方表和联合事务。Runtime 八表与既有 Migration 不变。Sandbox 的逻辑实体和物理布局待后续实现评审。 [Sandbox 设计](SANDBOX_DESIGN.md)
 
 ## 7. Task 009 实测记录
 
