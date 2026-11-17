@@ -62,7 +62,10 @@ class DynamicFreshnessPolicy:
             if (
                 requirement in (requested, self.minimum_requirement)
                 or (
-                    self.high_risk_write and requirement is FreshnessRequirement.CURRENT
+                    self.high_risk_write
+                    and requirement is FreshnessRequirement.CURRENT
+                    and request.need_type
+                    in (NeedType.ACTION_STATUS, NeedType.CURRENT_LEDGER)
                 )
             )
         ) or (requested,)
@@ -70,16 +73,14 @@ class DynamicFreshnessPolicy:
         recent = FreshnessRequirement.RECENT in required
         window = self._recent_window(request.need_type) if recent else None
 
-        def assessment(
-            state: FreshnessStatus,
-            reason: str,
-            data_as_of: datetime | None = None,
-        ) -> FreshnessAssessment:
+        source_time = _source_time(content, observed_at)
+
+        def assessment(state: FreshnessStatus, reason: str) -> FreshnessAssessment:
             return FreshnessAssessment(
                 effective_requirements=required,
                 status=state,
                 reason=reason,
-                data_as_of=data_as_of,
+                data_as_of=source_time,
                 recent_window_seconds=window.total_seconds() if window else None,
                 requires_execution_time_verification=self.high_risk_write,
             )
@@ -93,33 +94,23 @@ class DynamicFreshnessPolicy:
         ):
             return assessment(FreshnessStatus.STALE, "minimum_revision_unmet")
         if recent:
-            source_time = _source_time(content, observed_at)
             if window is None or source_time is None:
                 return assessment(FreshnessStatus.UNVERIFIED, "source_time_unverified")
             if observed_at - source_time > window:
-                return assessment(
-                    FreshnessStatus.STALE, "outside_recent_window", source_time
-                )
-        else:
-            source_time = None
+                return assessment(FreshnessStatus.STALE, "outside_recent_window")
         if current and not isinstance(content, (ActionStatusView, ActionLedger)):
             return assessment(
-                FreshnessStatus.UNVERIFIED, "no_live_authoritative_source", source_time
+                FreshnessStatus.UNVERIFIED, "no_live_authoritative_source"
             )
         if status is ContextStatus.INCOMPLETE and (current or recent):
-            return assessment(
-                FreshnessStatus.UNVERIFIED, "incomplete_read", source_time
-            )
+            return assessment(FreshnessStatus.UNVERIFIED, "incomplete_read")
         if current:
             return assessment(
                 FreshnessStatus.SATISFIED,
                 "authoritative_runtime_read",
-                source_time or observed_at,
             )
         if recent:
-            return assessment(
-                FreshnessStatus.SATISFIED, "within_recent_window", source_time
-            )
+            return assessment(FreshnessStatus.SATISFIED, "within_recent_window")
         if requested is FreshnessRequirement.HISTORICAL:
             return assessment(FreshnessStatus.SATISFIED, "historical_record")
         return assessment(FreshnessStatus.SATISFIED, "available_record")

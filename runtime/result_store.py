@@ -147,6 +147,14 @@ class ReferenceError(Exception):
     """引用不存在或跨任务。"""
 
 
+class LedgerMissingError(Exception):
+    """An existing action has no required Ledger row."""
+
+
+class WorkerCleanupTimeout(Exception):
+    """A cancelled wait ended before its database Worker could be joined."""
+
+
 class ActionContext(Record):
     action: ActionNode
     ledger: ActionLedger
@@ -194,6 +202,7 @@ class ResultStore(Protocol):
         plan_version_id: UUID,
         action_node_id: UUID,
         execution_id: UUID | None = None,
+        limit: int | None = None,
     ) -> list[ResultBlock]: ...
     async def list_artifacts(
         self,

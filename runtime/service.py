@@ -5,6 +5,7 @@ actor_id 是应用认证后注入的可信身份，不能从模型输出或请�
 """
 
 import asyncio
+import math
 from collections.abc import Callable
 from datetime import datetime, timedelta
 from typing import Literal, TypeVar
@@ -42,11 +43,13 @@ from runtime.result_store import (
     Completion,
     IdempotencyConflict,
     InvalidTransition,
+    LedgerMissingError,
     LedgerRevision,
     LedgerRevisionConflict,
     LedgerUpdate,
     ReferenceError,
     ResultBlock,
+    WorkerCleanupTimeout,
     WriterLease,
 )
 
@@ -61,9 +64,17 @@ class PostgresRuntime:
         actor_id: str,
         lease_seconds: int = 30,
         producer_kind: Literal["AGENT", "TOOL", "RUNTIME", "EXTERNAL_SYSTEM"] = "AGENT",
+        worker_cleanup_timeout_seconds: float = 5,
     ) -> None:
         if not actor_id or lease_seconds <= 0:
             raise ValueError("actor_id and positive lease_seconds required")
+        if (
+            not math.isfinite(worker_cleanup_timeout_seconds)
+            or worker_cleanup_timeout_seconds <= 0
+        ):
+            raise ValueError("worker cleanup timeout must be positive and finite")
+        self._worker_cleanup_timeout = worker_cleanup_timeout_seconds
+        self._workers: set[asyncio.Task[object]] = set()
         self.sessions = sessions
         self.actor_id = actor_id
         self.lease_seconds = lease_seconds
@@ -74,7 +85,37 @@ class PostgresRuntime:
             with self.sessions.begin() as session:
                 return operation(session)
 
-        return await asyncio.to_thread(transaction)
+        worker = asyncio.create_task(asyncio.to_thread(transaction))
+        self._workers.add(worker)
+        worker.add_done_callback(self._worker_finished)
+        try:
+            return await asyncio.shield(worker)
+        except asyncio.CancelledError as cancelled:
+            # Worker completion means the transaction context has already exited.
+            # A second cancellation must not detach the join or extend the deadline.
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + self._worker_cleanup_timeout
+            while not worker.done():
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    raise WorkerCleanupTimeout(
+                        "database_worker_cleanup_unconfirmed"
+                    ) from None
+                try:
+                    await asyncio.wait({worker}, timeout=remaining)
+                except asyncio.CancelledError:
+                    continue
+            # Keep external cancellation semantics. If a timeout converts this
+            # cancellation, its caller can still classify the Worker's error.
+            if not worker.cancelled() and (failure := worker.exception()) is not None:
+                raise cancelled from failure
+            raise
+
+    def _worker_finished(self, worker: asyncio.Task[object]) -> None:
+        self._workers.discard(worker)
+        # Retrieve exceptions even when a timed-out caller could not join.
+        if not worker.cancelled():
+            worker.exception()
 
     def _task(self, session: Session, task_id: UUID, *, lock: bool = False) -> TaskRow:
         task = TaskRepository(session).get(task_id, lock=lock)
@@ -609,9 +650,11 @@ class PostgresRuntime:
             action = self._action(session, action_node_id, task_id, lock=False)
             if action.plan_version_id != plan_version_id:
                 raise ReferenceError("plan mismatch")
-            return ActionLedger.model_validate(
-                LedgerRepository(session).get(action_node_id)
-            )
+            try:
+                row = LedgerRepository(session).get(action_node_id)
+            except NoResultFound:
+                raise LedgerMissingError("ledger_missing") from None
+            return ActionLedger.model_validate(row)
 
         return await self._run(work)
 
@@ -622,6 +665,7 @@ class PostgresRuntime:
         plan_version_id: UUID,
         action_node_id: UUID,
         execution_id: UUID | None = None,
+        limit: int | None = None,
     ) -> list[ResultBlock]:
         def work(session: Session) -> list[ResultBlock]:
             action = self._action(session, action_node_id, task_id, lock=False)
@@ -630,7 +674,7 @@ class PostgresRuntime:
             return [
                 ResultBlock.model_validate(row)
                 for row in ResultRepository(session).for_action(
-                    action_node_id, execution_id
+                    action_node_id, execution_id, limit=limit
                 )
             ]
 

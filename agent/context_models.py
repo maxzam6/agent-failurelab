@@ -172,6 +172,10 @@ class ContextReferenceError(ContextError):
     code = "CONTEXT_REFERENCE_INVALID"
 
 
+class ContextDataIntegrityError(ContextError):
+    code = "CONTEXT_DATA_INTEGRITY"
+
+
 class ContextUnavailableError(ContextError):
     code = "CONTEXT_UNAVAILABLE"
 

@@ -17,6 +17,7 @@ from agent.context_models import (
     ActionStatusView,
     ContextBundle,
     ContextContent,
+    ContextDataIntegrityError,
     ContextItem,
     ContextPermissionError,
     ContextReferenceError,
@@ -31,8 +32,8 @@ from agent.context_models import (
     validate_request,
 )
 from agent.freshness import DynamicFreshnessPolicy
+from runtime.result_store import LedgerMissingError, ResultStore, WorkerCleanupTimeout
 from runtime.result_store import ReferenceError as RuntimeReferenceError
-from runtime.result_store import ResultStore
 
 _TRANSIENT_SQLSTATES = {
     "08000",
@@ -44,6 +45,8 @@ _TRANSIENT_SQLSTATES = {
     "57P01",
     "57P02",
     "57P03",
+    "55P03",  # PostgreSQL lock timeout
+    "57014",  # PostgreSQL query cancellation, including statement timeout
 }
 
 
@@ -105,6 +108,8 @@ class ContextService:
         self,
         scope: ContextScope,
         request: ContextRequest | list[ContextRequest] | tuple[ContextRequest, ...],
+        *,
+        freshness_policy: DynamicFreshnessPolicy | None = None,
     ) -> ContextBundle:
         if not isinstance(scope, ContextScope):
             raise ContextReferenceError("invalid_scope")
@@ -134,16 +139,46 @@ class ContextService:
         ):
             raise ContextReferenceError("execution_outside_scope")
 
+        policy = (
+            freshness_policy if freshness_policy is not None else self._freshness_policy
+        )
         for attempt in range(1, self._retry.max_retries + 2):
             try:
                 async with asyncio.timeout(self._retry.attempt_timeout_seconds):
-                    return await self._read(scope, needs)
-            except PermissionError:
-                raise ContextPermissionError("scope_denied") from None
-            except (RuntimeReferenceError, NoResultFound):
-                raise ContextReferenceError("scope_or_reference_unavailable") from None
-            except (SQLAlchemyError, ConnectionError, TimeoutError) as exc:
-                if not _is_transient(exc):
+                    return await self._read(scope, needs, policy)
+            except (
+                LedgerMissingError,
+                WorkerCleanupTimeout,
+                PermissionError,
+                RuntimeReferenceError,
+                NoResultFound,
+                SQLAlchemyError,
+                ConnectionError,
+                TimeoutError,
+            ) as exc:
+                failure: BaseException = exc
+                # asyncio.timeout chains the cancellation that initiated cleanup.
+                # A definite failure reported during cleanup takes precedence.
+                cancellation = exc.__cause__
+                if (
+                    isinstance(exc, TimeoutError)
+                    and isinstance(cancellation, asyncio.CancelledError)
+                    and cancellation.__cause__ is not None
+                ):
+                    failure = cancellation.__cause__
+                if isinstance(failure, LedgerMissingError):
+                    raise ContextDataIntegrityError("ledger_missing") from None
+                if isinstance(failure, WorkerCleanupTimeout):
+                    raise ContextUnavailableError(
+                        reason="database_worker_cleanup_unconfirmed", attempts=attempt
+                    ) from None
+                if isinstance(failure, PermissionError):
+                    raise ContextPermissionError("scope_denied") from None
+                if isinstance(failure, (RuntimeReferenceError, NoResultFound)):
+                    raise ContextReferenceError(
+                        "scope_or_reference_unavailable"
+                    ) from None
+                if not _is_transient(failure):
                     raise ContextUnavailableError(
                         reason="read_failed", attempts=attempt
                     ) from None
@@ -159,7 +194,10 @@ class ContextService:
         raise AssertionError("retry loop must return or raise")
 
     async def _read(
-        self, scope: ContextScope, needs: tuple[ContextRequest, ...]
+        self,
+        scope: ContextScope,
+        needs: tuple[ContextRequest, ...],
+        policy: DynamicFreshnessPolicy,
     ) -> ContextBundle:
         task, plan, node = scope.task_id, scope.plan_version_id, scope.action_node_id
         action = await self._store.get_action_node(
@@ -198,24 +236,18 @@ class ContextService:
                     snapshot_updated_at=action.snapshot_updated_at,
                 )
             elif need.need_type == NeedType.CURRENT_LEDGER:
-                try:
-                    ledger = await self._store.read_ledger(
-                        task_id=task, plan_version_id=plan, action_node_id=node
-                    )
-                except NoResultFound:
-                    status = ContextStatus.NOT_FOUND
-                    source_refs = ()
-                    value = None
-                else:
-                    if ledger.action_node_id != node:
-                        raise ContextReferenceError("scope_or_reference_unavailable")
-                    revision = ledger.revision
-                    value = ledger
-                    if (
-                        need.min_ledger_revision is not None
-                        and revision < need.min_ledger_revision
-                    ):
-                        status = ContextStatus.INCOMPLETE
+                ledger = await self._store.read_ledger(
+                    task_id=task, plan_version_id=plan, action_node_id=node
+                )
+                if ledger.action_node_id != node:
+                    raise ContextReferenceError("scope_or_reference_unavailable")
+                revision = ledger.revision
+                value = ledger
+                if (
+                    need.min_ledger_revision is not None
+                    and revision < need.min_ledger_revision
+                ):
+                    status = ContextStatus.INCOMPLETE
             elif need.need_type == NeedType.EXECUTION_HISTORY:
                 execution = scope.execution_id or need.execution_id
                 history = await self._store.list_result_blocks(
@@ -223,6 +255,7 @@ class ContextService:
                     plan_version_id=plan,
                     action_node_id=node,
                     execution_id=execution,
+                    limit=MAX_REFS + 1,
                 )
                 if any(
                     row.action_node_id != node
@@ -271,7 +304,7 @@ class ContextService:
                     observed_at=observed_at,
                     revision=revision,
                     freshness_requirement=need.freshness_requirement,
-                    freshness_assessment=self._freshness_policy.assess(
+                    freshness_assessment=policy.assess(
                         need,
                         status=status,
                         content=value,

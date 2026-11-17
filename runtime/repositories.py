@@ -75,12 +75,23 @@ class ResultRepository:
         ).one()
 
     def for_action(
-        self, action_id: UUID, execution_id: UUID | None = None
+        self,
+        action_id: UUID,
+        execution_id: UUID | None = None,
+        *,
+        limit: int | None = None,
     ) -> Sequence[ResultRow]:
         query = select(ResultRow).where(ResultRow.action_node_id == action_id)
         if execution_id is not None:
             query = query.where(ResultRow.execution_id == execution_id)
-        return self.session.scalars(query.order_by(ResultRow.execution_no)).all()
+        if limit is None:
+            return self.session.scalars(query.order_by(ResultRow.execution_no)).all()
+        if type(limit) is not int or limit < 1:
+            raise ValueError("limit must be a positive integer")
+        rows = self.session.scalars(
+            query.order_by(ResultRow.execution_no.desc()).limit(limit)
+        ).all()
+        return rows[::-1]
 
 
 class ArtifactRepository:

@@ -11,6 +11,7 @@ from sqlalchemy.exc import NoResultFound, OperationalError, ProgrammingError
 
 from agent.context_models import (
     ActionStatusView,
+    ContextDataIntegrityError,
     ContextPermissionError,
     ContextReferenceError,
     ContextRequest,
@@ -30,6 +31,7 @@ from runtime.result_store import (
     ActionLedger,
     ActionNode,
     Artifact,
+    LedgerMissingError,
     ResultBlock,
     ResultStore,
 )
@@ -544,7 +546,8 @@ async def test_current_uses_authoritative_read_even_if_snapshot_unchanged(
         )
     ).items
     assert item.freshness_assessment.status is FreshnessStatus.SATISFIED
-    assert item.freshness_assessment.data_as_of == item.observed_at == NOW
+    assert item.observed_at == NOW
+    assert item.freshness_assessment.data_as_of == NOW - timedelta(days=400)
 
 
 async def test_history_does_not_expire_and_remains_available_when_stale(
@@ -653,3 +656,88 @@ async def test_high_risk_still_requires_execution_time_check_after_current_read(
         FreshnessRequirement.CURRENT,
     )
     assert item.freshness_assessment.requires_execution_time_verification
+
+
+async def test_missing_ledger_is_integrity_error_without_retry(
+    scope: ContextScope, store: AsyncMock
+) -> None:
+    store.read_ledger.side_effect = LedgerMissingError("private diagnostics")
+    sleep = AsyncMock()
+    with pytest.raises(ContextDataIntegrityError) as caught:
+        await ContextService(store, sleep=sleep).build_context(
+            scope, need(NeedType.CURRENT_LEDGER)
+        )
+    assert caught.value.code == "CONTEXT_DATA_INTEGRITY"
+    assert caught.value.reason == "ledger_missing"
+    assert "private diagnostics" not in str(caught.value)
+    store.read_ledger.assert_awaited_once()
+    sleep.assert_not_awaited()
+
+
+@pytest.mark.parametrize("need_type", list(NeedType))
+async def test_high_risk_policy_is_per_call_and_preserves_historical_evidence(
+    scope: ContextScope, store: AsyncMock, need_type: NeedType
+) -> None:
+    recorded = block(scope, uuid4())
+    artifact = Artifact(
+        artifact_id=uuid4(),
+        execution_id=recorded.execution_id,
+        artifact_type="EVIDENCE",
+        source="record",
+        producer_id="test",
+        producer_kind="RUNTIME",
+        created_at=NOW,
+        content={},
+        references=[],
+    )
+    store.list_result_blocks.return_value = [recorded]
+    store.list_artifacts.return_value = [artifact]
+    service = ContextService(store, clock=lambda: NOW)
+    request = ContextRequest(
+        need_type=need_type,
+        purpose="Compare evidence",
+        freshness_requirement=FreshnessRequirement.HISTORICAL,
+        artifact_refs=(artifact.artifact_id,)
+        if need_type is NeedType.ARTIFACTS
+        else (),
+    )
+    first = (
+        (
+            await service.build_context(
+                scope,
+                request,
+                freshness_policy=DynamicFreshnessPolicy(high_risk_write=True),
+            )
+        )
+        .items[0]
+        .freshness_assessment
+    )
+    second = (await service.build_context(scope, request)).items[0].freshness_assessment
+    mutable = need_type in (NeedType.ACTION_STATUS, NeedType.CURRENT_LEDGER)
+    assert first.effective_requirements == (
+        FreshnessRequirement.CURRENT if mutable else FreshnessRequirement.HISTORICAL,
+    )
+    assert first.status is FreshnessStatus.SATISFIED
+    assert first.requires_execution_time_verification
+    assert second.effective_requirements == (FreshnessRequirement.HISTORICAL,)
+    assert not second.requires_execution_time_verification
+    assert first.data_as_of == (None if need_type is NeedType.ARTIFACTS else NOW)
+
+
+async def test_current_read_does_not_invent_missing_source_time(
+    scope: ContextScope, store: AsyncMock
+) -> None:
+    store.get_action_node.return_value.snapshot_updated_at = None
+    (item,) = (
+        await ContextService(store, clock=lambda: NOW).build_context(
+            scope,
+            ContextRequest(
+                need_type=NeedType.ACTION_STATUS,
+                purpose="Current",
+                freshness_requirement=FreshnessRequirement.CURRENT,
+            ),
+        )
+    ).items
+    assert item.freshness_assessment.status is FreshnessStatus.SATISFIED
+    assert item.observed_at == NOW
+    assert item.freshness_assessment.data_as_of is None

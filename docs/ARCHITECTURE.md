@@ -247,19 +247,23 @@ Context Service 先校验范围和需求，由 Runtime 确认 Task 所有权、P
 | 需求 | 读取内容 |
 | --- | --- |
 | ACTION_STATUS | 行动状态快照与其更新时间。 |
-| CURRENT_LEDGER | 当前 Ledger 与 revision，可指定最小 revision。 |
-| EXECUTION_HISTORY | 当前行动的执行历史，最多返回最近 50 条；Scope 指定执行时只读取该轮。 |
+| CURRENT_LEDGER | 当前 Ledger 与 revision，可指定最小 revision。新建空 Ledger 返回 FOUND、revision=0、items=[]。已存在行动的 Ledger 行缺失返回 CONTEXT_DATA_INTEGRITY（ledger_missing），立即失败。 |
+| EXECUTION_HISTORY | 当前行动的执行历史。PostgreSQL 按执行序号倒序取最多 51 条；Context Service 以多出的一条判定 INCOMPLETE，仅按原顺序返回最近 50 条。Scope 指定执行时只读该轮。 |
 | ARTIFACTS | 最多 50 个去重 UUID，按授权行动及指定执行过滤。 |
 
 `ContextBundle` 记录 Scope、生成时间和每项 `ContextItem`。每项分别记录状态、内容、来源引用、观察时间与适用的 revision。FOUND 表示找到，NOT_FOUND 表示授权读取无匹配项，INCOMPLETE 表示只得到部分引用、历史被截断或 Ledger revision 未达到要求。授权范围外的 Artifact ID 与不存在的 ID 同样不会出现在结果中。明确与执行 Scope 冲突的请求直接拒绝。各读取事务有独立时间与来源，Bundle 不保证跨项原子快照。服务只读 Runtime，不写入业务记录，不持久化 Bundle，不调用 Gateway 或 LLM，当前没有缓存或独立 HTTP 服务。
 
 - **请求校验**由编排层在调用前执行。单次 `validate_request()` 返回结构化 `REQUEST_INVALID` 反馈，包含字段、规则和剩余修正次数。初次加两次修正最多生成三次。第三次仍无效则终止该请求，不执行查询；重组调查需求和任务级预算留到 M1.3。
-- **读取重试**由 Context Service 独占。连接中断、选定的临时 PostgreSQL SQLSTATE（如序列化失败和死锁）及读取超时可重试，默认一次加两次重试，指数退避并带抖动，默认每次完整查询时限 10 秒。可配置时限与退避以及 0 至 2 次重试。每次重新执行全部读取，丢弃失败尝试的部分观察。数据库连接或事务错误只有能明确识别为暂时故障时才重试。
-- **拒绝与耗尽**：权限和引用错误分别返回稳定错误代码，不重试。成功查无记录也不重试。不可恢复的数据库错误立即返回 `CONTEXT_UNAVAILABLE`，临时故障耗尽同样返回此错误。错误提供安全的原因分类和适用的尝试次数，不返回 SQL、凭据或空 Bundle。编排层据此停止依赖该上下文的步骤。当前等待时限约束调用方，等待超时后底层同步只读查询仍可能完成。
+- **读取重试**由 Context Service 独占。连接中断及选定的临时 PostgreSQL SQLSTATE（如序列化失败、死锁、锁超时和语句取消）可重试。应用读取超时需确认 Worker 已完成后才可重试。默认一次加两次重试，指数退避并带抖动，默认每次完整查询时限 10 秒。可配置时限与退避以及 0 至 2 次重试。每次重新执行全部读取，丢弃失败尝试的部分观察。数据库连接或事务错误只有能明确识别为暂时故障时才重试。
+- **拒绝与耗尽**：权限和引用错误分别返回稳定错误代码，不重试。成功查无记录也不重试。不可恢复的数据库错误立即返回 `CONTEXT_UNAVAILABLE`，临时故障耗尽同样返回此错误。错误提供安全的原因分类和适用的尝试次数，不返回 SQL、凭据或空 Bundle。编排层据此停止依赖该上下文的步骤。
+
+Runtime 为每次同步事务保留独立 asyncio Worker Task，用 `asyncio.shield()` 保护其生命周期。应用到达尝试时限或调用方取消时，Runtime 等待原 Worker 退出 Session／事务上下文并归还或弃用连接。清理后，应用超时可按策略重试整组读取，外部取消继续传播。清理期间收到的确定性故障按原类型处理。等待超过清理宽限期（默认 5 秒）时，返回 `CONTEXT_UNAVAILABLE`（`database_worker_cleanup_unconfirmed`），本次请求结束，Worker 保持登记直至实际完成。Python 无法强制终止同步线程，丧失连接等极端故障仍可能延迟资源释放。
+
+生产连接工厂默认设 PostgreSQL statement_timeout 3 秒、lock_timeout 1 秒、psycopg 连接超时 3 秒、SQLAlchemy 连接池等待超时 3 秒。这些单项上限配合默认 10 秒的尝试时限和 5 秒清理宽限。调整自定义时限时应留出数据库失败与连接清理的时间。没有启用 transaction_timeout，也没有把多项读取改为同一个事务。
 
 #### Dynamic Freshness Policy
 
-`ContextRequest.freshness_requirement` 表达模型对信息时效的需求。模型可选择四个枚举值，不能提交 TTL、时间窗口、风险级别或最低要求。可信 Python 调用层为 Context Service 配置 `DynamicFreshnessPolicy`，按数据类型与可信来源评估。操作策略可增加 CURRENT 或 RECENT 约束。请求与策略分别需要 CURRENT 和 RECENT 时，两项都须满足。
+`ContextRequest.freshness_requirement` 表达模型对信息时效的需求。模型可选择四个枚举值，不能提交 TTL、时间窗口、风险级别或最低要求。可信 Python 调用层可在 `build_context(..., freshness_policy=...)` 为该行动传入 `DynamicFreshnessPolicy`，或使用服务构造时的默认策略。策略按数据类型与可信来源评估。操作策略可增加 CURRENT 或 RECENT 约束。请求与策略分别需要 CURRENT 和 RECENT 时，两项都须满足。
 
 | 需求 | M1 评估依据 |
 | --- | --- |
@@ -268,9 +272,9 @@ Context Service 先校验范围和需求，由 Runtime 确认 Task 所有权、P
 | HISTORICAL | 数据可用于相应历史语境，时间经过本身不会使记录失效。 |
 | LATEST_AVAILABLE | 默认返回当前可获取的记录或指定引用，不承诺时间窗口或外部现状。 |
 
-`ContextItem` 分别记录原请求和 `FreshnessAssessment`，后者含实际要求、状态、原因、适用的时间依据与窗口、是否需要执行时复核。查询状态与新鲜度独立，找到的记录仍可能为 STALE（窗口或最低 revision 不满足）或 UNVERIFIED（来源、时间或完整性不足），其内容与来源仍保留。SATISFIED 仅表示满足该次时效要求。各记录按其自身观察时间评估，不构成跨项原子快照。
+`ContextItem` 分别记录原请求和 `FreshnessAssessment`，后者含实际要求、状态、原因、适用的时间依据与窗口、是否需要执行时复核。查询状态与新鲜度独立，找到的记录仍可能为 STALE（窗口或最低 revision 不满足）或 UNVERIFIED（来源、时间或完整性不足），其内容与来源仍保留。SATISFIED 仅表示满足该次时效要求。`observed_at` 是 Context Service 观察记录的时间，`data_as_of` 是记录可证明的来源时间。行动快照用更新时间，Ledger 用更新时间，执行记录用完成或开始时间，Artifact 缺少可信来源时间时为空。CURRENT 成功也保留原来源时间，且仅确认 Runtime 内部权威记录。各项不构成跨项原子快照。
 
-可信调用层将高风险写操作标记为 `high_risk_write` 后，策略增加 CURRENT 要求并始终标记必须执行时复核。实际执行方须在产生副作用的权威系统重新验证前置条件，不能以 ContextBundle、历史记录或时效评估替代。M1 仅实现只读评估和复核标记，写操作执行层留待后续阶段。策略不使用统一 TTL、缓存或规则引擎。
+可信调用层将高风险写操作标记为 `high_risk_write` 后，策略只为行动状态和 Ledger 增加 CURRENT 要求。历史执行记录和 Artifact 按显式要求评估，且所有结果均标记必须执行时复核。实际执行方须在产生副作用的权威系统重新验证前置条件，不能以 ContextBundle、历史记录或时效评估替代。M1 仅实现只读评估和复核标记，写操作执行层留待后续阶段。策略不使用统一 TTL、缓存或规则引擎。
 
 ### Checkpoint 与两类恢复
 
