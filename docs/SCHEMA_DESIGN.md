@@ -69,7 +69,7 @@ ActionNode 快照是有意保留的物化投影；权威执行历史在 ResultBl
 
 ## 5. OCC、Diff 与幂等结果
 
-expected_revision 是严格非负整数。成功只增加一次。Runtime 按稳定 item_id 计算结构 Diff（added、removed、changed 的 before/after、order），不推断语义合并；Agent 仍负责候选完整 items。冲突后重读、重新决策。
+expected_revision 是严格非负整数。成功只增加一次。Runtime 按稳定 item_id 计算结构 Diff（added、removed、changed 的 before/after、order），不推断语义合并；当前 Runtime 接口接受候选完整 items。M1.3 的 LLM 提案将采用 Patch / Diff，再由可信编排层基于已核验 revision 构造候选 items。编排适配待实现，冲突后由 Agent 重读并重新决策。
 
 update_id 在 Runtime 全局唯一。请求凭据包含行动、执行、expected_revision、完整 items 和额外引用，不含可续租／替换的 token。相同 update_id、相同内容且同一可信修改者，返回原成功 revision、items、updated_at，即使之后 Ledger 已继续推进。不同内容拒绝；请求成功但响应丢失不会再应用 Diff。成功凭据的只读确认可在原租约过期后返回，但不会恢复旧执行者写入权。未成功的请求重试仍须当前有效租约。
 
@@ -83,7 +83,8 @@ Runtime 当前按 Task.requested_by 实施最小访问隔离；actor_id 与 prod
 
 Checkpoint Backend、真实 LLM、工具 HTTP 查询、完整权限预算策略、Task API、M2 Operation / Outbox 均未实现。启动和接管响应丢失的处理见[故障模型](FAILURE_MODEL.md#m1-租约响应丢失)。崩溃后恢复编排仍需后续 Checkpoint 集成。表结构已支持数据库层执行接管，不代表 Agent 恢复闭环已经完成。
 
+Task Pause Snapshot 只定义不可变清单和引用，目前无 PauseSnapshot 表或 Checkpoint 数据库。跨 Agent 一致性、快照保存与 Event Cursor 的物理实现待评审。外部变化通知同样只定义逻辑契约。详见[架构文档](ARCHITECTURE.md#7-人工-task-pause-与-pause-snapshot)。
 
-## 7. 本次实测记录
+## 7. Task 009 实测记录
 
 在独立容器 PostgreSQL 17.11 上运行完整测试，41 passed，无跳过、无失败。覆盖首次建库迁移与重复升级、数据库约束、DAG、并发发布、OCC、幂等原结果回读、提交后丢失响应、Ledger UPDATE 后连接被终止的整体回滚、租约过期、接管 fencing、不同 ActionNode 独立锁、历史不可覆盖和快照重建。Ruff、格式、ty、锁文件检查及 alembic check 通过。测试不证明真实 LLM 或 Checkpoint 恢复已经实现。
