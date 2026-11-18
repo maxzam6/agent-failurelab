@@ -73,8 +73,12 @@ class CallTool(Proposal):
 
 class AddItem(Proposal):
     type: Literal["ADD"]
-    question: ShortText
-    status: ShortText
+    question: ShortText = Field(
+        description="A genuinely new question. Use UPDATE on the existing item_id for an existing question."
+    )
+    status: ShortText = Field(
+        description="Use OPEN, PARTIAL, RESOLVED, HYPOTHESIS or OBSOLETE; put detail in finding."
+    )
     finding: Finding
     artifact_refs: Refs
 
@@ -117,7 +121,10 @@ class UpdateLedger(Proposal):
 
 class Complete(Proposal):
     type: Literal["COMPLETE"]
-    conclusion: Text
+    conclusion: Text = Field(
+        description="Read-only diagnosis: distinguish observations from the leading hypothesis. "
+        "State uncertainty and alternative explanations. Timing correlation does not prove a unique cause."
+    )
     evidence_refs: Annotated[list[UUID], Field(min_length=1, max_length=MAX_REFS)]
     unresolved_items: Unresolved
 

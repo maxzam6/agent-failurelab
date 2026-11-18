@@ -100,6 +100,17 @@ def _same_json(left: JsonValue, right: JsonValue) -> bool:
     return left == right
 
 
+def _question_key(question: str) -> str:
+    return " ".join(question.casefold().split())
+
+
+def _unresolved_ledger_item(item: LedgerItem) -> bool:
+    # Interpret only explicit status labels; the Agent remains responsible for
+    # deciding whether evidence answers a question or leaves a partial gap.
+    label = item.status.partition(":")[0].strip().upper()
+    return label in {"GAP", "OPEN", "PENDING", "UNRESOLVED", "PARTIAL"}
+
+
 class ArtifactIntegrityConflict(Exception):
     pass
 
@@ -569,6 +580,22 @@ class DecisionOrchestrator:
         refs: list[UUID] = []
         for operation in decision.operations:
             if isinstance(operation, AddItem):
+                existing = next(
+                    (
+                        item
+                        for item in items.values()
+                        if _question_key(item.question)
+                        == _question_key(operation.question)
+                        and item.status.strip().upper() != "OBSOLETE"
+                    ),
+                    None,
+                )
+                if existing is not None:
+                    raise DecisionRejected(
+                        "LEDGER_QUESTION_EXISTS",
+                        f"Use UPDATE on item_id={existing.item_id} to revise this question; "
+                        "retain any still-unresolved parts in that item.",
+                    )
                 item = LedgerItem(
                     item_id=uuid4(), **operation.model_dump(exclude={"type"})
                 )
@@ -637,11 +664,44 @@ class DecisionOrchestrator:
                 "DIAGNOSIS_EVIDENCE_INSUFFICIENT",
                 "Cite matching deployment and consumer parser-error observations.",
             )
+        ledger = await self.read_ledger()
+        unresolved = [item for item in ledger.items if _unresolved_ledger_item(item)]
+        missing = [
+            item
+            for item in unresolved
+            if not any(
+                _question_key(item.question) in _question_key(disclosure)
+                for disclosure in decision.unresolved_items
+            )
+        ]
+        if missing:
+            return failure(
+                decision.type,
+                "REJECTED",
+                "LEDGER_GAPS_UNDISCLOSED",
+                "Review these Ledger items before completion. Update answered items by "
+                "item_id; include each remaining question in unresolved_items.",
+                output={
+                    "revision": ledger.revision,
+                    "items": [
+                        {
+                            "item_id": str(item.item_id),
+                            "question": item.question,
+                            "status": item.status,
+                        }
+                        for item in missing
+                    ],
+                },
+            )
         content: JsonValue = {
             "diagnosis": decision.conclusion,
             "unresolved_items": list(decision.unresolved_items),
             "scope": "READ_ONLY_DIAGNOSIS",
             "rollback_or_recovery_verified": False,
+            "causal_root_cause_verified": False,
+            "evidence_assessment": "CORRELATION_ONLY",
+            "ledger_revision": ledger.revision,
+            "unresolved_ledger_item_refs": [str(item.item_id) for item in unresolved],
         }
         refs = tuple(sorted(set(decision.evidence_refs)))
         key = json.dumps([content, [str(ref) for ref in refs]], sort_keys=True)

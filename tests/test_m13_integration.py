@@ -458,6 +458,10 @@ async def test_response_loss_reuses_ledger_update_and_confirms_conclusion(
         "unresolved_items": ["Verify remediation"],
         "scope": "READ_ONLY_DIAGNOSIS",
         "rollback_or_recovery_verified": False,
+        "causal_root_cause_verified": False,
+        "evidence_assessment": "CORRELATION_ONLY",
+        "ledger_revision": 2,
+        "unresolved_ledger_item_refs": [],
     }
 
 
@@ -1001,3 +1005,221 @@ async def test_artifact_conflict_preserves_json_value_types(
         artifact_ids=(created.artifact_id,),
     )
     assert isinstance(persisted.content, dict) and persisted.content["flag"] is True
+
+
+async def test_duplicate_question_updates_original_gap_and_keeps_history(
+    investigation: tuple[DecisionOrchestrator, PostgresRuntime, PostgresRuntime],
+) -> None:
+    agent, store, _ = investigation
+    question = "Do alert and upstream observations contradict the hypothesis?"
+    created = await dispatch(
+        agent,
+        proposal(
+            "UPDATE_LEDGER",
+            base_revision=0,
+            operations=[
+                {
+                    "type": "ADD",
+                    "question": question,
+                    "status": "Gap: not inspected",
+                    "finding": "Alerts and upstream state need checking.",
+                    "artifact_refs": [],
+                }
+            ],
+        ),
+    )
+    assert created.status == "SUCCEEDED"
+    [gap] = (await agent.read_ledger()).items
+    observed = await dispatch(agent, tool("list_active_alerts", service_id=CONSUMER))
+    ref = last_ref(observed.output)
+    duplicate = await dispatch(
+        agent,
+        proposal(
+            "UPDATE_LEDGER",
+            base_revision=1,
+            operations=[
+                {
+                    "type": "ADD",
+                    "question": question.upper(),
+                    "status": "PARTIAL",
+                    "finding": "Alerts support lag; upstream format changes remain unverified.",
+                    "artifact_refs": [ref],
+                }
+            ],
+        ),
+    )
+    assert duplicate.error and duplicate.error.code == "LEDGER_QUESTION_EXISTS"
+    assert str(gap.item_id) in duplicate.error.message
+    assert (await agent.read_ledger()).revision == 1
+    updated = await dispatch(
+        agent,
+        proposal(
+            "UPDATE_LEDGER",
+            base_revision=1,
+            operations=[
+                {
+                    "type": "UPDATE",
+                    "item_id": str(gap.item_id),
+                    "changes": {
+                        "status": "PARTIAL",
+                        "finding": "Alerts support lag; upstream format changes remain unverified.",
+                        "artifact_refs": [ref],
+                    },
+                }
+            ],
+        ),
+    )
+    assert updated.status == "SUCCEEDED"
+    ledger = await agent.read_ledger()
+    [item] = ledger.items
+    assert item.item_id == gap.item_id and item.status == "PARTIAL"
+    assert "upstream format changes remain unverified" in item.finding
+    context = await store.read_context(
+        task_id=agent.scope.task_id, action_node_id=agent.scope.action_node_id
+    )
+    assert len(context.ledger_revisions) == 2
+    changes = context.ledger_revisions[-1].diff["changed"]
+    assert isinstance(changes, list) and isinstance(changes[0], dict)
+    before = changes[0]["before"]
+    assert isinstance(before, dict) and before["status"] == gap.status
+
+
+@pytest.mark.parametrize("gap_status", ["Gap: incomplete", "OPEN", "PARTIAL"])
+async def test_completion_requires_gap_disclosure_without_erasing_alternatives(
+    investigation: tuple[DecisionOrchestrator, PostgresRuntime, PostgresRuntime],
+    gap_status: str,
+) -> None:
+    agent, store, _ = investigation
+    history = await dispatch(agent, tool("get_deployment_history", service_id=CONSUMER))
+    log = await dispatch(agent, logs())
+    refs = [last_ref(history.output), last_ref(log.output)]
+    question = "Could an upstream event format change explain the parsing failure?"
+    await dispatch(
+        agent,
+        proposal(
+            "UPDATE_LEDGER",
+            base_revision=0,
+            operations=[
+                {
+                    "type": "ADD",
+                    "question": question,
+                    "status": gap_status,
+                    "finding": "Deployment and errors correlate; upstream cause is unverified.",
+                    "artifact_refs": refs,
+                }
+            ],
+        ),
+    )
+    [gap] = (await agent.read_ledger()).items
+    rejected = await dispatch(
+        agent,
+        proposal(
+            "COMPLETE",
+            conclusion="The observed timing supports a deployment-regression hypothesis.",
+            evidence_refs=refs,
+            unresolved_items=["Rollback not performed"],
+        ),
+    )
+    assert rejected.error and rejected.error.code == "LEDGER_GAPS_UNDISCLOSED"
+    assert isinstance(rejected.output, dict) and rejected.output["revision"] == 1
+    rows = await store.list_artifacts(
+        task_id=agent.scope.task_id, action_node_id=agent.scope.action_node_id
+    )
+    assert not any(row.artifact_type == "CONCLUSION" for row in rows)
+    [execution] = await store.list_result_blocks(
+        task_id=agent.scope.task_id,
+        plan_version_id=agent.scope.plan_version_id,
+        action_node_id=agent.scope.action_node_id,
+        execution_id=agent.scope.execution_id,
+    )
+    assert execution.execution_status == "RUNNING"
+
+    accepted = await dispatch(
+        agent,
+        proposal(
+            "COMPLETE",
+            conclusion="The observed timing supports a deployment-regression hypothesis; upstream alternatives remain open.",
+            evidence_refs=refs,
+            unresolved_items=[question, "Rollback not performed or verified"],
+        ),
+    )
+    assert accepted.status == "SUCCEEDED"
+    rows = await store.list_artifacts(
+        task_id=agent.scope.task_id, action_node_id=agent.scope.action_node_id
+    )
+    [conclusion] = [row for row in rows if row.artifact_type == "CONCLUSION"]
+    assert isinstance(conclusion.content, dict)
+    assert conclusion.content["causal_root_cause_verified"] is False
+    assert conclusion.content["rollback_or_recovery_verified"] is False
+    assert conclusion.content["evidence_assessment"] == "CORRELATION_ONLY"
+    assert conclusion.content["unresolved_items"] == [
+        question,
+        "Rollback not performed or verified",
+    ]
+    assert conclusion.content["unresolved_ledger_item_refs"] == [str(gap.item_id)]
+    assert conclusion.content["ledger_revision"] == 1
+    assert (await agent.read_ledger()).items[0].status == gap_status
+
+
+async def test_answered_gap_can_be_resolved_before_completion(
+    investigation: tuple[DecisionOrchestrator, PostgresRuntime, PostgresRuntime],
+) -> None:
+    agent, store, _ = investigation
+    history = await dispatch(agent, tool("get_deployment_history", service_id=CONSUMER))
+    log = await dispatch(agent, logs())
+    refs = [last_ref(history.output), last_ref(log.output)]
+    await dispatch(
+        agent,
+        proposal(
+            "UPDATE_LEDGER",
+            base_revision=0,
+            operations=[
+                {
+                    "type": "ADD",
+                    "question": "When did the parse errors start?",
+                    "status": "OPEN",
+                    "finding": "Need a time-correlated log query.",
+                    "artifact_refs": [],
+                }
+            ],
+        ),
+    )
+    [gap] = (await agent.read_ledger()).items
+    result = await dispatch(
+        agent,
+        proposal(
+            "UPDATE_LEDGER",
+            base_revision=1,
+            operations=[
+                {
+                    "type": "UPDATE",
+                    "item_id": str(gap.item_id),
+                    "changes": {
+                        "status": "RESOLVED",
+                        "finding": "Logs show parse errors after the v2 deployment.",
+                        "artifact_refs": refs,
+                    },
+                }
+            ],
+        ),
+    )
+    assert result.status == "SUCCEEDED"
+    completed = await dispatch(
+        agent,
+        proposal(
+            "COMPLETE",
+            conclusion="Logs correlate deployment timing and parse errors; causal proof remains open.",
+            evidence_refs=refs,
+            unresolved_items=[
+                "Event format and parser source not independently checked"
+            ],
+        ),
+    )
+    assert completed.status == "SUCCEEDED"
+    rows = await store.list_artifacts(
+        task_id=agent.scope.task_id, action_node_id=agent.scope.action_node_id
+    )
+    [conclusion] = [row for row in rows if row.artifact_type == "CONCLUSION"]
+    assert isinstance(conclusion.content, dict)
+    assert conclusion.content["unresolved_ledger_item_refs"] == []
+    assert (await agent.read_ledger()).items[0].item_id == gap.item_id
