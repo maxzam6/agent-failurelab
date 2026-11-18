@@ -1,8 +1,10 @@
-"""Real OpenAI-compatible structured model adapter."""
+"""DeepSeek non-thinking structured tool calls using ChatOpenAI."""
 
 import json
 import os
+from typing import Any
 
+from langchain_core.language_models import LanguageModelInput
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langchain_openai import ChatOpenAI
 
@@ -10,13 +12,32 @@ from agent.decisions import DecisionEnvelope
 from agent.nodes.investigate import ModelDecision
 
 
+class DeepSeekChatOpenAI(ChatOpenAI):
+    """Keep DeepSeek's token field after LangChain normalizes OpenAI parameters."""
+
+    def _get_request_payload(
+        self,
+        input_: LanguageModelInput,
+        *,
+        stop: list[str] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        payload = super()._get_request_payload(input_, stop=stop, **kwargs)
+        # langchain-openai 1.8.0 renames max_tokens for OpenAI. DeepSeek
+        # Chat Completions accepts max_tokens, so restore it before SDK dispatch.
+        if "max_completion_tokens" in payload:
+            payload["max_tokens"] = payload.pop("max_completion_tokens")
+        return payload
+
+
 def openai_decider(prompt: str) -> ModelDecision:
-    client = ChatOpenAI(
+    client = DeepSeekChatOpenAI(
         model=os.environ["OPENAI_MODEL"],
-        base_url=os.getenv("OPENAI_BASE_URL") or "https://api.openai.com/v1",
+        base_url=os.getenv("OPENAI_BASE_URL") or "https://api.deepseek.com",
         max_retries=0,
         timeout=30,
-        max_completion_tokens=2200,
+        max_tokens=2200,
+        extra_body={"thinking": {"type": "disabled"}},
     ).bind_tools(
         [DecisionEnvelope],
         tool_choice="required",

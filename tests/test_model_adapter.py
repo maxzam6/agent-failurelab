@@ -4,7 +4,6 @@ import json
 
 import httpx
 import pytest
-from langchain_openai import ChatOpenAI
 
 from agent import model
 from agent.decisions import DecisionEnvelope
@@ -17,18 +16,43 @@ def anyio_backend() -> str:
     return "asyncio"
 
 
+@pytest.mark.parametrize(
+    "base_url, request_url",
+    [
+        ("https://api.deepseek.com/v1", "https://api.deepseek.com/v1/chat/completions"),
+        (None, "https://api.deepseek.com/chat/completions"),
+        ("", "https://api.deepseek.com/chat/completions"),
+    ],
+)
 async def test_model_adapter_uses_structured_function_call(
     monkeypatch: pytest.MonkeyPatch,
+    base_url: str | None,
+    request_url: str,
 ) -> None:
-    monkeypatch.setenv("OPENAI_MODEL", "test-compat")
-    monkeypatch.setenv("OPENAI_BASE_URL", "http://local-model.invalid/v1")
+    monkeypatch.setenv("OPENAI_MODEL", "deepseek-test-model")
+    if base_url is None:
+        monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    else:
+        monkeypatch.setenv("OPENAI_BASE_URL", base_url)
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
 
     def completion(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content)
-        assert request.url.path == "/v1/chat/completions"
+        assert str(request.url) == request_url
+        assert request.method == "POST"
+        assert request.headers["authorization"] == "Bearer test-key"
+        assert body["model"] == "deepseek-test-model"
+        assert body["thinking"] == {"type": "disabled"}
+        assert body["max_tokens"] == 2200
+        assert "max_completion_tokens" not in body
+        assert "extra_body" not in body
+        assert body["tool_choice"] == "required"
         [function] = body["tools"]
         assert function["function"]["name"] == "DecisionEnvelope"
+        assert function["function"]["strict"] is False
+        schema = function["function"]["parameters"]
+        assert schema["additionalProperties"] is False
+        assert len(schema["properties"]["decision"]["oneOf"]) == 6
         assert body["parallel_tool_calls"] is False
         assert "secret-placeholder" not in request.content.decode()
         return httpx.Response(
@@ -69,10 +93,11 @@ async def test_model_adapter_uses_structured_function_call(
         )
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(completion)) as client:
+        adapter = model.DeepSeekChatOpenAI
         monkeypatch.setattr(
             model,
-            "ChatOpenAI",
-            lambda **kwargs: ChatOpenAI(http_async_client=client, **kwargs),
+            "DeepSeekChatOpenAI",
+            lambda **kwargs: adapter(http_async_client=client, **kwargs),
         )
         decide = model.openai_decider("Read only.")
         raw = await decide({"ledger": {"revision": 0, "items": []}})
