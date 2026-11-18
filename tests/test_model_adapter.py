@@ -102,3 +102,106 @@ async def test_model_adapter_uses_structured_function_call(
         decide = model.openai_decider("Read only.")
         raw = await decide({"ledger": {"revision": 0, "items": []}})
     assert DecisionEnvelope.model_validate(raw).decision.type == "YIELD"
+
+
+@pytest.mark.parametrize(
+    "first_name, first_arguments, later_name, later_arguments, expected_type",
+    [
+        (
+            "DecisionEnvelope",
+            '{"decision":{"type":"YIELD","reason":"Need evidence","unresolved_items":[]}}',
+            "DecisionEnvelope",
+            '{"decision":{"type":"COMPLETE","conclusion":"Unobserved","evidence_refs":[],"unresolved_items":[]}}',
+            "YIELD",
+        ),
+        (
+            "DecisionEnvelope",
+            '{"decision":{"type":"CALL_TOOL","tool_name":"get_service_health","arguments":{"service_id":"consumer"}}}',
+            "DecisionEnvelope",
+            '{"decision":{"type":"YIELD","reason":"Later proposal","unresolved_items":[]}}',
+            "CALL_TOOL",
+        ),
+        (
+            "unexpected",
+            '{"decision":{"type":"YIELD","reason":"First proposal","unresolved_items":[]}}',
+            "DecisionEnvelope",
+            '{"decision":{"type":"YIELD","reason":"Later proposal","unresolved_items":[]}}',
+            None,
+        ),
+        (
+            "DecisionEnvelope",
+            "{broken",
+            "DecisionEnvelope",
+            '{"decision":{"type":"YIELD","reason":"Later proposal","unresolved_items":[]}}',
+            None,
+        ),
+        (
+            "DecisionEnvelope",
+            '{"decision":{"type":"YIELD","reason":"First proposal","unresolved_items":[]}}',
+            "DecisionEnvelope",
+            "{broken",
+            None,
+        ),
+    ],
+)
+async def test_multiple_calls_only_select_first_provider_proposal(
+    monkeypatch: pytest.MonkeyPatch,
+    first_name: str,
+    first_arguments: str,
+    later_name: str,
+    later_arguments: str,
+    expected_type: str | None,
+) -> None:
+    monkeypatch.setenv("OPENAI_MODEL", "deepseek-test")
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://api.deepseek.com")
+
+    def completion(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        assert body["parallel_tool_calls"] is False
+        return httpx.Response(
+            200,
+            json={
+                "id": "completion-test",
+                "object": "chat.completion",
+                "created": 1700000000,
+                "model": "deepseek-test",
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "tool_calls": [
+                                {
+                                    "id": f"call-{index}",
+                                    "type": "function",
+                                    "function": {"name": name, "arguments": arguments},
+                                }
+                                for index, (name, arguments) in enumerate(
+                                    [
+                                        (first_name, first_arguments),
+                                        (later_name, later_arguments),
+                                    ]
+                                )
+                            ],
+                        },
+                    }
+                ],
+            },
+        )
+
+    adapter = model.DeepSeekChatOpenAI
+    async with httpx.AsyncClient(transport=httpx.MockTransport(completion)) as client:
+        monkeypatch.setattr(
+            model,
+            "DeepSeekChatOpenAI",
+            lambda **kwargs: adapter(http_async_client=client, **kwargs),
+        )
+        decide = model.openai_decider("Read only.")
+        result = await decide({"ledger": {"revision": 0, "items": []}})
+    if expected_type is None:
+        assert result is None
+    else:
+        assert DecisionEnvelope.model_validate(result).decision.type == expected_type
+        assert result == json.loads(first_arguments)

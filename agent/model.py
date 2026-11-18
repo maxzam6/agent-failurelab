@@ -48,17 +48,26 @@ def openai_decider(prompt: str) -> ModelDecision:
     async def decide(context: dict[str, object]) -> object:
         raw = await client.ainvoke(
             [
-                SystemMessage(content=prompt),
+                SystemMessage(
+                    content=prompt
+                    + "\n每轮只有第一个 DecisionEnvelope 提案会被处理，其余提案全部丢弃。"
+                    "必须等实际执行结果和最新 Ledger 返回后，再选择下一个行动。"
+                ),
                 HumanMessage(content=json.dumps(context, ensure_ascii=False)),
             ]
         )
         if (
             not isinstance(raw, AIMessage)
             or raw.invalid_tool_calls
-            or len(raw.tool_calls) != 1
+            or not raw.tool_calls
         ):
             return None
         call = raw.tool_calls[0]
+        # Some DeepSeek responses contain multiple calls despite parallel_tool_calls=False.
+        # Only the first proposal in provider order is eligible. Discard all later
+        # proposals so they cannot run against evidence or a Ledger they never observed.
+        # Reject responses with malformed calls above: LangChain separates invalid
+        # calls, so their original position relative to parsed calls is unavailable.
         return call["args"] if call["name"] == DecisionEnvelope.__name__ else None
 
     return decide
