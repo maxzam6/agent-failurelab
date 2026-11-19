@@ -126,10 +126,13 @@ PatchOperation = Annotated[
 ]
 
 
-class UpdateLedger(Proposal):
-    type: Literal["UPDATE_LEDGER"]
+class LedgerPatch(Proposal):
     base_revision: Annotated[int, Field(ge=0)]
     operations: Annotated[list[PatchOperation], Field(min_length=1, max_length=20)]
+
+
+class UpdateLedger(LedgerPatch):
+    type: Literal["UPDATE_LEDGER"]
 
 
 class Complete(Proposal):
@@ -142,6 +145,11 @@ class Complete(Proposal):
     unresolved_items: Unresolved
     unresolved_item_ids: Annotated[list[UUID], Field(max_length=20)] = Field(
         default_factory=list
+    )
+    ledger_patch: LedgerPatch | None = Field(
+        default=None,
+        description="Optional final Ledger changes based on the current revision. "
+        "Remaining open gaps in the updated Ledger are automatically included in the report.",
     )
 
 

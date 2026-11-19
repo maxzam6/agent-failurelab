@@ -28,6 +28,7 @@ from runtime.result_store import (
     ActionWriterConflict,
     Artifact,
     Completion,
+    LedgerItem,
     LedgerUpdate,
     WorkerCleanupTimeout,
     WriterLease,
@@ -35,7 +36,8 @@ from runtime.result_store import (
 from runtime.service import PostgresRuntime
 from sandbox.database import get_db
 from sandbox.main import app
-from sandbox.scenario import CONSUMER, DEMO_SERVICES, GROUP, PROJECTION
+from sandbox.models import service_logs
+from sandbox.scenario import BROKER, CONSUMER, DEMO_SERVICES, GROUP, PROJECTION
 from sandbox.seed import seed_regression
 
 pytestmark = pytest.mark.anyio
@@ -73,6 +75,7 @@ async def client(
 async def investigation(
     database: tuple[Engine, sessionmaker[Session]],
     client: httpx.AsyncClient,
+    request: pytest.FixtureRequest,
 ) -> tuple[DecisionOrchestrator, PostgresRuntime, PostgresRuntime]:
     store = PostgresRuntime(database[1], actor_id="investigator")
     tool_store = PostgresRuntime(
@@ -122,6 +125,7 @@ async def investigation(
         agent_producer="investigator",
         budget=ExecutionBudget(ExecutionLimits()),
         service_id=CONSUMER,
+        initial_skill=getattr(request, "param", None),
     )
     return orchestrator, store, tool_store
 
@@ -147,6 +151,346 @@ def logs() -> dict[str, object]:
 def last_ref(result: object) -> str:
     assert isinstance(result, dict)
     return str(result["artifact_ref"])
+
+
+@pytest.mark.parametrize("investigation", ["consumer-regression"], indirect=True)
+async def test_preloaded_skill_and_bundled_report(
+    investigation: tuple[DecisionOrchestrator, PostgresRuntime, PostgresRuntime],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    agent, store, _ = investigation
+    update_ledger = store.update_ledger
+    append_artifact = store.append_artifact
+    accept_result = store.accept_result
+    update_ids = []
+    conclusion_writes = 0
+    completion_writes = 0
+
+    async def lose_first_ack(*, update: LedgerUpdate, lease: WriterLease):
+        update_ids.append(update.update_id)
+        ledger = await update_ledger(update=update, lease=lease)
+        if len(update_ids) == 1:
+            raise ConnectionError("Ledger acknowledgement lost")
+        return ledger
+
+    monkeypatch.setattr(store, "update_ledger", lose_first_ack)
+
+    async def lose_conclusion_ack(*, artifact: Artifact, lease: WriterLease):
+        nonlocal conclusion_writes
+        saved = await append_artifact(artifact=artifact, lease=lease)
+        if artifact.artifact_type == "CONCLUSION":
+            conclusion_writes += 1
+            raise ConnectionError("Conclusion acknowledgement lost")
+        return saved
+
+    async def lose_completion_ack(*, completion: Completion, lease: WriterLease):
+        nonlocal completion_writes
+        await accept_result(completion=completion, lease=lease)
+        completion_writes += 1
+        raise ConnectionError("Execution completion acknowledgement lost")
+
+    monkeypatch.setattr(store, "append_artifact", lose_conclusion_ack)
+    monkeypatch.setattr(store, "accept_result", lose_completion_ack)
+    turn = 0
+
+    async def model(context: dict[str, object]) -> object:
+        nonlocal turn
+        skill = context["selected_skill"]
+        assert isinstance(skill, dict) and skill["name"] == "consumer-regression"
+        turn += 1
+        progress = context["investigation_progress"]
+        assert isinstance(progress, dict)
+        if turn == 1:
+            return tool("get_deployment_history", service_id=CONSUMER)
+        if turn == 2:
+            deployment = progress["current_deployment"]
+            assert (
+                isinstance(deployment, dict)
+                and deployment["deployment_id"] == "consumer-v2"
+            )
+            return logs()
+        if turn == 3:
+            return tool("get_consumer_group_metrics", group_id=GROUP, partition=0)
+        match, metrics = progress["match"], progress["consumer_metrics"]
+        assert isinstance(match, dict) and isinstance(metrics, dict)
+        refs = [*match["evidence_refs"], metrics["artifact_ref"]]
+        return proposal(
+            "COMPLETE",
+            conclusion="Deployment timing correlates with the errors. Check the raw event and both parsers.",
+            evidence_refs=refs,
+            unresolved_items=[],
+            ledger_patch={
+                "base_revision": 0,
+                "operations": [
+                    {
+                        "type": "ADD",
+                        "question": "Did the parse errors follow the v2 deployment?",
+                        "status": "RESOLVED",
+                        "finding": "Matched errors followed the deployment.",
+                        "artifact_refs": refs[:2],
+                    },
+                    {
+                        "type": "ADD",
+                        "question": "Can v1 and v2 parse the same failing event?",
+                        "status": "OPEN",
+                        "finding": "No parser comparison was performed.",
+                        "artifact_refs": [],
+                    },
+                ],
+            },
+        )
+
+    outcome = await run_agent(agent, model, renewal_interval_seconds=10)
+    assert outcome.code == "COMPLETE" and turn == 4
+    assert (agent.budget.tool_calls, agent.budget.context_needs) == (3, 0)
+    assert len(update_ids) == 2 and update_ids[0] == update_ids[1]
+    assert conclusion_writes == completion_writes == 1
+    context = await store.read_context(
+        task_id=agent.scope.task_id, action_node_id=agent.scope.action_node_id
+    )
+    assert context.ledger.revision == 1 and len(context.ledger_revisions) == 1
+    [execution] = context.result_blocks
+    assert execution.execution_status == "SUCCEEDED"
+    artifacts = await store.list_artifacts(
+        task_id=agent.scope.task_id, action_node_id=agent.scope.action_node_id
+    )
+    [conclusion] = [
+        artifact for artifact in artifacts if artifact.artifact_type == "CONCLUSION"
+    ]
+    assert isinstance(conclusion.content, dict)
+    gap = context.ledger.items[1]
+    assert conclusion.content["unresolved_ledger_item_refs"] == [str(gap.item_id)]
+    assert conclusion.content["unresolved_items"] == [gap.question]
+    assert conclusion.content["ledger_revision"] == 1
+    assert execution.output_refs == [str(conclusion.artifact_id)]
+
+
+@pytest.mark.parametrize("investigation", ["consumer-regression"], indirect=True)
+async def test_preloaded_skill_can_follow_contradictory_evidence(
+    investigation: tuple[DecisionOrchestrator, PostgresRuntime, PostgresRuntime],
+    database: tuple[Engine, sessionmaker[Session]],
+) -> None:
+    agent, store, _ = investigation
+    previous_error = datetime.now(UTC) - timedelta(minutes=30)
+    log_id = str(uuid4())
+    with database[1].begin() as session:
+        session.execute(
+            service_logs.insert().values(
+                log_id=log_id,
+                service_id=CONSUMER,
+                deployment_id="consumer-v1",
+                occurred_at=previous_error,
+                level="ERROR",
+                error_code="EVENT_PARSE_ERROR",
+                message="Partition 0 offset 120: event format could not be parsed.",
+            )
+        )
+    turn = 0
+
+    async def model(context: dict[str, object]) -> object:
+        nonlocal turn
+        turn += 1
+        skill = context["selected_skill"]
+        assert isinstance(skill, dict) and skill["name"] == "consumer-regression"
+        if turn == 1:
+            return tool("get_deployment_history", service_id=CONSUMER)
+        if turn == 2:
+            return tool(
+                "query_service_logs",
+                service_id=CONSUMER,
+                start=(previous_error - timedelta(minutes=1)).isoformat(),
+                end=(previous_error + timedelta(minutes=1)).isoformat(),
+            )
+        previous = cast(dict[str, object], context["last_result"])
+        if turn == 3:
+            output = cast(dict[str, object], previous["output"])
+            observation = cast(dict[str, object], output["observation"])
+            rows = cast(list[dict[str, object]], observation["items"])
+            assert rows[0]["deployment_id"] == "consumer-v1"
+            progress = cast(dict[str, object], context["investigation_progress"])
+            assert progress["evidence_floor"] == "NOT_YET_MET"
+            return proposal(
+                "UPDATE_LEDGER",
+                base_revision=0,
+                operations=[
+                    {
+                        "type": "ADD",
+                        "question": "Could the same bad event predate the deployment?",
+                        "status": "OPEN",
+                        "finding": "The same error appears under v1; check upstream.",
+                        "artifact_refs": [last_ref(output)],
+                    }
+                ],
+            )
+        if turn == 4:
+            [gap] = (await agent.read_ledger()).items
+            return proposal(
+                "CALL_TOOL",
+                tool_name="get_service_health",
+                arguments={"service_id": BROKER},
+                expansion={
+                    "item_id": str(gap.item_id),
+                    "trigger": "CONTRADICTORY_EVIDENCE",
+                    "reason": "The v1 parse error weakens the v2-only hypothesis.",
+                },
+            )
+        assert previous["status"] == "SUCCEEDED"
+        return proposal(
+            "YIELD",
+            reason="The parser error predates v2 and the event sample is unavailable.",
+            unresolved_items=["Compare the event sample across versions."],
+        )
+
+    try:
+        outcome = await run_agent(agent, model, renewal_interval_seconds=10)
+    finally:
+        with database[1].begin() as session:
+            session.execute(
+                service_logs.delete().where(service_logs.c.log_id == log_id)
+            )
+    assert outcome.code == "YIELD" and turn == 5 and agent.budget.tool_calls == 3
+    context = await store.read_context(
+        task_id=agent.scope.task_id, action_node_id=agent.scope.action_node_id
+    )
+    assert context.ledger.revision == 1
+    assert context.result_blocks[0].execution_status == "UNKNOWN"
+
+
+@pytest.mark.parametrize(
+    "invalid, expected",
+    [
+        ("stale", "LEDGER_REVISION_CONFLICT"),
+        ("write_race", "LEDGER_REVISION_CONFLICT"),
+        ("patch_refs", "EVIDENCE_REFERENCE_INVALID"),
+        ("report_ids", "LEDGER_ITEM_INVALID"),
+    ],
+)
+async def test_bundled_report_validates_before_writing(
+    investigation: tuple[DecisionOrchestrator, PostgresRuntime, PostgresRuntime],
+    invalid: str,
+    expected: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    agent, store, _ = investigation
+    history = await dispatch(agent, tool("get_deployment_history", service_id=CONSUMER))
+    log = await dispatch(agent, logs())
+    refs = [last_ref(history.output), last_ref(log.output)]
+    if invalid == "write_race":
+        save = store.update_ledger
+
+        async def advance_revision(*, update: LedgerUpdate, lease: WriterLease):
+            other_item = LedgerItem(
+                item_id=uuid4(),
+                question="Another finding",
+                status="OPEN",
+                finding="Saved after the report was validated.",
+                artifact_refs=[],
+            )
+            await save(
+                update=update.model_copy(
+                    update={
+                        "update_id": uuid4(),
+                        "items": [other_item],
+                        "artifact_refs": [],
+                    }
+                ),
+                lease=lease,
+            )
+            return await save(update=update, lease=lease)
+
+        monkeypatch.setattr(store, "update_ledger", advance_revision)
+    rejected = await dispatch(
+        agent,
+        proposal(
+            "COMPLETE",
+            conclusion="Timing is correlated.",
+            evidence_refs=refs,
+            unresolved_items=[],
+            unresolved_item_ids=[str(uuid4())] if invalid == "report_ids" else [],
+            ledger_patch={
+                "base_revision": 1 if invalid == "stale" else 0,
+                "operations": [
+                    {
+                        "type": "ADD",
+                        "question": "Does timing correlate?",
+                        "status": "RESOLVED",
+                        "finding": "Matched the timeline.",
+                        "artifact_refs": [str(uuid4())]
+                        if invalid == "patch_refs"
+                        else refs,
+                    },
+                ],
+            },
+        ),
+    )
+    assert rejected.error and rejected.error.code == expected
+    context = await store.read_context(
+        task_id=agent.scope.task_id, action_node_id=agent.scope.action_node_id
+    )
+    expected_revision = int(invalid == "write_race")
+    assert context.ledger.revision == len(context.ledger_revisions) == expected_revision
+    if invalid == "write_race":
+        assert rejected.output == {"revision": 1}
+        assert [item.question for item in context.ledger.items] == ["Another finding"]
+    assert context.result_blocks[0].execution_status == "RUNNING"
+    artifacts = await store.list_artifacts(
+        task_id=agent.scope.task_id, action_node_id=agent.scope.action_node_id
+    )
+    assert all(artifact.artifact_type != "CONCLUSION" for artifact in artifacts)
+
+
+@pytest.mark.parametrize(
+    "failing_method, revision, conclusions",
+    [("update_ledger", 0, 0), ("append_artifact", 1, 0), ("accept_result", 1, 1)],
+)
+async def test_bundled_write_failure_keeps_only_confirmed_records(
+    investigation: tuple[DecisionOrchestrator, PostgresRuntime, PostgresRuntime],
+    failing_method: str,
+    revision: int,
+    conclusions: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    agent, store, _ = investigation
+    history = await dispatch(agent, tool("get_deployment_history", service_id=CONSUMER))
+    log = await dispatch(agent, logs())
+    refs = [last_ref(history.output), last_ref(log.output)]
+    rejecting_write = AsyncMock(side_effect=IntegrityError(None, None, ValueError()))
+    monkeypatch.setattr(store, failing_method, rejecting_write)
+    model = AsyncMock(
+        return_value=proposal(
+            "COMPLETE",
+            conclusion="Timing is correlated.",
+            evidence_refs=refs,
+            unresolved_items=[],
+            ledger_patch={
+                "base_revision": 0,
+                "operations": [
+                    {
+                        "type": "ADD",
+                        "question": "Does timing correlate?",
+                        "status": "RESOLVED",
+                        "finding": "Matched the timeline.",
+                        "artifact_refs": refs,
+                    },
+                ],
+            },
+        )
+    )
+    outcome = await run_agent(agent, model, renewal_interval_seconds=10)
+    assert outcome.code == "DECISION_EXECUTION_FAILED"
+    rejecting_write.assert_awaited_once()
+    context = await store.read_context(
+        task_id=agent.scope.task_id, action_node_id=agent.scope.action_node_id
+    )
+    assert context.ledger.revision == len(context.ledger_revisions) == revision
+    [execution] = context.result_blocks
+    assert execution.execution_status == "UNKNOWN" and execution.output_refs == []
+    artifacts = await store.list_artifacts(
+        task_id=agent.scope.task_id, action_node_id=agent.scope.action_node_id
+    )
+    assert sum(row.artifact_type == "CONCLUSION" for row in artifacts) == conclusions
+    with pytest.raises(ActionWriterConflict):
+        await store.renew_lease(lease=agent.lease)
 
 
 @pytest.mark.parametrize("first_tool", ["get_deployment_history", "get_service_health"])

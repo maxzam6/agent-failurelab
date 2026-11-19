@@ -242,6 +242,7 @@ _PROPOSAL_FIELDS = frozenset(
         "trigger",
         "refresh_reason",
         "base_revision",
+        "ledger_patch",
         "operations",
         "item_id",
         "changes",

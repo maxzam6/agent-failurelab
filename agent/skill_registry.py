@@ -28,7 +28,7 @@ class SkillRegistry:
     @classmethod
     def local(cls) -> "SkillRegistry":
         skill = (
-            Path(__file__).with_name("skills").joinpath("consumer-regression.v2.json")
+            Path(__file__).with_name("skills").joinpath("consumer-regression.v3.json")
         )
         return cls((Skill.model_validate_json(skill.read_text(encoding="utf-8")),))
 

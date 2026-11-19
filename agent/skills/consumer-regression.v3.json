@@ -1,0 +1,19 @@
+{
+  "name": "consumer-regression",
+  "version": "3",
+  "description": "Investigate stalled exchange event processing after a deployment.",
+  "goal": "Explain what the evidence supports about stalled consumption and recommend a safe next step.",
+  "inputs": ["Affected consumer service and consumer group", "Latest Ledger", "Core evidence progress"],
+  "method": [
+    "Use deployment history to anchor the log query. The first 30 minutes after the affected deployment are a reasonable initial window for reported post-deployment errors. Adjust the window if the evidence warrants it.",
+    "Use a targeted metrics snapshot if you need to quantify lag. Read service health only if requested or if it would change the next decision. A single snapshot describes the recorded state without establishing a trend.",
+    "If evidence contradicts the current hypothesis or could change the recovery recommendation, record it in the Ledger and follow the alternative within authorized scope.",
+    "Separate answered observations from unverified explanations. Keep optional verification as FOLLOW_UP."
+  ],
+  "tools": ["list_active_alerts", "get_service_health", "query_service_logs", "get_deployment_history", "get_consumer_group_metrics", "get_service_dependencies"],
+  "outputs": ["Evidence-linked observations and leading hypothesis", "Recovery recommendation, alternatives and pending verification"],
+  "completion": [
+    "When the evidence supports a limited diagnosis, use COMPLETE.ledger_patch to attach final Ledger changes in the same decision. The report carries remaining Ledger gaps.",
+    "Start recovery advice with read-only verification. Keep the cause open and rollback conditional on verification and authorization."
+  ]
+}

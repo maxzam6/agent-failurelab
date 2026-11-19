@@ -23,7 +23,7 @@ def consumer_regression_match(
     tool_producers: Collection[str],
 ) -> dict[str, JsonValue] | None:
     deployments: dict[str, tuple[datetime, UUID]] = {}
-    errors: list[tuple[str, datetime, UUID]] = []
+    errors: list[tuple[str, datetime, UUID, str | None]] = []
     for artifact in evidence:
         content = artifact.content
         if (
@@ -42,7 +42,7 @@ def consumer_regression_match(
                 _collect(artifact, row, deployments, errors)
     # These are positive rows. A paginated result can substantiate a row, not a claim of absence.
     ordered_errors = sorted(errors, key=lambda error: error[1])
-    for deployment, at, error_ref in ordered_errors:
+    for deployment, at, error_ref, message in ordered_errors:
         match = deployments.get(deployment)
         if match is not None and at >= match[0]:
             deployed_at, deployment_ref = match
@@ -50,14 +50,43 @@ def consumer_regression_match(
                 "deployment_id": deployment,
                 "deployed_at": deployed_at.isoformat(),
                 "matched_error_at": at.isoformat(),
+                "matched_error_message": message,
                 "deployment_to_error_seconds": (at - deployed_at).total_seconds(),
                 "matched_log_sample_errors_after_deploy_seconds": [
                     (time - deployed_at).total_seconds()
-                    for dep, time, ref in ordered_errors
+                    for dep, time, ref, _ in ordered_errors
                     if dep == deployment and ref == error_ref and time >= deployed_at
                 ],
                 "evidence_refs": [str(deployment_ref), str(error_ref)],
             }
+    return None
+
+
+def summarize_current_deployment(
+    observations: list[Artifact], service_id: str
+) -> dict[str, JsonValue] | None:
+    for artifact in reversed(observations):
+        payload = artifact.content
+        if (
+            artifact.source != "get_deployment_history"
+            or not isinstance(payload, dict)
+            or payload.get("service_id") != service_id
+        ):
+            continue
+        deployment_id = payload.get("current_deployment_id")
+        items = payload.get("items")
+        if not isinstance(deployment_id, str) or not isinstance(items, list):
+            return None
+        for row in items:
+            if isinstance(row, dict) and row.get("deployment_id") == deployment_id:
+                deployed_at = _source_time(row.get("deployed_at"))
+                return {
+                    "artifact_ref": str(artifact.artifact_id),
+                    "deployment_id": deployment_id,
+                    "version": row.get("version"),
+                    "deployed_at": deployed_at.isoformat() if deployed_at else None,
+                }
+        return None
     return None
 
 
@@ -105,7 +134,7 @@ def _collect(
     artifact: Artifact,
     row: dict[str, JsonValue],
     deployments: dict[str, tuple[datetime, UUID]],
-    errors: list[tuple[str, datetime, UUID]],
+    errors: list[tuple[str, datetime, UUID, str | None]],
 ) -> None:
     deployment = row.get("deployment_id")
     if not isinstance(deployment, str):
@@ -120,7 +149,15 @@ def _collect(
     ):
         occurred_at = _source_time(row.get("occurred_at"))
         if occurred_at is not None:
-            errors.append((deployment, occurred_at, artifact.artifact_id))
+            message = row.get("message")
+            errors.append(
+                (
+                    deployment,
+                    occurred_at,
+                    artifact.artifact_id,
+                    message[:300] if isinstance(message, str) else None,
+                )
+            )
 
 
 def _source_time(value: JsonValue) -> datetime | None:

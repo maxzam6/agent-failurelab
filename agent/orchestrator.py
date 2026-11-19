@@ -4,7 +4,6 @@ import asyncio
 import json
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
-from typing import cast
 from uuid import UUID, uuid4, uuid5
 
 from pydantic import JsonValue
@@ -33,6 +32,7 @@ from agent.decisions import (
     DecisionResult,
     DecisionStatus,
     DecisionType,
+    LedgerPatch,
     MarkObsolete,
     RequestContext,
     SelectSkill,
@@ -42,6 +42,7 @@ from agent.decisions import (
 from agent.diagnosis import (
     consumer_regression_match,
     summarize_consumer_metrics,
+    summarize_current_deployment,
     verify_consumer_regression,
 )
 from agent.skill_registry import Skill, SkillRegistry
@@ -178,6 +179,7 @@ class DecisionOrchestrator:
         agent_producer: str,
         budget: ExecutionBudget,
         service_id: str,
+        initial_skill: str | None = None,
     ) -> None:
         if (
             scope.execution_id != lease.execution_id
@@ -196,7 +198,11 @@ class DecisionOrchestrator:
         self._agent_producer = agent_producer
         self.budget = budget
         self._service_id = service_id
-        self.selected_skill: Skill | None = None
+        self.selected_skill: Skill | None = (
+            skills.get(initial_skill) if initial_skill is not None else None
+        )
+        if initial_skill is not None and self.selected_skill is None:
+            raise ValueError("The trusted initial Skill must be registered.")
         self._artifact_refs: list[UUID] = []
         self._core_observations: list[Artifact] = []
         self._metrics_cache_refs: dict[str, UUID] = {}
@@ -228,6 +234,9 @@ class DecisionOrchestrator:
         return {
             "evidence_floor": "CORRELATION_READY" if match else "NOT_YET_MET",
             "match": match,
+            "current_deployment": summarize_current_deployment(
+                self._core_observations, self._service_id
+            ),
             "consumer_metrics": self._metrics_summary,
             "unresolved_item_ids": [
                 str(item.item_id)
@@ -692,13 +701,23 @@ class DecisionOrchestrator:
 
     async def _update_ledger(self, decision: UpdateLedger) -> DecisionResult:
         ledger = await self.read_ledger()
-        if ledger.revision != decision.base_revision:
-            return self._conflict(ledger)
+        try:
+            update = await self._prepare_ledger_update(decision, ledger)
+            saved = await self._save_ledger_update(update)
+        except LedgerRevisionConflict:
+            return self._conflict(await self.read_ledger(), decision.type)
+        return success(decision.type, "Ledger updated.", {"revision": saved.revision})
+
+    async def _prepare_ledger_update(
+        self, patch: LedgerPatch, ledger: ActionLedger
+    ) -> LedgerUpdate:
+        if ledger.revision != patch.base_revision:
+            raise LedgerRevisionConflict("Ledger patch revision is stale.")
         previous = {item.item_id: item for item in ledger.items}
         items = previous.copy()
         touched: set[UUID] = set()
         refs: list[UUID] = []
-        for operation in decision.operations:
+        for operation in patch.operations:
             if isinstance(operation, AddItem):
                 existing = next(
                     (
@@ -753,7 +772,7 @@ class DecisionOrchestrator:
                 "Keep the item OPEN when no evidence answers it yet.",
             )
         await self._artifacts(refs)
-        update = LedgerUpdate(
+        return LedgerUpdate(
             action_node_id=self.scope.action_node_id,
             execution_id=self.lease.execution_id,
             update_id=uuid4(),
@@ -761,22 +780,20 @@ class DecisionOrchestrator:
             items=list(items.values()),
             artifact_refs=list(dict.fromkeys(refs)),
         )
+
+    async def _save_ledger_update(self, update: LedgerUpdate) -> ActionLedger:
         try:
-            try:
-                saved = await self.store.update_ledger(update=update, lease=self.lease)
-            except WRITE_TRANSPORT_ERRORS as exc:
-                if not _write_ack_unknown(exc):
-                    raise
-                # Reuse the exact candidate and id; Runtime may read back an already committed update.
-                saved = await self.store.update_ledger(update=update, lease=self.lease)
-        except LedgerRevisionConflict:
-            return self._conflict(await self.read_ledger())
-        return success(decision.type, "Ledger updated.", {"revision": saved.revision})
+            return await self.store.update_ledger(update=update, lease=self.lease)
+        except WRITE_TRANSPORT_ERRORS as exc:
+            if not _write_ack_unknown(exc):
+                raise
+            # Reuse the exact candidate and id; Runtime may read back an already committed update.
+            return await self.store.update_ledger(update=update, lease=self.lease)
 
     @staticmethod
-    def _conflict(ledger: ActionLedger) -> DecisionResult:
+    def _conflict(ledger: ActionLedger, kind: DecisionType) -> DecisionResult:
         return failure(
-            "UPDATE_LEDGER",
+            kind,
             "REJECTED",
             "LEDGER_REVISION_CONFLICT",
             "Ledger changed. Reconsider the patch against the latest revision.",
@@ -796,6 +813,53 @@ class DecisionOrchestrator:
                 "Cite matching deployment and consumer parser-error observations.",
             )
         ledger = await self.read_ledger()
+        try:
+            update = None
+            if decision.ledger_patch is not None:
+                update = await self._prepare_ledger_update(
+                    decision.ledger_patch, ledger
+                )
+                ledger = ledger.model_copy(
+                    update={"revision": ledger.revision + 1, "items": update.items}
+                )
+            content = self._diagnosis_content(decision, ledger)
+            if isinstance(content, DecisionResult):
+                return content
+            # Both proposals have been checked. Preserve the accepted Ledger even
+            # if a later conclusion write or execution close cannot be confirmed.
+            if update is not None:
+                await self._save_ledger_update(update)
+        except LedgerRevisionConflict:
+            return self._conflict(await self.read_ledger(), decision.type)
+        refs = tuple(sorted(set(decision.evidence_refs)))
+        key = json.dumps([content, [str(ref) for ref in refs]], sort_keys=True)
+        conclusion = await self._append(
+            "CONCLUSION",
+            "agent",
+            content,
+            refs=refs,
+            artifact_id=uuid5(self.lease.execution_id, key),
+        )
+        completion = Completion(
+            execution_status="SUCCEEDED",
+            end_reason="COMPLETED",
+            output_refs=[str(conclusion.artifact_id)],
+            status_summary="Read-only diagnosis completed.",
+        )
+        await self._finish(completion, accepted=True)
+        return success(
+            decision.type,
+            completion.status_summary,
+            {
+                "artifact_ref": str(conclusion.artifact_id),
+                "unresolved_items": content["unresolved_items"],
+            },
+        )
+
+    @staticmethod
+    def _diagnosis_content(
+        decision: Complete, ledger: ActionLedger
+    ) -> dict[str, JsonValue] | DecisionResult:
         unresolved = [item for item in ledger.items if _unresolved_ledger_item(item)]
         disclosed_ids = set(decision.unresolved_item_ids)
         if disclosed_ids - {item.item_id for item in ledger.items}:
@@ -803,6 +867,10 @@ class DecisionOrchestrator:
                 "LEDGER_ITEM_INVALID",
                 "Use the current investigation_progress.unresolved_item_ids.",
             )
+        # A bundled report discloses every remaining gap, including items that
+        # receive their IDs when applying its patch.
+        if decision.ledger_patch is not None:
+            disclosed_ids.update(item.item_id for item in unresolved)
         missing = [
             item
             for item in unresolved
@@ -832,7 +900,7 @@ class DecisionOrchestrator:
                     ],
                 },
             )
-        content: JsonValue = {
+        return {
             "diagnosis": decision.conclusion,
             "unresolved_items": list(
                 dict.fromkeys(
@@ -853,30 +921,6 @@ class DecisionOrchestrator:
             "ledger_revision": ledger.revision,
             "unresolved_ledger_item_refs": [str(item.item_id) for item in unresolved],
         }
-        refs = tuple(sorted(set(decision.evidence_refs)))
-        key = json.dumps([content, [str(ref) for ref in refs]], sort_keys=True)
-        conclusion = await self._append(
-            "CONCLUSION",
-            "agent",
-            content,
-            refs=refs,
-            artifact_id=uuid5(self.lease.execution_id, key),
-        )
-        completion = Completion(
-            execution_status="SUCCEEDED",
-            end_reason="COMPLETED",
-            output_refs=[str(conclusion.artifact_id)],
-            status_summary="Read-only diagnosis completed.",
-        )
-        await self._finish(completion, accepted=True)
-        return success(
-            decision.type,
-            completion.status_summary,
-            {
-                "artifact_ref": str(conclusion.artifact_id),
-                "unresolved_items": cast(JsonValue, decision.unresolved_items),
-            },
-        )
 
     async def _yield(self, decision: Yield) -> DecisionResult:
         artifact = await self._append(

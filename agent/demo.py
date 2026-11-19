@@ -106,6 +106,7 @@ async def main() -> int:
                 agent_producer=actor_id,
                 budget=ExecutionBudget(ExecutionLimits()),
                 service_id=CONSUMER,
+                initial_skill="consumer-regression",
             )
             print(json.dumps(scope.model_dump(mode="json")), flush=True)
             result = await run_agent(
