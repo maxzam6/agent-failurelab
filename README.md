@@ -110,6 +110,10 @@ FROM runtime.artifacts WHERE execution_id = '<execution-id>' ORDER BY created_at
 
 `SUCCEEDED` 表示该次只读诊断达到证据检查条件。外部回滚及恢复属于 M2 和 M3。Agent State 的 `context_index` 只保留索引，内存缓存随本次执行结束释放。自动测试用 Fake LLM 和真实 PostgreSQL 核对工具和持久化，真实模型需要单独运行上述演示。
 
+`consumer-regression` v2 在每轮提供当前执行的部署与解析错误观测引用，以及两类证据是否已匹配。Agent 仍判断证据的解释、调查顺序和最终报告内容。Ledger 可将当前判断所需的问题标为 `CORE`，将可随报告披露的待核实事项标为 `FOLLOW_UP`。查询其他服务或单次跨度超过 24 小时的日志时，Agent 需说明矛盾证据或可能改变的恢复建议，并引用有本次执行工具观测支撑的未解决 Ledger 条目。Gateway 继续独立验证资源权限。工具预算仍为 8 次。
+
+同一 Execution 内，参数等价、结果完整且缓存仍可读取的消费组指标查询复用原观察。显式说明刷新目的后可派发新查询。模型可引用 Python 根据来源时间戳计算的间隔，单次指标快照只支撑观测点的状态。只读诊断的恢复部分先列核验步骤，回滚等操作需要在核验后另行决策。
+
 ## 检查与测试
 
 ```powershell

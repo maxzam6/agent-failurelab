@@ -65,10 +65,21 @@ class SelectSkill(Proposal):
     purpose: ShortText
 
 
+class ScopeExpansion(Proposal):
+    item_id: UUID
+    trigger: Literal["CONTRADICTORY_EVIDENCE", "CHANGES_RECOMMENDATION"]
+    reason: ShortText
+
+
 class CallTool(Proposal):
     type: Literal["CALL_TOOL"]
     tool_name: Name
     arguments: Annotated[dict[str, JsonValue], Field(max_length=16)]
+    expansion: ScopeExpansion | None = None
+    refresh_reason: ShortText | None = Field(
+        default=None,
+        description="For a metrics re-read, state why an earlier snapshot is insufficient.",
+    )
 
 
 class AddItem(Proposal):
@@ -81,6 +92,7 @@ class AddItem(Proposal):
     )
     finding: Finding
     artifact_refs: Refs
+    priority: Literal["CORE", "FOLLOW_UP"] | None = None
 
 
 class ItemChanges(Proposal):
@@ -88,6 +100,7 @@ class ItemChanges(Proposal):
     status: ShortText | None = None
     finding: Finding | None = None
     artifact_refs: Refs | None = None
+    priority: Literal["CORE", "FOLLOW_UP"] | None = None
 
     @model_validator(mode="after")
     def check_changes(self) -> Self:
@@ -127,6 +140,9 @@ class Complete(Proposal):
     )
     evidence_refs: Annotated[list[UUID], Field(min_length=1, max_length=MAX_REFS)]
     unresolved_items: Unresolved
+    unresolved_item_ids: Annotated[list[UUID], Field(max_length=20)] = Field(
+        default_factory=list
+    )
 
 
 class Yield(Proposal):

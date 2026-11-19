@@ -1084,6 +1084,190 @@ async def test_duplicate_question_updates_original_gap_and_keeps_history(
     assert isinstance(before, dict) and before["status"] == gap.status
 
 
+async def test_progress_and_evidence_backed_scope_expansion(
+    investigation: tuple[DecisionOrchestrator, PostgresRuntime, PostgresRuntime],
+) -> None:
+    agent, store, _ = investigation
+    empty = await agent.read_ledger()
+    assert agent.investigation_progress(empty)["evidence_floor"] == "NOT_YET_MET"
+    outside = tool("get_service_health", service_id=PROJECTION)
+    denied = await dispatch(agent, outside)
+    assert (
+        denied.error and denied.error.code == "INVESTIGATION_SCOPE_EXPANSION_REQUIRED"
+    )
+    now = datetime.now(UTC)
+    wide_logs = await dispatch(
+        agent,
+        tool(
+            "query_service_logs",
+            service_id=CONSUMER,
+            start=(now - timedelta(days=2)).isoformat(),
+            end=now.isoformat(),
+        ),
+    )
+    assert wide_logs.error and wide_logs.error.code == denied.error.code
+    assert agent.budget.tool_calls == 0
+    history = await dispatch(agent, tool("get_deployment_history", service_id=CONSUMER))
+    assert agent.investigation_progress(empty)["evidence_floor"] == "NOT_YET_MET"
+    log = await dispatch(agent, logs())
+    progress = agent.investigation_progress(empty)
+    assert progress["evidence_floor"] == "CORRELATION_READY"
+    match = progress["match"]
+    assert isinstance(match, dict)
+    assert match["evidence_refs"] == [last_ref(history.output), last_ref(log.output)]
+    assert match["deployment_to_error_seconds"] == 20
+    assert match["matched_log_sample_errors_after_deploy_seconds"] == [20, 40, 60]
+    assert progress["observations_by_tool"] == {
+        "get_deployment_history": [last_ref(history.output)],
+        "query_service_logs": [last_ref(log.output)],
+    }
+    await dispatch(
+        agent,
+        proposal(
+            "UPDATE_LEDGER",
+            base_revision=0,
+            operations=[
+                {
+                    "type": "ADD",
+                    "question": "Would independent projection failure change recovery order?",
+                    "status": "OPEN",
+                    "priority": "CORE",
+                    "finding": "Assess independent impact before recommending recovery.",
+                    "artifact_refs": [],
+                }
+            ],
+        ),
+    )
+    ledger = await agent.read_ledger()
+    [gap] = ledger.items
+    assert agent.investigation_progress(ledger)["unresolved_item_ids"] == [
+        str(gap.item_id)
+    ]
+    unsupported = await dispatch(
+        agent,
+        proposal(
+            "UPDATE_LEDGER",
+            base_revision=ledger.revision,
+            operations=[
+                {
+                    "type": "UPDATE",
+                    "item_id": str(gap.item_id),
+                    "changes": {"status": "PARTIAL"},
+                },
+            ],
+        ),
+    )
+    assert unsupported.error and unsupported.error.code == "LEDGER_EVIDENCE_REQUIRED"
+    expansion = {
+        "item_id": str(gap.item_id),
+        "trigger": "CHANGES_RECOMMENDATION",
+        "reason": "Independent projection failure would require separate remediation.",
+    }
+    expanded = proposal(
+        "CALL_TOOL",
+        tool_name="get_service_health",
+        arguments={"service_id": PROJECTION},
+        expansion=expansion,
+    )
+    denied = await dispatch(agent, expanded)
+    assert (
+        denied.error and denied.error.code == "INVESTIGATION_SCOPE_EXPANSION_REQUIRED"
+    )
+    assert agent.budget.tool_calls == 2
+    await dispatch(
+        agent,
+        proposal(
+            "UPDATE_LEDGER",
+            base_revision=1,
+            operations=[
+                {
+                    "type": "UPDATE",
+                    "item_id": str(gap.item_id),
+                    "changes": {
+                        "priority": "FOLLOW_UP",
+                        "artifact_refs": [last_ref(log.output)],
+                    },
+                }
+            ],
+        ),
+    )
+    [gap] = (await agent.read_ledger()).items
+    assert gap.priority == "FOLLOW_UP"
+    result = await dispatch(agent, expanded)
+    assert result.status == "SUCCEEDED" and agent.budget.tool_calls == 3
+    forbidden = await dispatch(
+        agent,
+        proposal(
+            "CALL_TOOL",
+            tool_name="get_service_health",
+            arguments={"service_id": "outside-gateway-scope"},
+            expansion=expansion,
+        ),
+    )
+    assert forbidden.error and forbidden.error.code == "TOOL_RESOURCE_DENIED"
+    assert agent.budget.tool_calls == 3
+    rows = await store.list_artifacts(
+        task_id=agent.scope.task_id, action_node_id=agent.scope.action_node_id
+    )
+    invocations = [
+        row
+        for row in rows
+        if row.artifact_type == "TOOL_INVOCATION" and row.source == "get_service_health"
+    ]
+    assert len(invocations) == 2
+    for invocation in invocations:
+        assert isinstance(invocation.content, dict)
+        assert invocation.content["scope_expansion"] == expansion
+
+
+async def test_metrics_reuse_preserves_scope_and_timestamps(
+    investigation: tuple[DecisionOrchestrator, PostgresRuntime, PostgresRuntime],
+) -> None:
+    agent, store, _ = investigation
+    arguments = {"group_id": GROUP, "partition": 0}
+    first = await dispatch(agent, tool("get_consumer_group_metrics", **arguments))
+    repeat = await dispatch(
+        agent, tool("get_consumer_group_metrics", **arguments, limit=20, cursor=None)
+    )
+    assert first.status == repeat.status == "SUCCEEDED"
+    assert last_ref(first.output) == last_ref(repeat.output)
+    assert isinstance(repeat.output, dict) and repeat.output["reused"] is True
+    assert agent.budget.tool_calls == 1
+    metrics = agent.investigation_progress(await agent.read_ledger())[
+        "consumer_metrics"
+    ]
+    assert isinstance(metrics, dict) and metrics["artifact_ref"] == last_ref(
+        first.output
+    )
+    snapshots = metrics["snapshots"]
+    assert isinstance(snapshots, list) and len(snapshots) == 1
+    snapshot = snapshots[0]
+    assert isinstance(snapshot, dict)
+    assert snapshot["offset_to_watermark_update_seconds"] == 700
+    assert snapshot["lag"] == 330
+
+    expanded = await dispatch(agent, tool("get_consumer_group_metrics", group_id=GROUP))
+    assert expanded.status == "SUCCEEDED"
+    assert last_ref(expanded.output) != last_ref(first.output)
+    refreshed = await dispatch(
+        agent,
+        proposal(
+            "CALL_TOOL",
+            tool_name="get_consumer_group_metrics",
+            arguments=arguments,
+            refresh_reason="Check the offset after a reported consumer restart.",
+        ),
+    )
+    assert refreshed.status == "SUCCEEDED"
+    assert last_ref(refreshed.output) != last_ref(first.output)
+    assert agent.budget.tool_calls == 3
+    rows = await store.list_artifacts(
+        task_id=agent.scope.task_id, action_node_id=agent.scope.action_node_id
+    )
+    assert sum(row.artifact_type == "TOOL_INVOCATION" for row in rows) == 3
+    assert sum(row.artifact_type == "OBSERVATION" for row in rows) == 3
+
+
 @pytest.mark.parametrize("gap_status", ["Gap: incomplete", "OPEN", "PARTIAL"])
 async def test_completion_requires_gap_disclosure_without_erasing_alternatives(
     investigation: tuple[DecisionOrchestrator, PostgresRuntime, PostgresRuntime],
@@ -1134,13 +1318,27 @@ async def test_completion_requires_gap_disclosure_without_erasing_alternatives(
     )
     assert execution.execution_status == "RUNNING"
 
+    invalid = await dispatch(
+        agent,
+        proposal(
+            "COMPLETE",
+            conclusion="The observed timing supports a deployment-regression hypothesis.",
+            evidence_refs=refs,
+            unresolved_items=[],
+            unresolved_item_ids=[str(uuid4())],
+        ),
+    )
+    assert invalid.error and invalid.error.code == "LEDGER_ITEM_INVALID"
     accepted = await dispatch(
         agent,
         proposal(
             "COMPLETE",
             conclusion="The observed timing supports a deployment-regression hypothesis; upstream alternatives remain open.",
             evidence_refs=refs,
-            unresolved_items=[question, "Rollback not performed or verified"],
+            unresolved_items=["Rollback not performed or verified"]
+            if gap_status == "PARTIAL"
+            else [question, "Rollback not performed or verified"],
+            unresolved_item_ids=[str(gap.item_id)] if gap_status == "PARTIAL" else [],
         ),
     )
     assert accepted.status == "SUCCEEDED"
@@ -1152,10 +1350,11 @@ async def test_completion_requires_gap_disclosure_without_erasing_alternatives(
     assert conclusion.content["causal_root_cause_verified"] is False
     assert conclusion.content["rollback_or_recovery_verified"] is False
     assert conclusion.content["evidence_assessment"] == "CORRELATION_ONLY"
-    assert conclusion.content["unresolved_items"] == [
-        question,
-        "Rollback not performed or verified",
-    ]
+    disclosed = conclusion.content["unresolved_items"]
+    assert isinstance(disclosed, list)
+    assert sorted(str(item) for item in disclosed) == sorted(
+        [question, "Rollback not performed or verified"]
+    )
     assert conclusion.content["unresolved_ledger_item_refs"] == [str(gap.item_id)]
     assert conclusion.content["ledger_revision"] == 1
     assert (await agent.read_ledger()).items[0].status == gap_status

@@ -60,6 +60,16 @@ class MetricsInput(PageInput):
     partition: Annotated[int, Field(strict=True, ge=0)] | None = None
 
 
+def metrics_query_key(arguments: dict[str, JsonValue]) -> str | None:
+    """Normalize equivalent filters while preserving pagination and scope."""
+    try:
+        return MetricsInput.model_validate_json(
+            json.dumps(arguments, allow_nan=False)
+        ).model_dump_json()
+    except (ValidationError, ValueError, TypeError, RecursionError):
+        return None  # Leave rejection and error reporting to the Gateway.
+
+
 class Observation(BaseModel):
     model_config = ConfigDict(extra="allow")
 

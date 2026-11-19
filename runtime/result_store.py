@@ -77,6 +77,9 @@ class LedgerItem(Record):
     status: str
     finding: str
     artifact_refs: list[UUID]
+    priority: Literal["CORE", "FOLLOW_UP"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class ActionLedger(Record):

@@ -3,7 +3,7 @@
 import asyncio
 import json
 from collections.abc import Mapping
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import cast
 from uuid import UUID, uuid4, uuid5
 
@@ -39,10 +39,15 @@ from agent.decisions import (
     UpdateLedger,
     Yield,
 )
-from agent.diagnosis import verify_consumer_regression
+from agent.diagnosis import (
+    consumer_regression_match,
+    summarize_consumer_metrics,
+    verify_consumer_regression,
+)
 from agent.skill_registry import Skill, SkillRegistry
 from agent.state import AgentState
 from gateway.executor import ToolExecutor
+from gateway.sandbox_tools import metrics_query_key
 from runtime.result_store import (
     ActionLedger,
     ActionWriterConflict,
@@ -63,6 +68,12 @@ from runtime.result_store import (
 )
 
 WRITE_TRANSPORT_ERRORS = (TimeoutError, ConnectionError, DBAPIError)
+CORE_EVIDENCE_SOURCES = (
+    "get_deployment_history",
+    "query_service_logs",
+)
+INITIAL_LOG_WINDOW = timedelta(days=1)
+METRICS_TOOL = "get_consumer_group_metrics"
 
 
 def _write_ack_unknown(error: BaseException) -> bool:
@@ -187,6 +198,9 @@ class DecisionOrchestrator:
         self._service_id = service_id
         self.selected_skill: Skill | None = None
         self._artifact_refs: list[UUID] = []
+        self._core_observations: list[Artifact] = []
+        self._metrics_cache_refs: dict[str, UUID] = {}
+        self._metrics_summary: dict[str, JsonValue] | None = None
         self._lease_lock = asyncio.Lock()
         self.finalized = False
         self.stopping = False
@@ -206,6 +220,29 @@ class DecisionOrchestrator:
             plan_version_id=self.scope.plan_version_id,
             action_node_id=self.scope.action_node_id,
         )
+
+    def investigation_progress(self, ledger: ActionLedger) -> dict[str, JsonValue]:
+        match = consumer_regression_match(
+            self._core_observations, self._service_id, self._tool_stores.keys()
+        )
+        return {
+            "evidence_floor": "CORRELATION_READY" if match else "NOT_YET_MET",
+            "match": match,
+            "consumer_metrics": self._metrics_summary,
+            "unresolved_item_ids": [
+                str(item.item_id)
+                for item in ledger.items
+                if _unresolved_ledger_item(item)
+            ],
+            "observations_by_tool": {
+                source: [
+                    str(artifact.artifact_id)
+                    for artifact in self._core_observations
+                    if artifact.source == source
+                ]
+                for source in CORE_EVIDENCE_SOURCES
+            },
+        }
 
     def state_update(self) -> dict[str, object]:
         return {
@@ -481,12 +518,88 @@ class DecisionOrchestrator:
         )
         return found[0] if found else None
 
+    def _outside_initial_scope(self, decision: CallTool) -> bool:
+        service = decision.arguments.get("service_id")
+        if isinstance(service, str) and service != self._service_id:
+            return True
+        if decision.tool_name == "query_service_logs":
+            start, end = decision.arguments.get("start"), decision.arguments.get("end")
+            if isinstance(start, str) and isinstance(end, str):
+                try:
+                    return (
+                        datetime.fromisoformat(end) - datetime.fromisoformat(start)
+                        > INITIAL_LOG_WINDOW
+                    )
+                except (ValueError, TypeError):
+                    # Gateway validates malformed or timezone-incompatible dates.
+                    return False
+        return False
+
+    async def _check_scope_expansion(self, decision: CallTool) -> None:
+        expansion = decision.expansion
+        if expansion is not None:
+            ledger = await self.read_ledger()
+            item = next(
+                (item for item in ledger.items if item.item_id == expansion.item_id),
+                None,
+            )
+            if item is not None and _unresolved_ledger_item(item):
+                evidence = await self._artifacts(item.artifact_refs)
+                if any(
+                    row.execution_id == self.lease.execution_id
+                    and row.artifact_type == "OBSERVATION"
+                    and row.producer_kind == "TOOL"
+                    and row.producer_id in self._tool_stores
+                    and isinstance(row.content, dict)
+                    and "error_code" not in row.content
+                    for row in evidence
+                ):
+                    return
+        raise DecisionRejected(
+            "INVESTIGATION_SCOPE_EXPANSION_REQUIRED",
+            "Link an open or partial Ledger item backed by a tool observation from "
+            "this execution. State the conflicting evidence or which recovery "
+            "recommendation could change; otherwise keep this as a follow-up.",
+        )
+
     async def _call_tool(self, decision: CallTool) -> DecisionResult:
+        invocation_content: dict[str, JsonValue] = {
+            "tool": decision.tool_name,
+            "phase": "PROPOSED",
+        }
+        if self._outside_initial_scope(decision):
+            await self._check_scope_expansion(decision)
+            assert decision.expansion is not None
+            invocation_content["scope_expansion"] = decision.expansion.model_dump(
+                mode="json"
+            )
+        metrics_key = (
+            metrics_query_key(decision.arguments)
+            if decision.tool_name == METRICS_TOOL
+            else None
+        )
+        if metrics_key is not None:
+            if decision.refresh_reason is not None:
+                invocation_content["refresh_reason"] = decision.refresh_reason
+                self._metrics_cache_refs.pop(metrics_key, None)
+            elif (cache_ref := self._metrics_cache_refs.get(metrics_key)) is not None:
+                hit = self.cache.get(cache_ref)
+                if isinstance(hit, CacheHit):
+                    return success(
+                        decision.type,
+                        "Reused the persisted consumer metrics snapshot; no new query ran.",
+                        {
+                            "artifact_ref": str(hit.metadata.artifact_refs[0]),
+                            "cache_ref": str(cache_ref),
+                            "observation": hit.content,
+                            "reused": True,
+                        },
+                    )
         # Persist the proposal before any external dispatch. Arguments are validated by Gateway.
         invocation = await self._append(
             "TOOL_INVOCATION",
             decision.tool_name,
-            {"tool": decision.tool_name, "phase": "PROPOSED"},
+            invocation_content,
         )
         outcome = await self.gateway.execute(
             decision.tool_name,
@@ -521,6 +634,10 @@ class DecisionOrchestrator:
             refs=(invocation.artifact_id,),
             producer=outcome.producer_id,
         )
+        if decision.tool_name in CORE_EVIDENCE_SOURCES:
+            self._core_observations.append(artifact)
+        elif metrics_key is not None:
+            self._metrics_summary = summarize_consumer_metrics(artifact)
         data = response.payload if isinstance(response.payload, dict) else {}
         metadata = CacheMetadata(
             description=decision.tool_name,
@@ -537,6 +654,8 @@ class DecisionOrchestrator:
         result: dict[str, JsonValue] = {"artifact_ref": str(artifact.artifact_id)}
         try:
             index = self.cache.put(response.payload, metadata)
+            if metrics_key is not None and metadata.completeness == "COMPLETE":
+                self._metrics_cache_refs[metrics_key] = index.cache_ref
             result["cache_ref"] = str(index.cache_ref)
             result["observation"] = response.payload
         except CacheEntryTooLarge:
@@ -575,7 +694,8 @@ class DecisionOrchestrator:
         ledger = await self.read_ledger()
         if ledger.revision != decision.base_revision:
             return self._conflict(ledger)
-        items = {item.item_id: item for item in ledger.items}
+        previous = {item.item_id: item for item in ledger.items}
+        items = previous.copy()
         touched: set[UUID] = set()
         refs: list[UUID] = []
         for operation in decision.operations:
@@ -620,6 +740,17 @@ class DecisionOrchestrator:
         if list(items.values()) == ledger.items:
             raise DecisionRejected(
                 "LEDGER_PATCH_NO_CHANGE", "Patch would not change the Ledger."
+            )
+        if any(
+            item.status in {"PARTIAL", "RESOLVED"}
+            and not item.artifact_refs
+            and item != previous.get(item.item_id)
+            for item in items.values()
+        ):
+            raise DecisionRejected(
+                "LEDGER_EVIDENCE_REQUIRED",
+                "Reference the evidence for answered parts of a PARTIAL or RESOLVED item. "
+                "Keep the item OPEN when no evidence answers it yet.",
             )
         await self._artifacts(refs)
         update = LedgerUpdate(
@@ -666,10 +797,17 @@ class DecisionOrchestrator:
             )
         ledger = await self.read_ledger()
         unresolved = [item for item in ledger.items if _unresolved_ledger_item(item)]
+        disclosed_ids = set(decision.unresolved_item_ids)
+        if disclosed_ids - {item.item_id for item in ledger.items}:
+            raise DecisionRejected(
+                "LEDGER_ITEM_INVALID",
+                "Use the current investigation_progress.unresolved_item_ids.",
+            )
         missing = [
             item
             for item in unresolved
-            if not any(
+            if item.item_id not in disclosed_ids
+            and not any(
                 _question_key(item.question) in _question_key(disclosure)
                 for disclosure in decision.unresolved_items
             )
@@ -688,6 +826,7 @@ class DecisionOrchestrator:
                             "item_id": str(item.item_id),
                             "question": item.question,
                             "status": item.status,
+                            "priority": item.priority,
                         }
                         for item in missing
                     ],
@@ -695,7 +834,18 @@ class DecisionOrchestrator:
             )
         content: JsonValue = {
             "diagnosis": decision.conclusion,
-            "unresolved_items": list(decision.unresolved_items),
+            "unresolved_items": list(
+                dict.fromkeys(
+                    [
+                        *decision.unresolved_items,
+                        *(
+                            item.question
+                            for item in unresolved
+                            if item.item_id in disclosed_ids
+                        ),
+                    ]
+                )
+            ),
             "scope": "READ_ONLY_DIAGNOSIS",
             "rollback_or_recovery_verified": False,
             "causal_root_cause_verified": False,

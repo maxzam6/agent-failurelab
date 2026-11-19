@@ -143,6 +143,7 @@ class _Loop:
                     for entry in self.agent.cache.get_index()
                 ],
                 "budget": budget.remaining(),
+                "investigation_progress": self.agent.investigation_progress(ledger),
                 "selected_skill": self.agent.selected_skill.model_dump(mode="json")
                 if self.agent.selected_skill
                 else None,
@@ -237,6 +238,9 @@ _PROPOSAL_FIELDS = frozenset(
         "skill_name",
         "tool_name",
         "arguments",
+        "expansion",
+        "trigger",
+        "refresh_reason",
         "base_revision",
         "operations",
         "item_id",
@@ -244,9 +248,11 @@ _PROPOSAL_FIELDS = frozenset(
         "question",
         "status",
         "finding",
+        "priority",
         "conclusion",
         "evidence_refs",
         "unresolved_items",
+        "unresolved_item_ids",
         "reason",
     }
 )
