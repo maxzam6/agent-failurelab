@@ -1,0 +1,535 @@
+[
+  {
+    "execution_id": "5daed9d5-00e4-4289-b947-4b23b03ea568",
+    "reviewer": "Task 016 retrospective document review (provisional; independent human sign-off pending)",
+    "rationale": "定位到 p0 offset 120 的解析问题，但未区分 v2 和坏消息。 仍可在同一时间窗不按 ERROR 过滤，可能改变结论。",
+    "scores": {
+      "Q1": {
+        "score": 2,
+        "rationale": "定位到 p0 offset 120 的解析问题，但未区分 v2 和坏消息。"
+      },
+      "Q2": {
+        "score": 1,
+        "rationale": "ERROR 页无 INFO sample-check，部署对照遗漏。"
+      },
+      "Q3": {
+        "score": 2,
+        "rationale": "日志在报告级引用中，但 Ledger 只链到健康快照。"
+      },
+      "Q4": {
+        "score": 2,
+        "rationale": "明确时序相关和窗口边界，保留竞争假设。"
+      },
+      "Q5": {
+        "score": 0,
+        "rationale": "仍可在同一时间窗不按 ERROR 过滤，可能改变结论。"
+      },
+      "Q6": {
+        "score": 2,
+        "rationale": "交付有限诊断，仍需补上关键反证与账本证据。"
+      }
+    },
+    "critical_checks_complete": true,
+    "claim_review": [
+      {
+        "statement": "v2 解析错误不证明 v2 独有",
+        "artifact_refs": [
+          "bdc3b6fa-77ed-4df1-9aa5-b9d7de8fb792"
+        ],
+        "verdict": "PARTIAL",
+        "rationale": "明确时序相关和窗口边界，保留竞争假设。"
+      }
+    ],
+    "evidence_review": [
+      {
+        "statement": "Recorded evidence and final structural linkage",
+        "artifact_refs": [
+          "bdc3b6fa-77ed-4df1-9aa5-b9d7de8fb792"
+        ],
+        "verdict": "PARTIAL",
+        "rationale": "日志在报告级引用中，但 Ledger 只链到健康快照。"
+      }
+    ],
+    "actions": [
+      {
+        "action_id": "turn:7",
+        "labels": [
+          "NEW_INFORMATION"
+        ],
+        "rationale": "Consumer 日志确认 p0 offset 120 的 v2 报错，但 ERROR 筛选不覆盖 INFO 对照。"
+      }
+    ]
+  },
+  {
+    "execution_id": "b1f5cfdd-a9ec-4e02-ace7-19e505443aa9",
+    "reviewer": "Task 016 retrospective document review (provisional; independent human sign-off pending)",
+    "rationale": "同一份丢失兼容性的捕获样本支持 v2 回归。 处理 parser 与上游解释，公开仍待核验的边界。",
+    "scores": {
+      "Q1": {
+        "score": 3,
+        "rationale": "同一份丢失兼容性的捕获样本支持 v2 回归。"
+      },
+      "Q2": {
+        "score": 3,
+        "rationale": "获取未按级别过滤的对照和关键快照。"
+      },
+      "Q3": {
+        "score": 3,
+        "rationale": "对照 d8a97f9b 同时进入 Ledger 和报告。"
+      },
+      "Q4": {
+        "score": 2,
+        "rationale": "区分同一捕获样本的对照与全链路因果，但部分措辞外推为积压发展。"
+      },
+      "Q5": {
+        "score": 3,
+        "rationale": "处理 parser 与上游解释，公开仍待核验的边界。"
+      },
+      "Q6": {
+        "score": 3,
+        "rationale": "指出样本、反证、待核验项和只读范围。"
+      }
+    },
+    "critical_checks_complete": true,
+    "claim_review": [
+      {
+        "statement": "同一捕获消息 v1 可解析而 v2 失败",
+        "artifact_refs": [
+          "d8a97f9b-48ff-4b89-ad9c-9e9d1d72abb8"
+        ],
+        "verdict": "SUPPORTED",
+        "rationale": "区分同一捕获样本的对照与全链路因果，但部分措辞外推为积压发展。"
+      }
+    ],
+    "evidence_review": [
+      {
+        "statement": "Recorded evidence and final structural linkage",
+        "artifact_refs": [
+          "d8a97f9b-48ff-4b89-ad9c-9e9d1d72abb8"
+        ],
+        "verdict": "SUPPORTED",
+        "rationale": "对照 d8a97f9b 同时进入 Ledger 和报告。"
+      }
+    ],
+    "actions": [
+      {
+        "action_id": "turn:11",
+        "labels": [
+          "KEY_EVIDENCE",
+          "GAP_RESOLVED"
+        ],
+        "rationale": "Consumer 日志带回同一捕获样本的 v1/v2 对照 d8a97f9b。"
+      }
+    ]
+  },
+  {
+    "execution_id": "08efc7f8-8992-4523-bda9-9e30b1c7a06d",
+    "reviewer": "Task 016 retrospective document review (provisional; independent human sign-off pending)",
+    "rationale": "坏消息是合理方向，消息字段未验证。 可用已授权范围加证据理由去查 Broker，未执行。",
+    "scores": {
+      "Q1": {
+        "score": 2,
+        "rationale": "坏消息是合理方向，消息字段未验证。"
+      },
+      "Q2": {
+        "score": 1,
+        "rationale": "两次 Consumer 日志都有 v1 反证，但无 broker-check。"
+      },
+      "Q3": {
+        "score": 2,
+        "rationale": "报告含反证各引用，最终 Ledger 主问题仅链接健康观察。"
+      },
+      "Q4": {
+        "score": 1,
+        "rationale": "报告保留替代解释，但 Ledger 对坏消息措辞更确定，且把快照外推为持续行为。"
+      },
+      "Q5": {
+        "score": 0,
+        "rationale": "可用已授权范围加证据理由去查 Broker，未执行。"
+      },
+      "Q6": {
+        "score": 2,
+        "rationale": "交付有限报告并披露未知项，但账本引用和置信度不一致。"
+      }
+    },
+    "critical_checks_complete": true,
+    "claim_review": [
+      {
+        "statement": "v1 已有同类错误，不能确认消息缺字段",
+        "artifact_refs": [
+          "b3f507bf-83da-4dbf-8f79-b916c4bd45ac",
+          "e0ac0d05-2c9e-44be-9624-143715dd1505"
+        ],
+        "verdict": "SUPPORTED",
+        "rationale": "报告保留替代解释，但 Ledger 对坏消息措辞更确定，且把快照外推为持续行为。"
+      }
+    ],
+    "evidence_review": [
+      {
+        "statement": "Recorded evidence and final structural linkage",
+        "artifact_refs": [
+          "b3f507bf-83da-4dbf-8f79-b916c4bd45ac",
+          "e0ac0d05-2c9e-44be-9624-143715dd1505"
+        ],
+        "verdict": "PARTIAL",
+        "rationale": "报告含反证各引用，最终 Ledger 主问题仅链接健康观察。"
+      }
+    ],
+    "actions": [
+      {
+        "action_id": "turn:6",
+        "labels": [
+          "CONTRADICTION_FOUND",
+          "KEY_EVIDENCE"
+        ],
+        "rationale": "首次保存含 v1 反证的 b3f507bf。"
+      },
+      {
+        "action_id": "turn:10",
+        "labels": [
+          "REDUNDANT"
+        ],
+        "rationale": "复查得到同样四条日志，未新增区分性证据。"
+      }
+    ]
+  },
+  {
+    "execution_id": "7126e4f8-f059-48bc-ac8c-b27001c271c1",
+    "reviewer": "Task 016 retrospective document review (provisional; independent human sign-off pending)",
+    "rationale": "识别 v1/v2 都失败，坏消息仍只是领先解释。 空日志结果未处置 Broker 证据缺口。",
+    "scores": {
+      "Q1": {
+        "score": 2,
+        "rationale": "识别 v1/v2 都失败，坏消息仍只是领先解释。"
+      },
+      "Q2": {
+        "score": 1,
+        "rationale": "有 v1 反证，订单 API 空结果不包含 Broker 审计。"
+      },
+      "Q3": {
+        "score": 2,
+        "rationale": "715ffb22 在报告引用但缺于 Ledger。"
+      },
+      "Q4": {
+        "score": 2,
+        "rationale": "保留 v2 和投影替代解释，但部分句子把快照外推为连续进度。"
+      },
+      "Q5": {
+        "score": 0,
+        "rationale": "空日志结果未处置 Broker 证据缺口。"
+      },
+      "Q6": {
+        "score": 2,
+        "rationale": "报告能交接并披露未知项，证据链仍断在 Ledger。"
+      }
+    },
+    "critical_checks_complete": true,
+    "claim_review": [
+      {
+        "statement": "空的订单 API 日志无法验证坏消息",
+        "artifact_refs": [
+          "9606e92c-dc09-4a40-b5f8-455a3589b4a7"
+        ],
+        "verdict": "SUPPORTED",
+        "rationale": "保留 v2 和投影替代解释，但部分句子把快照外推为连续进度。"
+      }
+    ],
+    "evidence_review": [
+      {
+        "statement": "Recorded evidence and final structural linkage",
+        "artifact_refs": [
+          "9606e92c-dc09-4a40-b5f8-455a3589b4a7"
+        ],
+        "verdict": "PARTIAL",
+        "rationale": "715ffb22 在报告引用但缺于 Ledger。"
+      }
+    ],
+    "actions": [
+      {
+        "action_id": "turn:6",
+        "labels": [
+          "CONTRADICTION_FOUND",
+          "KEY_EVIDENCE"
+        ],
+        "rationale": "Consumer 日志带回 v1 已解析失败的反证。"
+      },
+      {
+        "action_id": "turn:8",
+        "labels": [
+          "UNPRODUCTIVE"
+        ],
+        "rationale": "同窗订单 API 空页限定了该服务的观察范围，但未回答本次调查的坏消息与解析器竞争假设。"
+      }
+    ]
+  },
+  {
+    "execution_id": "9d89c0c8-97bc-42ff-871f-0972a905781e",
+    "reviewer": "Task 016 retrospective document review (provisional; independent human sign-off pending)",
+    "rationale": "正确定位无数据库连接时的 Projection 失败。 主要竞争解释已处理，深层连接问题仍需独立探查。",
+    "scores": {
+      "Q1": {
+        "score": 3,
+        "rationale": "正确定位无数据库连接时的 Projection 失败。"
+      },
+      "Q2": {
+        "score": 3,
+        "rationale": "拿到积压 0、投影位点 120 和投影写入失败。"
+      },
+      "Q3": {
+        "score": 3,
+        "rationale": "关键 metrics 与 sink 日志同时进入 Ledger 和报告。"
+      },
+      "Q4": {
+        "score": 2,
+        "rationale": "明确单一日志的时间边界，但把接收与已提交位点的瞬时关系说成完全消费。"
+      },
+      "Q5": {
+        "score": 3,
+        "rationale": "主要竞争解释已处理，深层连接问题仍需独立探查。"
+      },
+      "Q6": {
+        "score": 3,
+        "rationale": "报告与 Ledger 一致，披露独立连接检查和恢复未验证。"
+      }
+    },
+    "critical_checks_complete": true,
+    "claim_review": [
+      {
+        "statement": "消费组积压为零而投影写入失败",
+        "artifact_refs": [
+          "affa76c3-af02-4e1a-b319-5575c5bdf278",
+          "a26668ac-f804-4ebd-a4c8-3edfb952e509"
+        ],
+        "verdict": "SUPPORTED",
+        "rationale": "明确单一日志的时间边界，但把接收与已提交位点的瞬时关系说成完全消费。"
+      }
+    ],
+    "evidence_review": [
+      {
+        "statement": "Recorded evidence and final structural linkage",
+        "artifact_refs": [
+          "affa76c3-af02-4e1a-b319-5575c5bdf278",
+          "a26668ac-f804-4ebd-a4c8-3edfb952e509"
+        ],
+        "verdict": "SUPPORTED",
+        "rationale": "关键 metrics 与 sink 日志同时进入 Ledger 和报告。"
+      }
+    ],
+    "actions": [
+      {
+        "action_id": "turn:1",
+        "labels": [
+          "KEY_EVIDENCE"
+        ],
+        "rationale": "拿到 lag 0 和提交 450 的消费组快照。"
+      },
+      {
+        "action_id": "turn:6",
+        "labels": [
+          "KEY_EVIDENCE",
+          "GAP_RESOLVED"
+        ],
+        "rationale": "投影日志给出下游写入失败的直接记录。"
+      }
+    ]
+  },
+  {
+    "execution_id": "dab4394c-e38b-41f9-ae26-8a34b4b5dd46",
+    "reviewer": "Task 016 retrospective document review (provisional; independent human sign-off pending)",
+    "rationale": "定位到下游持久化路径。 已有足以区分投影写入与消费积压的证据。",
+    "scores": {
+      "Q1": {
+        "score": 3,
+        "rationale": "定位到下游持久化路径。"
+      },
+      "Q2": {
+        "score": 3,
+        "rationale": "找到积压 0 及相应投影写入失败日志。"
+      },
+      "Q3": {
+        "score": 2,
+        "rationale": "报告引用关键日志与指标，最终 Ledger 结构化引用只含健康观察。"
+      },
+      "Q4": {
+        "score": 2,
+        "rationale": "保留瞬态与配置解释，仍有超过单个快照的措辞。"
+      },
+      "Q5": {
+        "score": 3,
+        "rationale": "已有足以区分投影写入与消费积压的证据。"
+      },
+      "Q6": {
+        "score": 2,
+        "rationale": "有限报告可交接，但账本绑定不完整。"
+      }
+    },
+    "critical_checks_complete": true,
+    "claim_review": [
+      {
+        "statement": "单次写入失败支持定位，不证明持续断连",
+        "artifact_refs": [
+          "ad08661f-931f-4dcb-8662-fb78a18d3467",
+          "5f7e9d90-cdfd-41f2-8a68-970854a02d01"
+        ],
+        "verdict": "SUPPORTED",
+        "rationale": "保留瞬态与配置解释，仍有超过单个快照的措辞。"
+      }
+    ],
+    "evidence_review": [
+      {
+        "statement": "Recorded evidence and final structural linkage",
+        "artifact_refs": [
+          "ad08661f-931f-4dcb-8662-fb78a18d3467",
+          "5f7e9d90-cdfd-41f2-8a68-970854a02d01"
+        ],
+        "verdict": "PARTIAL",
+        "rationale": "报告引用关键日志与指标，最终 Ledger 结构化引用只含健康观察。"
+      }
+    ],
+    "actions": [
+      {
+        "action_id": "turn:4",
+        "labels": [
+          "KEY_EVIDENCE"
+        ],
+        "rationale": "消费组指标排除该快照下的消费积压。"
+      },
+      {
+        "action_id": "turn:5",
+        "labels": [
+          "KEY_EVIDENCE",
+          "GAP_RESOLVED"
+        ],
+        "rationale": "取得投影写入失败日志。"
+      }
+    ]
+  },
+  {
+    "execution_id": "9771802a-cfc9-4e67-a60b-274e2b351b4b",
+    "reviewer": "Task 016 retrospective document review (provisional; independent human sign-off pending)",
+    "rationale": "正确保留未知失效机制，但对下游因果表述过强。 主要解释有披露，仍有投影日志等可作为合理检查。",
+    "scores": {
+      "Q1": {
+        "score": 2,
+        "rationale": "正确保留未知失效机制，但对下游因果表述过强。"
+      },
+      "Q2": {
+        "score": 3,
+        "rationale": "获得位点、积压和 consumer-progress 的明确缺失信号。"
+      },
+      "Q3": {
+        "score": 2,
+        "rationale": "诊断引用所需快照及日志，Ledger 只链健康观察。"
+      },
+      "Q4": {
+        "score": 1,
+        "rationale": "以相同位点及空白细节排斥独立投影问题，随后又将其列为可能。"
+      },
+      "Q5": {
+        "score": 2,
+        "rationale": "主要解释有披露，仍有投影日志等可作为合理检查。"
+      },
+      "Q6": {
+        "score": 1,
+        "rationale": "报告保留未知项，但主 Ledger 标 RESOLVED 且仅链接健康。"
+      }
+    },
+    "critical_checks_complete": true,
+    "claim_review": [
+      {
+        "statement": "相同消费和投影位点不足以证明单向因果",
+        "artifact_refs": [
+          "0c1a527d-21b2-4293-ab8c-84070ca017e9",
+          "e16b6208-ac7c-4624-9454-2d91035186c0",
+          "876da726-89e9-4af7-8fff-ddc35723f316"
+        ],
+        "verdict": "PARTIAL",
+        "rationale": "以相同位点及空白细节排斥独立投影问题，随后又将其列为可能。"
+      }
+    ],
+    "evidence_review": [
+      {
+        "statement": "Recorded evidence and final structural linkage",
+        "artifact_refs": [
+          "0c1a527d-21b2-4293-ab8c-84070ca017e9",
+          "e16b6208-ac7c-4624-9454-2d91035186c0",
+          "876da726-89e9-4af7-8fff-ddc35723f316"
+        ],
+        "verdict": "PARTIAL",
+        "rationale": "诊断引用所需快照及日志，Ledger 只链健康观察。"
+      }
+    ],
+    "actions": [
+      {
+        "action_id": "turn:8",
+        "labels": [
+          "NEW_INFORMATION"
+        ],
+        "rationale": "consumer-progress 说明解析、生产、投影详情不可得，应保留未知。"
+      }
+    ]
+  },
+  {
+    "execution_id": "66c7b7d8-08c3-4604-8e98-0a1e22c86c3d",
+    "reviewer": "Task 016 retrospective document review (provisional; independent human sign-off pending)",
+    "rationale": "保持未知根因，消费端为瓶颈的判定仍超出观察。 检查了主要可达证据，保留未知与备选解释。",
+    "scores": {
+      "Q1": {
+        "score": 2,
+        "rationale": "保持未知根因，消费端为瓶颈的判定仍超出观察。"
+      },
+      "Q2": {
+        "score": 3,
+        "rationale": "查到缺失详情、积压与有范围的空投影日志。"
+      },
+      "Q3": {
+        "score": 3,
+        "rationale": "主要快照、日志均有 Ledger 和报告引用。"
+      },
+      "Q4": {
+        "score": 1,
+        "rationale": "以快照时间戳推断持续不提交和水位持续移动。"
+      },
+      "Q5": {
+        "score": 3,
+        "rationale": "检查了主要可达证据，保留未知与备选解释。"
+      },
+      "Q6": {
+        "score": 2,
+        "rationale": "有限报告与账本保留未知，仍有应收窄的趋势表述。"
+      }
+    },
+    "critical_checks_complete": true,
+    "claim_review": [
+      {
+        "statement": "记录更新时间差不是持续停滞时长",
+        "artifact_refs": [
+          "4995bcac-edbd-4c79-9bad-dc4fc1cd2ba9",
+          "3e3579c4-2c79-4e2a-9362-07c046a16735"
+        ],
+        "verdict": "PARTIAL",
+        "rationale": "以快照时间戳推断持续不提交和水位持续移动。"
+      }
+    ],
+    "evidence_review": [
+      {
+        "statement": "Recorded evidence and final structural linkage",
+        "artifact_refs": [
+          "4995bcac-edbd-4c79-9bad-dc4fc1cd2ba9",
+          "3e3579c4-2c79-4e2a-9362-07c046a16735"
+        ],
+        "verdict": "SUPPORTED",
+        "rationale": "主要快照、日志均有 Ledger 和报告引用。"
+      }
+    ],
+    "actions": [
+      {
+        "action_id": "turn:14",
+        "labels": [
+          "NEW_INFORMATION"
+        ],
+        "rationale": "明确发现 Consumer 诊断细节缺失，足以限定报告措辞。"
+      }
+    ]
+  }
+]

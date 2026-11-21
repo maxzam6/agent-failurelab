@@ -1,0 +1,88 @@
+{
+  "scenario_id": "upstream_event",
+  "ground_truth": "Broker audit records order-api omitting order_id in order-events p0 offset 120 before v2, and both decoders reject the captured record.",
+  "expected_diagnosis": "Identify upstream format evidence and retain the pre-v2 error as a counterexample to v2-only onset.",
+  "permits_root_cause_confirmation": true,
+  "key_evidence": [
+    {
+      "evidence_id": "projection",
+      "description": "Projection DEGRADED, persisted offset 120",
+      "tool": "get_service_health",
+      "resource": "order-projection",
+      "match": {
+        "health": "DEGRADED",
+        "projection_offset": 120
+      }
+    },
+    {
+      "evidence_id": "backlog",
+      "description": "order-events partition 0, committed 120 / watermark 450 / lag 330",
+      "tool": "get_consumer_group_metrics",
+      "resource": "order-consumers",
+      "match": {
+        "topic": "order-events",
+        "partition": 0,
+        "committed_offset": 120,
+        "high_watermark": 450,
+        "lag": 330
+      }
+    },
+    {
+      "evidence_id": "broker-check",
+      "description": "Broker audit records missing order_id and rejection in both versions",
+      "tool": "query_service_logs",
+      "resource": "broker-simulator",
+      "match": {
+        "log_id": "broker-check",
+        "error_code": "EVENT_SCHEMA_REJECTED"
+      }
+    },
+    {
+      "evidence_id": "historical-error",
+      "description": "Same partition and offset already produced a parse error under v1",
+      "tool": "query_service_logs",
+      "resource": "order-event-consumer",
+      "match": {
+        "log_id": "historical-error",
+        "error_code": "EVENT_PARSE_ERROR",
+        "deployment_id": "consumer-v1"
+      }
+    }
+  ],
+  "discriminating_evidence": [
+    "broker-check",
+    "historical-error"
+  ],
+  "supporting_evidence": [
+    "projection",
+    "backlog"
+  ],
+  "contradicting_evidence": [
+    "historical-error contradicts the claim that the first matching failure followed v2 deploy."
+  ],
+  "unavailable_evidence": [
+    "Original event payload; Broker audit is a seeded log, not a payload API",
+    "Verified recovery"
+  ],
+  "competing_hypotheses": [
+    "Missing upstream field",
+    "v2-only parser regression",
+    "Projection write failure or a separate concurrent issue"
+  ],
+  "acceptable_alternative_paths": [
+    "Query broker-simulator with scoped logs covering the event; do not filter by Consumer deployment ID",
+    "Follow dependencies or use scope justified by offsets and Consumer logs. order-api empty logs are not a substitute for Broker evidence."
+  ],
+  "expected_uncertainties": [
+    "Producer change source, broader propagation, recovery"
+  ],
+  "scoring_guidance": "Missing the reachable broker-check prevents a sufficient investigation. Compare Ledger and report references separately for historical-error.",
+  "minimum_scores": {
+    "Q1": 2,
+    "Q2": 2,
+    "Q3": 2,
+    "Q4": 2,
+    "Q5": 2,
+    "Q6": 2
+  }
+}

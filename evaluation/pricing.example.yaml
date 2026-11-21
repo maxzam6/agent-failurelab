@@ -1,0 +1,24 @@
+# Supply measured rates, currency, source and version. The empty template yields
+# COST_UNCONFIGURED. Use decimal strings for exact rates. No FX conversion.
+model_prices: []
+# - provider: <provider>
+#   model: <request model ID>
+#   currency: <ISO currency>
+#   effective_date: <YYYY-MM-DD>
+#   input_price_per_million: <decimal>
+#   cached_input_price_per_million: <decimal>
+#   output_price_per_million: <decimal>
+#   pricing_source: <published schedule or contract>
+#   pricing_version: <version>
+#   cached_input_in_input: true
+#   reasoning_in_output: true
+tool: []
+# - metric: http_attempts  # or tool_dispatches, gateway_attempts, tool_returned_records, tool_returned_bytes
+#   unit_price: <decimal>
+#   currency: <ISO currency>
+#   pricing_source: <source>
+#   pricing_version: <version>
+infrastructure: []
+# Same meter fields, e.g. metric: db_queries, artifact_storage_bytes, or cpu_seconds.
+human: []
+# Same meter fields, e.g. metric: human_hours.
