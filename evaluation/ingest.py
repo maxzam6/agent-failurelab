@@ -21,6 +21,7 @@ class Run:
     artifact_ids: set[str] = field(default_factory=set)
     report_refs: set[str] | None = None
     ledger_refs: set[str] | None = None
+    artifact_inventory_complete: bool = False
     events: list[Event] = field(default_factory=list)
     actions: list[dict[str, str]] = field(default_factory=list)
 
@@ -76,6 +77,27 @@ def refs(items: list[Event], field_name: str) -> set[str]:
     }
 
 
+def recorded_refs(record: Event, key: str) -> set[str] | None:
+    value = record.get(key)
+    if isinstance(value, list) and all(isinstance(ref, str) and ref for ref in value):
+        return set(value)
+    return None
+
+
+def item_refs(items: Any) -> set[str] | None:
+    if not isinstance(items, list):
+        return None
+    references: set[str] = set()
+    for item in items:
+        if (
+            not isinstance(item, dict)
+            or (linked := recorded_refs(item, "artifact_refs")) is None
+        ):
+            return None
+        references.update(linked)
+    return references
+
+
 def instant(event: Event) -> datetime | None:
     value = event.get("timestamp")
     if isinstance(value, str):
@@ -116,6 +138,42 @@ def usage_tokens(usage: Event, raw: Event) -> dict[str, Any]:
     }
 
 
+def _model_exchanges(events: list[Event]) -> list[tuple[Event, Event]] | None:
+    """Match terminal events to the request in progress, including repeat turns."""
+    exchanges = []
+    request = None
+    raw: Event = {}
+    seen_raw = False
+    for row in events:
+        kind = row["event"]
+        if kind == "model_request":
+            if request is not None:
+                return None
+            request, raw, seen_raw = row, {}, False
+        elif kind in {
+            "provider_response_raw",
+            "model_response",
+            "model_request_failed",
+        }:
+            if request is None or row.get("turn") != request.get("turn"):
+                return None
+            if kind == "provider_response_raw":
+                if seen_raw:
+                    return None
+                raw, seen_raw = row.get("usage") or {}, True
+            else:
+                exchanges.append((row, raw))
+                request = None
+    return exchanges if request is None else None
+
+
+def _record_count(row: Event) -> int | None:
+    if row.get("result_shape") == "object":
+        return 0  # The metric covers returned list rows only.
+    count = row.get("item_count")
+    return count if type(count) is int and count >= 0 else None
+
+
 def load_trace(
     path: Path,
     group: str,
@@ -126,12 +184,17 @@ def load_trace(
     tool_version: str | None = None,
     sandbox_version: str | None = None,
 ) -> list[Run]:
-    segments: dict[tuple[str, str], list[Event]] = defaultdict(list)
+    segments: dict[tuple[str, str], dict[int, Event]] = defaultdict(dict)
     with path.open(encoding="utf-8-sig") as stream:
         for line_no, line in enumerate(stream, 1):
             if not line.strip():
                 continue
-            row = json.loads(line)
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                if line.endswith("\n") or not segments:
+                    raise
+                break
             if (
                 not isinstance(row, dict)
                 or row.get("schema_version") != 1
@@ -143,14 +206,18 @@ def load_trace(
                 or row["sequence"] < 1
             ):
                 raise ValueError(f"{path}:{line_no}: invalid Task 015 event")
-            segments[row["execution_id"], row["run_id"]].append(row)
+            segment = segments[row["execution_id"], row["run_id"]]
+            sequence = row["sequence"]
+            if sequence in segment and segment[sequence] != row:
+                raise ValueError(f"{path}:{line_no}: conflicting duplicate sequence")
+            segment[sequence] = row
     if not segments:
         raise ValueError(f"No trace events in {path}")
     return [
         _trace_run(
             path,
             group,
-            sorted(events, key=lambda row: row["sequence"]),
+            [events[key] for key in sorted(events)],
             scenario=scenario,
             provider=provider,
             sample_number=sample_number,
@@ -172,25 +239,42 @@ def _trace_run(path: Path, group: str, events: list[Event], **metadata: Any) -> 
     complete = bool(
         start
         and end
+        and len(by_type["execution_started"]) == len(by_type["execution_finished"]) == 1
         and not end.get("trace_error")
         and events[0] == start
         and events[-1] == end
         and [e["sequence"] for e in events] == list(range(1, len(events) + 1))
     )
     requests = by_type["model_request"]
-    responses = by_type["model_response"]
-    failures = by_type["model_request_failed"]
     gateway = by_type["gateway_execution"]
-    candidates = [c for response in responses for c in response.get("candidates", [])]
-    model_complete = (
-        complete
-        and len(responses) + len(failures) == len(requests)
-        and number(end.get("total_model_calls")) == len(requests)
+    exchanges = _model_exchanges(events) if complete else None
+    responses = [row for row, _ in exchanges or [] if row["event"] == "model_response"]
+    candidates_complete = exchanges is not None and all(
+        isinstance(row.get("candidates"), list) for row in responses
     )
-    model_request_count = (
-        len(requests)
-        if complete and number(end.get("total_model_calls")) == len(requests)
-        else None
+    candidates = (
+        [
+            candidate
+            for response in responses
+            for candidate in response.get("candidates", [])
+        ]
+        if candidates_complete
+        else []
+    )
+    decision_turns = end.get("decision_turns") if complete else None
+    if type(decision_turns) is not int or decision_turns < 0:
+        decision_turns = None
+    gateway_attempts = number(end.get("total_tool_dispatches")) if complete else None
+    retries = total([row.get("retry_count") for row in gateway])
+    dispatched = sum(row.get("dispatch_status") == "DISPATCHED" for row in gateway)
+    gateway_complete = (
+        complete
+        and retries is not None
+        and dispatched + retries == gateway_attempts
+        and all(
+            row.get("dispatch_status") in {"DISPATCHED", "NOT_DISPATCHED"}
+            for row in gateway
+        )
     )
     timestamp = instant(start)
     label = metadata.pop("scenario")
@@ -225,41 +309,44 @@ def _trace_run(path: Path, group: str, events: list[Event], **metadata: Any) -> 
     )
     run.efficiency = {
         "llm_calls": metric(
-            model_request_count, "model_request count, checked against decision turns"
+            len(exchanges) if exchanges is not None else None,
+            "Adapter model_request, reconciled to its response or failure",
         ),
         "decision_turns": metric(
-            end.get("total_model_calls"), "execution_finished counter tracks turns"
+            decision_turns,
+            "Graph decision-turn counter",
+            "NOT_INSTRUMENTED"
+            if complete and "decision_turns" not in end
+            else "NOT_RECORDED",
         ),
         "tool_proposals": metric(
             sum(c.get("action_type") == "CALL_TOOL" for c in candidates)
-            if model_complete
+            if candidates_complete
             else None,
             "parseable CALL_TOOL candidates, including discarded",
         ),
         **{
             f"{status}_proposals": metric(
                 sum(c.get("disposition") == status for c in candidates)
-                if model_complete
+                if candidates_complete
                 else None,
                 "model_response candidates",
             )
             for status in ("accepted", "discarded", "rejected")
         },
         "tool_dispatches": metric(
-            sum(row.get("dispatch_status") == "DISPATCHED" for row in gateway)
-            if complete
-            else None,
+            dispatched if gateway_complete else None,
             "Gateway invocations with at least one handler attempt",
         ),
         "gateway_attempts": metric(
-            end.get("total_tool_dispatches"),
+            gateway_attempts,
             "execution_finished counter counts reserved handler attempts",
         ),
         "http_attempts": metric(
             None, "Task 015 has no HTTP transport counter", "NOT_INSTRUMENTED"
         ),
         "retries": metric(
-            total([row.get("retry_count") for row in gateway]) if complete else None,
+            retries if gateway_complete else None,
             "Gateway retry_count",
         ),
         "cache_hits": metric(
@@ -268,10 +355,12 @@ def _trace_run(path: Path, group: str, events: list[Event], **metadata: Any) -> 
             else None,
             "tool_cache HIT or REUSE",
         ),
-        "total_latency_ms": metric(end.get("total_latency_ms"), "execution_finished"),
+        "total_latency_ms": metric(
+            end.get("total_latency_ms") if complete else None, "execution_finished"
+        ),
         "model_latency_ms": metric(
-            total([row.get("request_latency_ms") for row in responses + failures])
-            if model_complete
+            total([row.get("request_latency_ms") for row, _ in exchanges])
+            if exchanges is not None
             else None,
             "model_response and model_request_failed",
         ),
@@ -283,7 +372,7 @@ def _trace_run(path: Path, group: str, events: list[Event], **metadata: Any) -> 
                     if row.get("dispatch_status") == "DISPATCHED"
                 ]
             )
-            if complete
+            if gateway_complete
             else None,
             "Gateway elapsed including retries",
         ),
@@ -297,14 +386,10 @@ def _trace_run(path: Path, group: str, events: list[Event], **metadata: Any) -> 
         ),
     }
     raw_events = by_type["provider_response_raw"]
-    raw_by_turn = {
-        row.get("turn"): row.get("usage") or {}
-        for row in raw_events
-        if row.get("turn") is not None
-    }
     normalized = [
-        usage_tokens(row.get("usage") or {}, raw_by_turn.get(row.get("turn"), {}))
-        for row in responses
+        usage_tokens(row.get("usage") or {}, raw)
+        for row, raw in exchanges or []
+        if row["event"] == "model_response"
     ]
     for destination in (
         "input_tokens",
@@ -315,7 +400,7 @@ def _trace_run(path: Path, group: str, events: list[Event], **metadata: Any) -> 
     ):
         run.resources[destination] = metric(
             total([row[destination] for row in normalized])
-            if model_complete and not failures
+            if exchanges is not None and len(normalized) == len(exchanges)
             else None,
             "Per-response adapter or compatible provider usage fields",
         )
@@ -331,6 +416,7 @@ def _trace_run(path: Path, group: str, events: list[Event], **metadata: Any) -> 
         for row in by_type["artifact_persisted"]
         if row.get("artifact_id")
     }
+    run.artifact_inventory_complete = complete
     run.resources["artifact_count"] = metric(
         len(run.artifact_ids) if complete else None, "distinct artifact_persisted IDs"
     )
@@ -339,21 +425,15 @@ def _trace_run(path: Path, group: str, events: list[Event], **metadata: Any) -> 
         for row in by_type["tool_observation"]
         if row.get("artifact_id") and row.get("status") == "PERSISTED"
     }
+    known_stages = all(isinstance(row.get("stage"), str) for row in gateway)
+    observed_results_complete = not known_stages or sum(
+        row["stage"] == "result" for row in gateway
+    ) == len(observed)
     run.resources["tool_returned_records"] = metric(
-        total(
-            [
-                row.get("item_count")
-                for row in observed.values()
-                if row.get("item_count") is not None
-            ]
-        )
-        if complete
-        and (
-            not observed
-            or any(row.get("item_count") is not None for row in observed.values())
-        )
+        total([_record_count(row) for row in observed.values()])
+        if gateway_complete and observed_results_complete
         else None,
-        "counts for persisted list results only",
+        "Persisted list rows per distinct observation; scalar payloads excluded only when identified",
     )
     for row in by_type["decision_result"]:
         output = row.get("output")
@@ -371,8 +451,17 @@ def _trace_run(path: Path, group: str, events: list[Event], **metadata: Any) -> 
         "Successful observation IDs matched to recorded decision payloads",
     )
     if final is not None:
-        run.report_refs = refs(final.get("claims", []), "artifact_refs")
-        run.ledger_refs = refs(final.get("ledger_items", []), "artifact_refs")
+        run.report_refs = (
+            recorded_refs(final, "report_artifact_refs")
+            if "report_artifact_refs" in final
+            else item_refs(final.get("claims"))
+        )
+        run.ledger_refs = item_refs(final.get("ledger_items"))
+    run.resources["structured_claims"] = metric(
+        None,
+        "Task 015 records the report text and report-level references",
+        "NOT_INSTRUMENTED",
+    )
     return run
 
 
@@ -452,6 +541,7 @@ def _history_run(path: Path, group: str, row: Event) -> Run:
         )
     if isinstance(artifacts := row.get("artifacts"), list):
         run.artifact_ids = {a["artifact_id"] for a in artifacts}
+        run.artifact_inventory_complete = True
         run.resources["artifact_count"] = metric(
             len(run.artifact_ids), "historical Artifact snapshot"
         )

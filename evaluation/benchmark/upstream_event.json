@@ -58,7 +58,7 @@
     "backlog"
   ],
   "contradicting_evidence": [
-    "historical-error contradicts the claim that the first matching failure followed v2 deploy."
+    {"evidence_id": "historical-error", "rationale": "historical-error contradicts the claim that the first matching failure followed v2 deploy."}
   ],
   "unavailable_evidence": [
     "Original event payload; Broker audit is a seeded log, not a payload API",

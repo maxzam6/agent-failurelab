@@ -46,7 +46,7 @@
     "projection"
   ],
   "contradicting_evidence": [
-    "consumer-caught-up contradicts a backlog explanation for this snapshot."
+    {"evidence_id": "consumer-caught-up", "rationale": "consumer-caught-up contradicts a backlog explanation for this snapshot."}
   ],
   "unavailable_evidence": [
     "Direct DB connectivity check and outage cause",

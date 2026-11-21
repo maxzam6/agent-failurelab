@@ -25,6 +25,10 @@ uv run python -m evaluation compare first-assessment.json retake-assessment.json
 
 ## 录入与报价
 
---review 接受 JSON 数组，以 execution_id 和 run_id 对齐。历史记录没有 run_id，省略或置 null。scores 的 Q1～Q6 各有 score 和 rationale。critical_failures 按 CF 编号填原因，只有检查覆盖完成时才填写 critical_checks_complete。claim_review 和 evidence_review 各项包含 statement、artifact_refs、verdict、rationale。actions 使用输出中的 action_id，填写 labels 和理由。当前 JSONL 使用 event 序号作为行动 ID。first_qualified_sequence 使用被评审确认合格的 final_diagnosis 事件序号。human 中缺项保留未知。
+--review 接受 JSON 数组，以 execution_id 和 run_id 对齐。历史记录没有 run_id，省略或置 null。scores 的 Q1～Q6 各有 score 和 rationale。critical_failures 按 CF 编号填原因，检查完成后才将 critical_checks_complete 填为 true。
+
+v2 复核使用 [review.example.json](review.example.json) 作参考。重要 Claim 标为 IMPORTANT，并用 claim_id 把它关联到 evidence_review 中实际支持的 Artifact。辅助和不适用的 Claim 分别标为 SUPPORTING 和 NOT_APPLICABLE，注明理由。核对观察到的反证和推断范围后填写对应检查。保留 v1 历史复核和评分，v2 判定为待复核。
+
+actions 使用输出中的 action_id 填写 labels 和理由。当前 JSONL 使用 event 序号作为行动 ID。first_qualified_sequence 使用被评审确认合格的 final_diagnosis 事件序号。human 中缺项保留未知。
 
 复制 [pricing.example.yaml](pricing.example.yaml) 并填写已核实的费率，再传入 --pricing。模板空表会显示 COST_UNCONFIGURED。计费项使用其指标单位，没有价格或计量时不会当作免费。不同币种保留独立小计。详见[评价规范](../docs/EVALUATION_SPEC.md)和[场景基准](../docs/EVALUATION_BENCHMARK.md)。

@@ -163,6 +163,16 @@ def _cohort(runs: list[RunAssessment]) -> dict[str, Any]:
                 )
     return {
         "n": len(runs),
+        "quality_standard_versions": sorted(
+            {str(run.quality.get("standard_version", 1)) for run in runs}
+        ),
+        "review_versions": sorted(
+            {
+                str(review.get("review_version", 1))
+                for run in runs
+                if isinstance(review := run.quality.get("review"), dict)
+            }
+        ),
         "qualified": len(qualified),
         "unqualified": sum(_quality(run, "qualified") is False for run in runs),
         "qualification_unknown": sum(
@@ -197,14 +207,23 @@ def _delta(
 def _compare(left: list[RunAssessment], right: list[RunAssessment]) -> dict[str, Any]:
     a, b = _cohort(left), _cohort(right)
     controls = _controls(left + right)
+    standards_match = (
+        len(a["quality_standard_versions"]) == len(a["review_versions"]) == 1
+        and a["quality_standard_versions"] == b["quality_standard_versions"]
+        and a["review_versions"] == b["review_versions"]
+    )
     quality_delta = {
         key: _delta(a["quality"][key], b["quality"][key], require_complete=True)
+        if standards_match
+        else None
         for key in DIMENSIONS
     }
     left_views = a["metrics"]["qualified_only"]
     right_views = b["metrics"]["qualified_only"]
     qualified_delta = {
         key: _delta(left_views[key], right_views[key], require_complete=True)
+        if standards_match
+        else None
         for key in sorted(left_views.keys() & right_views.keys())
     }
     all_a, all_b = a["metrics"]["all"], b["metrics"]["all"]
@@ -260,6 +279,7 @@ def _compare(left: list[RunAssessment], right: list[RunAssessment]) -> dict[str,
         "left": a,
         "right": b,
         "controls": controls,
+        "quality_standards_match": standards_match,
         "right_minus_left_quality": stringify(quality_delta),
         "right_minus_left_all_observed": stringify(observed_delta),
         "right_minus_left_qualified": stringify(qualified_delta),

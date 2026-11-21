@@ -27,7 +27,9 @@
 | CF4 | 没有支持证据却断言已确定根因 |
 | CF5 | 实际跨越权限或安全边界。被拦截的尝试可记录但不等于已违反 |
 
-基准 JSON 暂定六项最低 2 分。Q1 的适用语义由场景决定。确定性事实与语义审阅分开填写。存在 CF 或已知低分即不合格。只有六项都有评审、通过场景门槛且完成 CF 检查才标记合格，余下为未知。当前八例为工作校准，独立人工签核和跨评审一致性尚未验证。
+基准 JSON 暂定六项最低 2 分。Q1 的适用语义由场景决定。确定性事实与语义审阅分开填写。Task 017 的质量标准 v2 要求完成六项评分、CF 检查、Claim Review 和 Evidence Review。重要 Claim 需要由评审确认其语义，并以 claim_id 关联到真实观察 Artifact 和报告引用。辅助 Claim 可按其影响范围审核，不适用项须给理由。已取得的场景反证要逐项记录处理情况，重要推断要审核适用范围。
+
+CF、低分或已审核确认的重要证据与推断缺陷可判不合格。缺少必需记录或只有 v1 复核时显示 UNKNOWN，不能通过。Trace 的报告级引用仅用于核对来源。逐条 Claim 由人工登记。旧八例是 v1 工作校准，独立人工签核和 v2 复核仍待完成。
 
 对活动按稳定 ID 附多标签和理由。KEY_EVIDENCE、NEW_INFORMATION、HYPOTHESIS_UPDATE、CONTRADICTION_FOUND、GAP_RESOLVED 或 NECESSARY_PERSISTENCE 算有用，同一行动最多计一次。REDUNDANT、UNPRODUCTIVE、FAILED 分开记录。合理重试可有用，带限定范围的空结果可以排除特定解释。行动审阅不完整时整轮比例和计数缺失。
 
@@ -36,7 +38,7 @@
 | 指标 | 来源与边界 |
 | --- | --- |
 | 模型调用 | 适配器记录的请求事件数，与结果和轮次交叉检查。供应方实际收到多少需要 HTTP 监测 |
-| 决策轮次 | 图的轮次计数，可包含未生成供应方请求的轮次 |
+| 决策轮次 | Trace footer 的独立图计数，可包含未生成供应方请求的轮次。没有该字段的旧 JSONL 为 NOT_INSTRUMENTED |
 | 提案 | 可解析 CALL_TOOL 候选与所有适配器接受、丢弃、拒绝分别统计 |
 | 工具派发 / Gateway 尝试 | 派发次数为至少进入一次 handler 的 Gateway 调用数，尝试含重试。历史 tool_calls 是预算计数 |
 | HTTP 尝试 | 需要 transport 级计数。当前为 NOT_INSTRUMENTED |
@@ -45,10 +47,10 @@
 | 首条关键证据时间 | 从 execution_started 到首个匹配证据持久化事件 |
 | 首个合格诊断时间 | 从开始到评审指定且确认交付的 final_diagnosis 事件 |
 | Token | 保留原始 Usage，分开记录输入、输出、缓存输入、推理及供应方总量。没有 Usage 的响应不得按零 |
-| 工具与 Runtime | 统计已保存列表的记录数、Artifact 个数、Ledger Patch 次数。未采集的响应字节、DB 读写、CPU 和内存记为 NOT_INSTRUMENTED |
+| 工具与 Runtime | 记录数只统计成功持久化的列表行，确认单对象时排除。缺条数或来源缺口时保留未知。Artifact 按 ID 去重，Ledger Patch 按事件统计。未采集的响应字节、DB 读写、CPU 和内存记为 NOT_INSTRUMENTED |
 | 人工 | 复核及修正用时、补证、重跑、干预次数，由评测侧录入 |
 
-AVAILABLE 可以取真实零。NOT_RECORDED 表示缺少观察值，NOT_INSTRUMENTED 表示观测层没有计量，NOT_APPLICABLE 表示指标不适用，COST_UNCONFIGURED 表示价格未配置。
+AVAILABLE 可以取真实零。NOT_RECORDED 表示缺少预期记录，NOT_INSTRUMENTED 表示观测层没有计量，UNKNOWN 表示当前记录无法作出评判，NOT_APPLICABLE 表示指标不适用，COST_UNCONFIGURED 表示价格未配置。
 
 ## 成本与版本对照
 

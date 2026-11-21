@@ -45,7 +45,7 @@
     "consumer-progress"
   ],
   "contradicting_evidence": [
-    "The poll explicitly reports missing diagnostic details, and offset equality does not establish direction of causality."
+    {"evidence_id": "consumer-progress", "rationale": "The poll explicitly reports missing diagnostic details, and offset equality does not establish direction of causality."}
   ],
   "unavailable_evidence": [
     "Decisive parser replay, producer schema evidence, and projection write diagnostics in seeded logs",

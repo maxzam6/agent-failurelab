@@ -1,4 +1,4 @@
-# 合成样本的 Run Assessment
+# 合成样本的 Run Assessment（v2）
 
 所有数据和价格均来自测试夹具。
 
@@ -21,7 +21,7 @@ Reviewer rationale · Review example
 | Metric | Value |
 | --- | --- |
 | llm_calls | 1 |
-| decision_turns | 1 |
+| decision_turns | 2 |
 | tool_proposals | 2 |
 | accepted_proposals | 1 |
 | rejected_proposals | 0 |
@@ -52,6 +52,7 @@ Reviewer rationale · Review example
 | reasoning_tokens | 8 |
 | total_tokens | 120 |
 | provider_usage | See assessment JSON |
+| structured_claims | NOT_INSTRUMENTED |
 | artifact_count | 1 |
 | tool_returned_records | 1 |
 | tool_returned_bytes | NOT_INSTRUMENTED |

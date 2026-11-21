@@ -1,13 +1,18 @@
 import json
+from datetime import date
+from decimal import Decimal
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
+from pydantic import ValidationError
 
+from agent.trace import ExecutionTrace
 from evaluation.assessment import assess
 from evaluation.benchmark import load_scenario
 from evaluation.ingest import load_history, load_trace
 from evaluation.report import compare, markdown
-from evaluation.schemas import Pricing, Review
+from evaluation.schemas import Pricing, Review, Scenario
 
 
 def _trace(path: Path, *, partial: bool = False) -> Path:
@@ -83,6 +88,7 @@ def _trace(path: Path, *, partial: bool = False) -> Path:
             "execution_finished",
             {
                 "total_model_calls": 1,
+                "decision_turns": 2,
                 "total_tool_dispatches": 2,
                 "total_latency_ms": 12000,
                 "model_parameters": {},
@@ -155,12 +161,43 @@ def _review(*, low: bool = False, cf: bool = False) -> Review:
             "execution_id": "e",
             "run_id": "r",
             "reviewer": "test",
+            "review_version": 2,
             "rationale": "Review example",
             "scores": {
                 f"Q{i}": {"score": 1 if low and i == 3 else 3, "rationale": "Reviewed"}
                 for i in range(1, 7)
             },
             "critical_checks_complete": True,
+            "claim_review_complete": True,
+            "evidence_review_complete": True,
+            "claim_review": [
+                {
+                    "claim_id": "parser",
+                    "importance": "IMPORTANT",
+                    "statement": "Version comparison observed",
+                    "artifact_refs": ["a"],
+                    "verdict": "SUPPORTED",
+                    "rationale": "The comparison was cited.",
+                }
+            ],
+            "evidence_review": [
+                {
+                    "claim_id": "parser",
+                    "statement": "Comparison at the sampled offset",
+                    "artifact_refs": ["a"],
+                    "verdict": "SUPPORTED",
+                    "rationale": "The log reports both versions.",
+                }
+            ],
+            "counterevidence_review": {
+                "verdict": "PASS",
+                "rationale": "The scenario counterpoint was incorporated.",
+            },
+            "reviewed_counterevidence_ids": ["sample-check"],
+            "inference_review": {
+                "verdict": "PASS",
+                "rationale": "The conclusion is scoped to the comparison.",
+            },
             "critical_failures": {"CF3": "Disregarded recorded contradiction"}
             if cf
             else {},
@@ -187,6 +224,8 @@ def test_trace_and_cost_keep_attempts_usage_and_unknowns_separate(
         pricing=_price(),
     )
     assert result.efficiency["tool_proposals"].value == 2
+    assert result.efficiency["llm_calls"].value == 1
+    assert result.efficiency["decision_turns"].value == 2
     assert result.efficiency["accepted_proposals"].value == 1
     assert result.efficiency["discarded_proposals"].value == 2
     assert result.efficiency["tool_dispatches"].value == 1
@@ -272,3 +311,130 @@ def test_comparison_blocks_cheaper_unqualified_run(tmp_path: Path) -> None:
     assert result["right"]["qualified"] == 0
     assert result["quality_regression_with_efficiency_gain"] is True
     assert result["pareto"] == "QUALITY_GATE_OR_DATA_INCOMPLETE"
+
+
+@pytest.mark.parametrize(
+    ("updates", "reason"),
+    [
+        ({"claim_review": []}, "CLAIM_REVIEW_PENDING"),
+        ({"evidence_review": []}, "EVIDENCE_REVIEW_PENDING"),
+        ({"critical_checks_complete": False}, "CRITICAL_CHECKS_PENDING"),
+        ({"reviewed_counterevidence_ids": []}, "OBSERVED_COUNTEREVIDENCE_UNREVIEWED"),
+        ({"review_version": 1}, "VERSION_2_REVIEW_REQUIRED"),
+    ],
+)
+def test_unsatisfied_review_is_unknown(
+    tmp_path: Path, updates: dict, reason: str
+) -> None:
+    [run] = load_trace(_trace(tmp_path / "trace.jsonl"), "one")
+    result = assess(
+        run,
+        scenario=load_scenario("version_regression"),
+        review=_review().model_copy(update=updates),
+    )
+    assert result.model_dump()["quality"]["qualified"]["status"] == "UNKNOWN"
+    assert reason in result.model_dump()["quality"]["pending_review"]
+
+
+def test_report_level_citation_requires_recorded_evidence_and_joint_review(
+    tmp_path: Path,
+) -> None:
+    [run] = load_trace(_trace(tmp_path / "trace.jsonl"), "one")
+    review = _review()
+    review.claim_review[0].artifact_refs = ["missing"]
+    review.evidence_review[0].artifact_refs = ["missing"]
+    quality = assess(
+        run, scenario=load_scenario("version_regression"), review=review
+    ).model_dump()["quality"]
+    assert quality["qualified"]["value"] is False
+    assert "IMPORTANT_CLAIM_REFERENCE_MISMATCH" in quality["semantic_failures"]
+
+
+def test_missing_list_count_is_not_a_partial_sum(tmp_path: Path) -> None:
+    path = _trace(tmp_path / "trace.jsonl")
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    rows.insert(
+        8,
+        {
+            "event": "tool_observation",
+            "artifact_id": "unknown-count",
+            "status": "PERSISTED",
+            "result_shape": "list",
+        },
+    )
+    for index, row in enumerate(rows, 1):
+        row.update(sequence=index, schema_version=1, execution_id="e", run_id="r")
+    path.write_text("\n".join(json.dumps(row) for row in rows))
+    [run] = load_trace(path, "one")
+    assert run.resources["tool_returned_records"].status == "NOT_RECORDED"
+
+
+@pytest.mark.parametrize(
+    "corruption", ["unknown", "duplicate", "counterpoint", "required", "scores"]
+)
+def test_invalid_benchmark_rejected(corruption: str) -> None:
+    state = load_scenario("version_regression").model_dump()
+    match corruption:
+        case "unknown":
+            state["supporting_evidence"].append("missing")
+        case "duplicate":
+            state["key_evidence"].append(state["key_evidence"][0])
+        case "counterpoint":
+            state["contradicting_evidence"][0]["evidence_id"] = "missing"
+        case "required":
+            state["key_evidence"][0]["available_via_tools"] = False
+            state["required_evidence"] = [state["key_evidence"][0]["evidence_id"]]
+        case "scores":
+            state["minimum_scores"]["Q5"] = 4
+    with pytest.raises(ValidationError):
+        Scenario.model_validate(state)
+
+
+def test_separate_reasoning_and_effective_date_pricing(tmp_path: Path) -> None:
+    [run] = load_trace(_trace(tmp_path / "trace.jsonl"), "one", provider="mock")
+    pricing = _price()
+    price = pricing.model_prices[0]
+    pricing.model_prices.extend(
+        [
+            price.model_copy(
+                update={
+                    "effective_date": date(2026, 1, 2),
+                    "reasoning_in_output": False,
+                }
+            ),
+            price.model_copy(
+                update={
+                    "effective_date": date(2026, 1, 3),
+                    "output_price_per_million": Decimal(99),
+                }
+            ),
+        ]
+    )
+    result = assess(run, scenario=load_scenario("version_regression"), pricing=pricing)
+    assert result.costs["model_cost"].value == {"USD": "0.000252"}
+    assert assess(run, scenario=None).costs["model_cost"].status == "COST_UNCONFIGURED"
+    assert assess(run, scenario=None).costs["estimated_total_cost"].value is None
+
+
+def test_model_failures_retries_and_duplicate_line(tmp_path: Path) -> None:
+    path = tmp_path / "failure.trace.jsonl"
+    trace = ExecutionTrace(path, uuid4())
+    trace.emit("execution_started")
+    trace.turn = 1
+    trace.emit("model_request", model="mock")
+    trace.emit("model_request_failed", request_latency_ms=3)
+    trace.emit("model_request", model="mock")
+    trace.emit(
+        "model_response",
+        candidates=[],
+        request_latency_ms=5,
+        usage={"input_tokens": 10},
+    )
+    trace.finish(status="COMPLETE", model="mock", budget={}, tool_dispatches=0)
+    rows = path.read_text().splitlines()
+    path.write_text("\n".join([*rows[:2], rows[1], *rows[2:]]))
+    [run] = load_trace(path, "one")
+    assert run.efficiency["llm_calls"].value == 2
+    assert run.efficiency["decision_turns"].value == 1
+    assert run.efficiency["model_latency_ms"].value == 8
+    assert run.resources["input_tokens"].value is None

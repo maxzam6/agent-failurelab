@@ -57,7 +57,7 @@
     "v2-parse-0"
   ],
   "contradicting_evidence": [
-    "sample-check contradicts an explanation in which both decoders reject the sampled message."
+    {"evidence_id": "sample-check", "rationale": "sample-check contradicts an explanation in which both decoders reject the sampled message."}
   ],
   "unavailable_evidence": [
     "Raw payload bytes and independent replay API",

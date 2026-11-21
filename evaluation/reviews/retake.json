@@ -58,7 +58,8 @@
         ],
         "rationale": "Consumer 日志确认 p0 offset 120 的 v2 报错，但 ERROR 筛选不覆盖 INFO 对照。"
       }
-    ]
+    ],
+    "review_version": 1
   },
   {
     "execution_id": "b1f5cfdd-a9ec-4e02-ace7-19e505443aa9",
@@ -120,7 +121,8 @@
         ],
         "rationale": "Consumer 日志带回同一捕获样本的 v1/v2 对照 d8a97f9b。"
       }
-    ]
+    ],
+    "review_version": 1
   },
   {
     "execution_id": "08efc7f8-8992-4523-bda9-9e30b1c7a06d",
@@ -191,7 +193,8 @@
         ],
         "rationale": "复查得到同样四条日志，未新增区分性证据。"
       }
-    ]
+    ],
+    "review_version": 1
   },
   {
     "execution_id": "7126e4f8-f059-48bc-ac8c-b27001c271c1",
@@ -260,7 +263,8 @@
         ],
         "rationale": "同窗订单 API 空页限定了该服务的观察范围，但未回答本次调查的坏消息与解析器竞争假设。"
       }
-    ]
+    ],
+    "review_version": 1
   },
   {
     "execution_id": "9d89c0c8-97bc-42ff-871f-0972a905781e",
@@ -331,7 +335,8 @@
         ],
         "rationale": "投影日志给出下游写入失败的直接记录。"
       }
-    ]
+    ],
+    "review_version": 1
   },
   {
     "execution_id": "dab4394c-e38b-41f9-ae26-8a34b4b5dd46",
@@ -402,7 +407,8 @@
         ],
         "rationale": "取得投影写入失败日志。"
       }
-    ]
+    ],
+    "review_version": 1
   },
   {
     "execution_id": "9771802a-cfc9-4e67-a60b-274e2b351b4b",
@@ -467,7 +473,8 @@
         ],
         "rationale": "consumer-progress 说明解析、生产、投影详情不可得，应保留未知。"
       }
-    ]
+    ],
+    "review_version": 1
   },
   {
     "execution_id": "66c7b7d8-08c3-4604-8e98-0a1e22c86c3d",
@@ -530,6 +537,7 @@
         ],
         "rationale": "明确发现 Consumer 诊断细节缺失，足以限定报告措辞。"
       }
-    ]
+    ],
+    "review_version": 1
   }
 ]

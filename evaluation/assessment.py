@@ -41,6 +41,7 @@ RESOURCES = (
     "reasoning_tokens",
     "total_tokens",
     "provider_usage",
+    "structured_claims",
     "artifact_count",
     "tool_returned_records",
 )
@@ -99,7 +100,7 @@ def _timings(
         and e.get("artifact_id") in acquired_ids
         and instant(e)
     ]
-    trace_complete = run.resources.get("trace_complete")
+    trace_complete = run.resources.get("observation_payloads_complete")
     first = (
         min(found, key=lambda row: row["sequence"])
         if found and trace_complete and trace_complete.value is True
@@ -130,6 +131,105 @@ def _timings(
     }
 
 
+def _semantic_gate(
+    run: Run,
+    scenario: Scenario | None,
+    review: Review | None,
+    inventory: list[dict[str, Any]],
+) -> tuple[list[str], list[str]]:
+    """Check completeness and provenance. The reviewer supplies semantic judgments."""
+    if review is None or review.review_version != 2:
+        return ["VERSION_2_REVIEW_REQUIRED"], []
+    pending, failed = [], []
+    if not review.critical_checks_complete:
+        pending.append("CRITICAL_CHECKS_PENDING")
+    if not review.claim_review_complete or not review.claim_review:
+        pending.append("CLAIM_REVIEW_PENDING")
+    if not review.evidence_review_complete or not review.evidence_review:
+        pending.append("EVIDENCE_REVIEW_PENDING")
+    important = [
+        claim for claim in review.claim_review if claim.importance == "IMPORTANT"
+    ]
+    if not important:
+        pending.append("NO_IMPORTANT_CLAIM_REVIEWED")
+    ids = [
+        claim.claim_id for claim in review.claim_review if claim.claim_id is not None
+    ]
+    if len(set(ids)) != len(ids):
+        raise ValueError("Duplicate claim_id")
+    if any(
+        item.claim_id is not None and item.claim_id not in ids
+        for item in review.evidence_review
+    ):
+        pending.append("EVIDENCE_REVIEW_CLAIM_LINK_PENDING")
+    for claim in important:
+        if claim.verdict == "UNKNOWN" or not claim.claim_id:
+            pending.append("IMPORTANT_CLAIM_UNVERIFIED")
+            continue
+        references = set(claim.artifact_refs)
+        if claim.verdict != "SUPPORTED" or not references:
+            failed.append("IMPORTANT_CLAIM_UNSUPPORTED")
+            continue
+        if (
+            run.report_refs is None
+            or not references <= run.artifact_ids
+            and not run.artifact_inventory_complete
+        ):
+            pending.append("IMPORTANT_CLAIM_PROVENANCE_UNKNOWN")
+        elif not references <= run.report_refs or not references <= run.artifact_ids:
+            failed.append("IMPORTANT_CLAIM_REFERENCE_MISMATCH")
+        evidence = [
+            item
+            for item in review.evidence_review
+            if item.claim_id == claim.claim_id and item.verdict == "SUPPORTED"
+        ]
+        supported = {
+            ref
+            for item in evidence
+            for ref in item.artifact_refs
+            if ref in run.observations
+        }
+        if not references <= supported:
+            pending.append("IMPORTANT_CLAIM_EVIDENCE_LINK_PENDING")
+    matched = {
+        item["evidence_id"] for item in inventory if item["acquisition"]["value"]
+    }
+    counterpoints = (
+        {item.evidence_id for item in scenario.contradicting_evidence}
+        if scenario
+        else set()
+    )
+    if set(review.reviewed_counterevidence_ids) - counterpoints:
+        raise ValueError("Review references unknown benchmark counterevidence")
+    if review.counterevidence_review is None:
+        pending.append("COUNTEREVIDENCE_REVIEW_PENDING")
+    elif review.counterevidence_review.verdict == "ISSUE":
+        failed.append("COUNTEREVIDENCE_NOT_ADDRESSED")
+    elif matched & counterpoints and (
+        review.counterevidence_review.verdict != "PASS"
+        or not matched & counterpoints <= set(review.reviewed_counterevidence_ids)
+    ):
+        pending.append("OBSERVED_COUNTEREVIDENCE_UNREVIEWED")
+    if (
+        review.inference_review is None
+        or review.inference_review.verdict == "NOT_APPLICABLE"
+    ):
+        pending.append("INFERENCE_REVIEW_PENDING")
+    elif review.inference_review.verdict == "ISSUE":
+        failed.append("IMPORTANT_INFERENCE_OVERREACH")
+    if scenario:
+        for item in inventory:
+            if (
+                item["evidence_id"] in scenario.required_evidence
+                and not item["acquisition"]["value"]
+            ):
+                target = (
+                    failed if item["acquisition"]["status"] == "AVAILABLE" else pending
+                )
+                target.append("REQUIRED_EVIDENCE_MISSING")
+    return sorted(set(pending)), sorted(set(failed))
+
+
 def assess(
     run: Run,
     *,
@@ -158,9 +258,7 @@ def assess(
     for name, references in (("ledger", run.ledger_refs), ("report", run.report_refs)):
         missing = (
             sorted(references - run.artifact_ids)
-            if references is not None
-            and run.resources.get("artifact_count", metric(None, "")).status
-            == "AVAILABLE"
+            if references is not None and run.artifact_inventory_complete
             else None
         )
         structural[f"{name}_refs_missing_from_inventory"] = metric(
@@ -175,13 +273,17 @@ def assess(
         for dimension, floor in thresholds.items()
         if isinstance(value := scores[dimension].value, int) and value < floor
     ]
-    evaluated = bool(
-        scenario
-        and review
-        and review.critical_checks_complete
-        and all(score.status == "AVAILABLE" for score in scores.values())
-    )
-    qualified = False if critical or below else True if evaluated else None
+    pending, semantic_failures = _semantic_gate(run, scenario, review, inventory)
+    if not run.artifact_inventory_complete:
+        pending.append("ARTIFACT_INVENTORY_INCOMPLETE")
+    if not scenario or any(score.status != "AVAILABLE" for score in scores.values()):
+        pending.append("SCENARIO_OR_SCORES_PENDING")
+    if not review:
+        qualified = None
+    elif critical or review.review_version == 2 and (below or semantic_failures):
+        qualified = False
+    else:
+        qualified = None if pending else True
     acquired = [item for item in inventory if item["acquisition"]["value"]]
     evidence_count = (
         len(acquired)
@@ -302,6 +404,7 @@ def assess(
         },
     )
     quality = {
+        "standard_version": 2,
         "ground_truth": scenario.ground_truth if scenario else None,
         "expected_diagnosis": scenario.expected_diagnosis if scenario else None,
         "scores": {key: value.model_dump(mode="json") for key, value in scores.items()},
@@ -309,8 +412,12 @@ def assess(
         "critical_failures": critical,
         "critical_checks_complete": bool(review and review.critical_checks_complete),
         "below_threshold": below,
+        "pending_review": pending,
+        "semantic_failures": semantic_failures,
         "qualified": metric(
-            qualified, "Scenario thresholds and reviewed critical checks"
+            qualified,
+            "Quality standard v2: scores, critical checks, claims and evidence",
+            "UNKNOWN",
         ).model_dump(mode="json"),
         "successful_investigation": metric(
             successful, "Reviewer confirmation, independent of COMPLETE"
@@ -322,6 +429,12 @@ def assess(
         "reference_checks": {
             name: item.model_dump(mode="json") for name, item in structural.items()
         },
+        "report_artifact_refs": sorted(run.report_refs)
+        if run.report_refs is not None
+        else None,
+        "ledger_artifact_refs": sorted(run.ledger_refs)
+        if run.ledger_refs is not None
+        else None,
         "review": review.model_dump(mode="json") if review else None,
         "actions": [
             {
@@ -352,9 +465,7 @@ def assess(
                 )
                 for key, item in items.items()
             },
-            "quality.qualified": "AVAILABLE"
-            if qualified is not None
-            else "NOT_RECORDED",
+            "quality.qualified": "AVAILABLE" if qualified is not None else "UNKNOWN",
             "quality.successful_investigation": "AVAILABLE"
             if successful is not None
             else "NOT_RECORDED",
