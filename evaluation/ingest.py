@@ -20,6 +20,8 @@ class Run:
     observations: dict[str, Event] = field(default_factory=dict)
     artifact_ids: set[str] = field(default_factory=set)
     report_refs: set[str] | None = None
+    # References from the final Ledger snapshot. None means that snapshot or its
+    # reference fields are unavailable; an empty set means they were recorded empty.
     ledger_refs: set[str] | None = None
     artifact_inventory_complete: bool = False
     events: list[Event] = field(default_factory=list)
@@ -566,7 +568,7 @@ def _history_run(path: Path, group: str, row: Event) -> Run:
     if "outputs" in row:
         run.report_refs = refs(row["outputs"], "references")
     if isinstance(ledger := row.get("ledger"), dict):
-        run.ledger_refs = refs(ledger.get("items", []), "artifact_refs")
+        run.ledger_refs = item_refs(ledger.get("items"))
         run.efficiency["final_ledger_revision"] = metric(
             ledger.get("revision"), "historical Ledger snapshot"
         )

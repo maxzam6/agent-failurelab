@@ -15,7 +15,13 @@ from evaluation.report import compare, markdown
 from evaluation.schemas import Pricing, Review, Scenario
 
 
-def _trace(path: Path, *, partial: bool = False) -> Path:
+def _trace(
+    path: Path,
+    *,
+    partial: bool = False,
+    ledger_items: list[dict] | None = None,
+    record_ledger: bool = True,
+) -> Path:
     observation = {
         "service_id": "order-event-consumer",
         "items": [{"log_id": "sample-check", "error_code": "PARSER_COMPARISON"}],
@@ -81,7 +87,15 @@ def _trace(path: Path, *, partial: bool = False) -> Path:
             {
                 "acceptance": "CONFIRMED",
                 "claims": [{"artifact_refs": ["a"]}],
-                "ledger_items": [{"artifact_refs": []}],
+                **(
+                    {
+                        "ledger_items": [{"artifact_refs": ["a"]}]
+                        if ledger_items is None
+                        else ledger_items
+                    }
+                    if record_ledger
+                    else {}
+                ),
             },
         ),
         (
@@ -247,7 +261,7 @@ def test_trace_and_cost_keep_attempts_usage_and_unknowns_separate(
     inventory = result.model_dump()["quality"]["evidence_inventory"]
     decisive = next(x for x in inventory if x["evidence_id"] == "sample-check")
     assert decisive["acquisition"]["value"] == decisive["report_cited_ids"] == ["a"]
-    assert decisive["ledger_linked_ids"] == []
+    assert decisive["ledger_linked_ids"] == ["a"]
     assert "## Cost" in markdown(result)
 
 
@@ -348,6 +362,103 @@ def test_report_level_citation_requires_recorded_evidence_and_joint_review(
     ).model_dump()["quality"]
     assert quality["qualified"]["value"] is False
     assert "IMPORTANT_CLAIM_REFERENCE_MISMATCH" in quality["semantic_failures"]
+
+
+@pytest.mark.parametrize(
+    ("trace_options", "expected_refs", "qualified", "reason"),
+    [
+        pytest.param({}, {"a"}, True, None, id="linked"),
+        pytest.param(
+            {"ledger_items": [{"artifact_refs": []}]},
+            set(),
+            False,
+            "IMPORTANT_CLAIM_LEDGER_LINK_MISSING",
+            id="explicitly-empty",
+        ),
+        pytest.param(
+            {"ledger_items": [{"artifact_refs": ["different"]}]},
+            {"different"},
+            False,
+            "IMPORTANT_CLAIM_LEDGER_LINK_MISSING",
+            id="different-artifact",
+        ),
+        pytest.param(
+            {"record_ledger": False},
+            None,
+            None,
+            "IMPORTANT_CLAIM_LEDGER_LINK_UNKNOWN",
+            id="snapshot-unavailable",
+        ),
+        pytest.param(
+            {"ledger_items": [{}]},
+            None,
+            None,
+            "IMPORTANT_CLAIM_LEDGER_LINK_UNKNOWN",
+            id="references-unavailable",
+        ),
+        pytest.param(
+            {"partial": True, "ledger_items": []},
+            set(),
+            None,
+            "IMPORTANT_CLAIM_LEDGER_LINK_UNKNOWN",
+            id="incomplete-trace",
+        ),
+    ],
+)
+def test_important_claim_requires_final_ledger_link(
+    tmp_path: Path,
+    trace_options: dict,
+    expected_refs: set[str] | None,
+    qualified: bool | None,
+    reason: str | None,
+) -> None:
+    [run] = load_trace(_trace(tmp_path / "trace.jsonl", **trace_options), "one")
+    assert run.report_refs == {"a"}
+    assert run.ledger_refs == expected_refs
+    quality = assess(
+        run, scenario=load_scenario("version_regression"), review=_review()
+    ).model_dump()["quality"]
+    assert quality["qualified"]["value"] is qualified
+    if qualified is None:
+        assert quality["qualified"]["status"] == "UNKNOWN"
+    assert quality["semantic_failures"] == ([reason] if qualified is False else [])
+    if qualified is None:
+        assert reason in quality["pending_review"]
+
+
+@pytest.mark.parametrize(
+    ("ledger", "expected_refs"),
+    [
+        ({}, None),
+        ({"items": [{}]}, None),
+        ({"items": []}, set()),
+        ({"items": [{"artifact_refs": ["a"]}]}, {"a"}),
+    ],
+)
+def test_historical_ledger_refs_preserve_unknown_and_empty(
+    tmp_path: Path,
+    ledger: dict,
+    expected_refs: set[str] | None,
+) -> None:
+    path = tmp_path / "historical.json"
+    path.write_text(json.dumps([{"ledger": ledger}]), encoding="utf-8")
+    [run] = load_history(path, "history")
+    assert run.ledger_refs == expected_refs
+
+
+def test_legacy_footer_does_not_override_observed_model_requests(
+    tmp_path: Path,
+) -> None:
+    path = _trace(tmp_path / "legacy.trace.jsonl")
+    events = [
+        json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()
+    ]
+    events[-1]["total_model_calls"] = events[-1]["decision_turns"]
+    path.write_text("\n".join(json.dumps(event) for event in events), encoding="utf-8")
+
+    [run] = load_trace(path, "legacy")
+    assert run.efficiency["llm_calls"].value == 1
+    assert run.efficiency["decision_turns"].value == 2
 
 
 def test_missing_list_count_is_not_a_partial_sum(tmp_path: Path) -> None:

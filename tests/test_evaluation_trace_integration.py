@@ -136,6 +136,10 @@ async def test_import_actual_agent_trace(
     assert run.metadata["run_id"].value == trace.run_id
     assert run.efficiency["llm_calls"].value == 1
     assert run.efficiency["decision_turns"].value == 4
+    footer = run.events[-1]
+    assert footer["event"] == "execution_finished"
+    assert footer["total_model_calls"] == 1
+    assert footer["decision_turns"] == 4
     assert run.efficiency["tool_dispatches"].value == 2
     assert run.resources["total_tokens"].value == 120
     assert run.resources["cached_input_tokens"].value == 10

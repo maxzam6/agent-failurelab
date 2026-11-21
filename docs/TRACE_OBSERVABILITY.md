@@ -13,7 +13,7 @@ JSONL 使用 `schema_version=1`。每行都有 `sequence`、UTC `timestamp`、`e
 
 | 事件 | 关键字段 |
 | --- | --- |
-| `execution_started` / `execution_finished` | commit SHA、预算、评测标签、模型、图的 `decision_turns`、Gateway 预算尝试数、观测到的 Token 汇总、耗时、最终状态。模型调用由请求和结果事件配对 |
+| `execution_started` / `execution_finished` | commit SHA、预算、评测标签、模型、`total_model_calls`、`decision_turns`、Gateway 预算尝试数、观测到的 Token 汇总、耗时、最终状态。模型请求按 `model_request` 计数，失败后再次发送会产生新请求。评测用请求与结果事件配对，兼容旧 footer |
 | `context_availability` | Ledger revision、已知 Artifact、Context Index 候选、进入模型工作视图及省略的 ID 和原因、工作视图全文 |
 | `model_request` / `model_request_failed` | 适配器实际发给供应方的 model、参数、消息角色与内容、可见 Artifact ID、Ledger revision、工具名称、描述和 Schema；请求失败时记录异常类型与延迟 |
 | `provider_response_raw` | 供应方可观察的 content、按原始顺序排列的所有 tool calls、finish reason 和 usage；不采集内部思维链 |

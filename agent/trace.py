@@ -124,6 +124,7 @@ class ExecutionTrace:
         self.execution_id = str(execution_id)
         self.scenario_label = scenario_label
         self.turn = 0
+        self._model_calls = 0
         self.sequence = 0
         self.run_id = str(uuid4())
         self.available_artifact_ids: set[str] = set()
@@ -157,6 +158,9 @@ class ExecutionTrace:
             return None
 
     def emit(self, kind: str, **data: Any) -> None:
+        # The adapter emits one model_request per SDK call with SDK retries disabled.
+        if kind == "model_request":
+            self._model_calls += 1
         if self.error is not None:
             return
         self.sequence += 1
@@ -191,7 +195,7 @@ class ExecutionTrace:
             model=model,
             model_parameters=self.model_parameters,
             budget=budget,
-            total_model_calls=self.turn,
+            total_model_calls=self._model_calls,
             decision_turns=self.turn,
             total_tool_dispatches=tool_dispatches,
             total_input_tokens=self.total_input_tokens,

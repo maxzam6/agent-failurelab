@@ -178,6 +178,10 @@ def _semantic_gate(
             pending.append("IMPORTANT_CLAIM_PROVENANCE_UNKNOWN")
         elif not references <= run.report_refs or not references <= run.artifact_ids:
             failed.append("IMPORTANT_CLAIM_REFERENCE_MISMATCH")
+        if not run.artifact_inventory_complete or run.ledger_refs is None:
+            pending.append("IMPORTANT_CLAIM_LEDGER_LINK_UNKNOWN")
+        elif not references <= run.ledger_refs:
+            failed.append("IMPORTANT_CLAIM_LEDGER_LINK_MISSING")
         evidence = [
             item
             for item in review.evidence_review

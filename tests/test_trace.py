@@ -8,10 +8,12 @@ from uuid import uuid4
 
 import httpx
 import pytest
+from openai import InternalServerError
 from pydantic import BaseModel, ConfigDict
 
 from agent import model
 from agent.trace import ExecutionTrace, trace_scope
+from evaluation.ingest import load_trace
 from gateway.contracts import ToolContract, ToolResponse
 from gateway.executor import ToolExecutor
 from gateway.registry import RegisteredTool, ToolRegistry
@@ -148,6 +150,77 @@ async def test_all_provider_proposals_are_traced_without_changing_selection(
     assert finished["model_parameters"]["max_tokens"] == 2200
     assert finished["total_cached_tokens"] == 5
     assert "private-test-key" not in path.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    "attempts",
+    [
+        pytest.param([(1, 200), (3, 200)], id="multiple-turns"),
+        pytest.param([(1, 503)], id="failed-request"),
+        pytest.param([(1, 503), (1, 200), (2, 200)], id="retry-within-turn"),
+    ],
+)
+async def test_footer_counts_adapter_requests_including_failures_and_retries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, attempts: list[tuple[int, int]]
+) -> None:
+    monkeypatch.setenv("OPENAI_MODEL", "trace-test")
+    monkeypatch.setenv("OPENAI_API_KEY", "placeholder-key")
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://mock.invalid")
+    path = tmp_path / "requests.trace.jsonl"
+    trace = ExecutionTrace(path, uuid4())
+    received: list[int] = []
+
+    def provider(_: httpx.Request) -> httpx.Response:
+        status = attempts[len(received)][1]
+        received.append(status)
+        if status == 503:
+            return httpx.Response(status, json={"error": {"message": "unavailable"}})
+        return httpx.Response(
+            status,
+            json={
+                "id": "mock-completion",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "trace-test",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": ""},
+                        "finish_reason": "stop",
+                    }
+                ],
+            },
+        )
+
+    original = model.DeepSeekChatOpenAI
+    async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as client:
+        monkeypatch.setattr(
+            model,
+            "DeepSeekChatOpenAI",
+            lambda **kwargs: original(http_async_client=client, **kwargs),
+        )
+        decide = model.openai_decider("Read only")
+        trace.emit("execution_started")
+        with trace_scope(trace):
+            for turn, status in attempts:
+                trace.turn = turn
+                if status == 503:
+                    with pytest.raises(InternalServerError):
+                        await decide({})
+                else:
+                    await decide({})
+        trace.finish(status="TEST", model="trace-test", budget={}, tool_dispatches=0)
+
+    events = records(path)
+    requests = [event for event in events if event["event"] == "model_request"]
+    failures = [event for event in events if event["event"] == "model_request_failed"]
+    assert received == [status for _, status in attempts]
+    assert events[-1]["total_model_calls"] == len(requests) == len(received)
+    assert events[-1]["decision_turns"] == attempts[-1][0]
+    assert len(failures) == received.count(503)
+    [run] = load_trace(path, "request-count")
+    assert run.efficiency["llm_calls"].value == len(received)
+    assert run.efficiency["decision_turns"].value == attempts[-1][0]
 
 
 def test_trace_redacts_nested_and_inline_secrets(
