@@ -4,9 +4,10 @@ import asyncio
 import json
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
+from typing import Literal
 from uuid import UUID, uuid4, uuid5
 
-from pydantic import JsonValue
+from pydantic import JsonValue, ValidationError
 from sqlalchemy.exc import DBAPIError, IntegrityError, SQLAlchemyError
 
 from agent.budget import ExecutionBudget
@@ -35,6 +36,7 @@ from agent.decisions import (
     LedgerPatch,
     MarkObsolete,
     RequestContext,
+    ScopeExpansion,
     SelectSkill,
     UpdateLedger,
     Yield,
@@ -45,10 +47,12 @@ from agent.diagnosis import (
     summarize_current_deployment,
     verify_consumer_regression,
 )
+from agent.model_context import log_message_preview
 from agent.skill_registry import Skill, SkillRegistry
 from agent.state import AgentState
+from agent.trace import ExecutionTrace, content_digest, trace_event
 from gateway.executor import ToolExecutor
-from gateway.sandbox_tools import metrics_query_key
+from gateway.sandbox_tools import LogsInput, ServicePage, metrics_query_key
 from runtime.result_store import (
     ActionLedger,
     ActionWriterConflict,
@@ -75,6 +79,9 @@ CORE_EVIDENCE_SOURCES = (
 )
 INITIAL_LOG_WINDOW = timedelta(days=1)
 METRICS_TOOL = "get_consumer_group_metrics"
+LOGS_TOOL = "query_service_logs"
+HEALTH_TOOL = "get_service_health"
+DEPLOYMENTS_TOOL = "get_deployment_history"
 
 
 def _write_ack_unknown(error: BaseException) -> bool:
@@ -132,8 +139,9 @@ class ArtifactWriteUnconfirmed(Exception):
 
 
 class DecisionRejected(Exception):
-    def __init__(self, code: str, message: str) -> None:
+    def __init__(self, code: str, message: str, *, output: JsonValue = None) -> None:
         self.code = code
+        self.output = output
         super().__init__(message)
 
 
@@ -145,14 +153,51 @@ def failure(
     *,
     output: JsonValue = None,
 ) -> DecisionResult:
+    stage = {
+        "CALL_TOOL": "tool_read",
+        "REQUEST_CONTEXT": "context_read",
+        "SELECT_SKILL": "skill_selection",
+        "UPDATE_LEDGER": "ledger_update",
+        "COMPLETE": "report_submission",
+        "YIELD": "pause_submission",
+    }[kind]
+    error = DecisionError(code=code, message=message, stage=stage)
+    if status == "FATAL_ERROR":
+        error.next_action = (
+            "RECONCILE"
+            if code in {"ARTIFACT_WRITE_UNCONFIRMED", "WORKER_STATE_UNCONFIRMED"}
+            else "STOP"
+        )
+    elif code.endswith("BUDGET_EXHAUSTED"):
+        error.write_state = "NOT_ATTEMPTED"
+        error.next_action = "CLOSE"
+    elif status == "RETRYABLE_ERROR":
+        error.write_state = "NOT_ATTEMPTED"  # The failed operation is a read.
+        error.next_action = "WAIT"
+        error.retryable = True
+    elif code in {
+        "TOOL_RESOURCE_DENIED",
+        "TOOL_PERMISSION_DENIED",
+        "SIDE_EFFECT_DENIED",
+        "SCOPE_OR_REFERENCE_INVALID",
+        "REPORT_NOT_READY",
+        "PAUSE_REQUIRES_BLOCKER",
+    }:
+        error.write_state = "NOT_ATTEMPTED"
+        error.next_action = "REPLAN"
+    else:
+        error.write_state = (
+            "NOT_COMMITTED"
+            if kind in {"UPDATE_LEDGER", "COMPLETE", "YIELD"}
+            else "NOT_ATTEMPTED"
+        )
+        error.next_action = "CORRECT"
     return DecisionResult(
         decision_type=kind,
         status=status,
         summary=message,
         output=output,
-        error=DecisionError(
-            code=code, message=message, retryable=status == "RETRYABLE_ERROR"
-        ),
+        error=error,
     )
 
 
@@ -180,6 +225,11 @@ class DecisionOrchestrator:
         budget: ExecutionBudget,
         service_id: str,
         initial_skill: str | None = None,
+        completion_policy: Literal[
+            "CORRELATION", "EVIDENCE_REPORT"
+        ] = "EVIDENCE_REPORT",
+        trace: ExecutionTrace | None = None,
+        scenario_label: str | None = None,
     ) -> None:
         if (
             scope.execution_id != lease.execution_id
@@ -194,18 +244,27 @@ class DecisionOrchestrator:
         self.skills = skills
         self.gateway = gateway
         self.scope = scope
+        self.trace = trace or ExecutionTrace.from_env(
+            lease.execution_id, scenario_label=scenario_label
+        )
         self.lease = lease
         self._agent_producer = agent_producer
         self.budget = budget
         self._service_id = service_id
+        self._completion_policy = completion_policy
         self.selected_skill: Skill | None = (
             skills.get(initial_skill) if initial_skill is not None else None
         )
         if initial_skill is not None and self.selected_skill is None:
             raise ValueError("The trusted initial Skill must be registered.")
         self._artifact_refs: list[UUID] = []
-        self._core_observations: list[Artifact] = []
+        self._observation_refs: dict[UUID, str] = {}
+        self._observations: list[Artifact] = []
+        self._log_queries: dict[UUID, LogsInput] = {}
+        self._approved_expansions: dict[str, ScopeExpansion] = {}
         self._metrics_cache_refs: dict[str, UUID] = {}
+        self._health_cache_refs: dict[str, UUID] = {}
+        self._deployment_cache_refs: dict[str, UUID] = {}
         self._metrics_summary: dict[str, JsonValue] | None = None
         self._lease_lock = asyncio.Lock()
         self.finalized = False
@@ -229,15 +288,49 @@ class DecisionOrchestrator:
 
     def investigation_progress(self, ledger: ActionLedger) -> dict[str, JsonValue]:
         match = consumer_regression_match(
-            self._core_observations, self._service_id, self._tool_stores.keys()
+            self._observations, self._service_id, self._tool_stores.keys()
+        )
+        report_ready = (
+            match is not None
+            if self._completion_policy == "CORRELATION"
+            else self._report_evidence_ready(self._observations)
         )
         return {
             "evidence_floor": "CORRELATION_READY" if match else "NOT_YET_MET",
             "match": match,
             "current_deployment": summarize_current_deployment(
-                self._core_observations, self._service_id
+                self._observations, self._service_id
             ),
+            "deployments_seen": self._deployment_comparisons(),
+            "report_ready": report_ready,
+            "completion_policy": self._completion_policy,
             "consumer_metrics": self._metrics_summary,
+            "service_health": [
+                {
+                    "service_id": service,
+                    "artifact_ref": str(hit.metadata.artifact_refs[0]),
+                    "health": hit.content.get("health"),
+                    "data_as_of": hit.content.get("data_as_of"),
+                    "projection_offset": hit.content.get("projection_offset"),
+                    "deployment_id": hit.content.get("current_deployment_id"),
+                }
+                for service, ref in self._health_cache_refs.items()
+                if isinstance(hit := self.cache.get(ref), CacheHit)
+                and isinstance(hit.content, dict)
+            ],
+            "scope": {
+                "initial_service_id": self._service_id,
+                "previously_expanded_services": [
+                    service for service in sorted(self._approved_expansions)
+                ],
+                "expansion_item_ids": [
+                    str(item.item_id)
+                    for item in ledger.items
+                    if _unresolved_ledger_item(item)
+                    and any(ref in self._observation_refs for ref in item.artifact_refs)
+                ],
+            },
+            "log_coverage": self._log_coverage(),
             "unresolved_item_ids": [
                 str(item.item_id)
                 for item in ledger.items
@@ -246,7 +339,7 @@ class DecisionOrchestrator:
             "observations_by_tool": {
                 source: [
                     str(artifact.artifact_id)
-                    for artifact in self._core_observations
+                    for artifact in self._observations
                     if artifact.source == source
                 ]
                 for source in CORE_EVIDENCE_SOURCES
@@ -258,6 +351,23 @@ class DecisionOrchestrator:
             "context_index": self.cache.get_index(),
             "artifact_refs": tuple(self._artifact_refs[-50:]),
         }
+
+    def _deployment_comparisons(self) -> list[JsonValue]:
+        results: list[JsonValue] = []
+        for service in self._deployment_cache_refs:
+            summary = summarize_current_deployment(self._observations, service)
+            if summary is None:
+                continue
+            deployed_at = summary.get("deployed_at")
+            if isinstance(deployed_at, str):
+                anchor = datetime.fromisoformat(deployed_at)
+                summary["comparison_window"] = {
+                    "service_id": service,
+                    "start": (anchor - timedelta(minutes=10)).isoformat(),
+                    "end": (anchor + timedelta(minutes=3)).isoformat(),
+                }
+            results.append(summary)
+        return results
 
     def initial_state(self) -> AgentState:
         return AgentState(
@@ -303,7 +413,23 @@ class DecisionOrchestrator:
                 case Yield():
                     return await self._yield(decision)
         except DecisionRejected as exc:
-            return failure(decision.type, "REJECTED", exc.code, str(exc))
+            if isinstance(decision, (UpdateLedger, Complete, Yield)):
+                patch = (
+                    decision
+                    if isinstance(decision, UpdateLedger)
+                    else decision.ledger_patch
+                )
+                if patch is not None:
+                    trace_event(
+                        "ledger_patch_rejected",
+                        patch=patch.model_dump(mode="json", exclude_unset=True),
+                        reason=exc.code,
+                        details=exc.output,
+                        database_commit="NOT_ATTEMPTED",
+                    )
+            return failure(
+                decision.type, "REJECTED", exc.code, str(exc), output=exc.output
+            )
         except ContextUnavailableError as exc:
             if exc.reason == "database_worker_cleanup_unconfirmed":
                 return failure(
@@ -366,6 +492,13 @@ class DecisionOrchestrator:
             )
 
     async def _request_context(self, decision: RequestContext) -> DecisionResult:
+        trace_event(
+            "context_read_requested",
+            cache_refs=[str(ref) for ref in decision.cache_refs],
+            runtime_needs=[
+                need.model_dump(mode="json") for need in decision.runtime_needs
+            ],
+        )
         count = len(decision.runtime_needs) + len(decision.cache_refs)
         if self.budget.context_needs + count > self.budget.limits.context_needs:
             raise DecisionRejected(
@@ -376,6 +509,14 @@ class DecisionOrchestrator:
         missing = 0
         for ref in decision.cache_refs:
             entry = self.cache.get(ref)
+            trace_event(
+                "context_read_result",
+                cache_ref=str(ref),
+                status="FOUND" if isinstance(entry, CacheHit) else entry.code,
+                artifact_refs=[str(x) for x in entry.metadata.artifact_refs]
+                if isinstance(entry, CacheHit)
+                else [],
+            )
             if isinstance(entry, CacheHit):
                 output.append(
                     {
@@ -393,6 +534,13 @@ class DecisionOrchestrator:
                 tuple(need.to_request() for need in decision.runtime_needs),
             )
             for item in bundle.items:
+                trace_event(
+                    "context_read_result",
+                    need_type=item.need_type.value,
+                    status=item.status.value,
+                    artifact_refs=[str(ref) for ref in item.source_refs],
+                    revision=item.revision,
+                )
                 payload: dict[str, JsonValue] = item.model_dump(mode="json")
                 items = payload.get("content")
                 if isinstance(items, list) and item.need_type == "ARTIFACTS":
@@ -467,6 +615,17 @@ class DecisionOrchestrator:
             if existing is not None:
                 result = self._confirm_artifact(existing, artifact)
                 self._remember(result.artifact_id)
+                if self.trace is not None:
+                    self.trace.available_artifact_ids.add(str(result.artifact_id))
+                    self.trace.emit(
+                        "artifact_persisted",
+                        artifact_id=str(result.artifact_id),
+                        artifact_type=kind,
+                        source=source,
+                        content_digest=content_digest(result.content),
+                        references=[str(ref) for ref in refs],
+                        reconciled=True,
+                    )
                 return result
 
         # Runtime returns transport errors only after the transaction worker exits.
@@ -492,6 +651,16 @@ class DecisionOrchestrator:
                 else:
                     raise ArtifactWriteUnconfirmed from None
             self._remember(result.artifact_id)
+            if self.trace is not None:
+                self.trace.available_artifact_ids.add(str(result.artifact_id))
+                self.trace.emit(
+                    "artifact_persisted",
+                    artifact_id=str(result.artifact_id),
+                    artifact_type=kind,
+                    source=source,
+                    content_digest=content_digest(result.content),
+                    references=[str(ref) for ref in refs],
+                )
             return result
         raise AssertionError("Artifact retry budget must return or raise.")
 
@@ -529,8 +698,12 @@ class DecisionOrchestrator:
 
     def _outside_initial_scope(self, decision: CallTool) -> bool:
         service = decision.arguments.get("service_id")
-        if isinstance(service, str) and service != self._service_id:
-            return True
+        return (
+            isinstance(service, str) and service != self._service_id
+        ) or self._wide_log_query(decision)
+
+    @staticmethod
+    def _wide_log_query(decision: CallTool) -> bool:
         if decision.tool_name == "query_service_logs":
             start, end = decision.arguments.get("start"), decision.arguments.get("end")
             if isinstance(start, str) and isinstance(end, str):
@@ -544,10 +717,17 @@ class DecisionOrchestrator:
                     return False
         return False
 
-    async def _check_scope_expansion(self, decision: CallTool) -> None:
+    async def _check_scope_expansion(self, decision: CallTool) -> ScopeExpansion:
         expansion = decision.expansion
+        service = decision.arguments.get("service_id")
+        if (
+            expansion is None
+            and isinstance(service, str)
+            and not self._wide_log_query(decision)
+        ):
+            expansion = self._approved_expansions.get(service)
+        ledger = await self.read_ledger()
         if expansion is not None:
-            ledger = await self.read_ledger()
             item = next(
                 (item for item in ledger.items if item.item_id == expansion.item_id),
                 None,
@@ -563,25 +743,234 @@ class DecisionOrchestrator:
                     and "error_code" not in row.content
                     for row in evidence
                 ):
-                    return
+                    return expansion
         raise DecisionRejected(
             "INVESTIGATION_SCOPE_EXPANSION_REQUIRED",
             "Link an open or partial Ledger item backed by a tool observation from "
             "this execution. State the conflicting evidence or which recovery "
             "recommendation could change; otherwise keep this as a follow-up.",
+            output={
+                "field": "expansion",
+                "service_id": decision.arguments.get("service_id"),
+                "supplied_item_id": str(expansion.item_id) if expansion else None,
+                "eligible_item_ids": [
+                    str(item.item_id)
+                    for item in ledger.items
+                    if _unresolved_ledger_item(item)
+                    and any(ref in self._observation_refs for ref in item.artifact_refs)
+                ],
+            },
         )
 
+    def _log_coverage(self) -> list[JsonValue]:
+        coverage: list[JsonValue] = []
+        for ref, query in self._log_queries.items():
+            hit = self.cache.get(ref)
+            if not isinstance(hit, CacheHit) or not isinstance(hit.content, dict):
+                continue
+            rows = hit.content.get("items")
+            coverage.append(
+                {
+                    "query": query.model_dump(mode="json", exclude_none=True),
+                    "artifact_ref": str(hit.metadata.artifact_refs[0]),
+                    "completeness": hit.metadata.completeness,
+                    "rows": [
+                        {
+                            "deployment_id": row.get("deployment_id"),
+                            "occurred_at": row.get("occurred_at"),
+                            "error_code": row.get("error_code"),
+                            **log_message_preview(row.get("message")),
+                        }
+                        for row in rows[:5]
+                        if isinstance(row, dict)
+                    ]
+                    if isinstance(rows, list)
+                    else [],
+                }
+            )
+        return coverage
+
+    def _reuse_logs(self, query: LogsInput) -> DecisionResult | None:
+        if query.cursor is not None or query.start >= query.end:
+            return None
+        for ref, previous in reversed(self._log_queries.items()):
+            if (
+                previous.cursor is not None
+                or previous.service_id != query.service_id
+                or not previous.start <= query.start < query.end <= previous.end
+                or previous.level is not None
+                and previous.level != query.level
+                or previous.deployment_id is not None
+                and previous.deployment_id != query.deployment_id
+            ):
+                continue
+            hit = self.cache.get(ref)
+            if (
+                not isinstance(hit, CacheHit)
+                or hit.metadata.completeness != "COMPLETE"
+                or not isinstance(hit.content, dict)
+            ):
+                continue
+            rows = hit.content.get("items")
+            if not isinstance(rows, list) or len(rows) > query.limit:
+                continue
+            try:
+                same_rows = all(
+                    isinstance(row, dict)
+                    and isinstance(at := row.get("occurred_at"), str)
+                    and query.start <= datetime.fromisoformat(at) < query.end
+                    and (query.level is None or row.get("level") == query.level)
+                    and (
+                        query.deployment_id is None
+                        or row.get("deployment_id") == query.deployment_id
+                    )
+                    for row in rows
+                )
+            except (ValueError, TypeError):
+                continue
+            if same_rows:
+                return success(
+                    "CALL_TOOL",
+                    "The existing complete observation covers this query and has the same rows.",
+                    {
+                        "artifact_ref": str(hit.metadata.artifact_refs[0]),
+                        "cache_ref": str(ref),
+                        "observation": hit.content,
+                        "reused": True,
+                    },
+                )
+        return None
+
     async def _call_tool(self, decision: CallTool) -> DecisionResult:
+        trace_event(
+            "tool_selected",
+            tool_name=decision.tool_name,
+            arguments=decision.arguments,
+            service_id=decision.arguments.get("service_id"),
+            scope_validation="PENDING"
+            if self._outside_initial_scope(decision)
+            else "IN_SCOPE",
+        )
         invocation_content: dict[str, JsonValue] = {
             "tool": decision.tool_name,
             "phase": "PROPOSED",
         }
+        expansion = None
         if self._outside_initial_scope(decision):
-            await self._check_scope_expansion(decision)
-            assert decision.expansion is not None
-            invocation_content["scope_expansion"] = decision.expansion.model_dump(
-                mode="json"
+            try:
+                expansion = await self._check_scope_expansion(decision)
+            except DecisionRejected as exc:
+                trace_event(
+                    "tool_scope",
+                    tool_name=decision.tool_name,
+                    accepted=False,
+                    reason=exc.code,
+                )
+                raise
+            trace_event(
+                "tool_scope",
+                tool_name=decision.tool_name,
+                accepted=True,
+                expansion=expansion.model_dump(mode="json"),
             )
+            invocation_content["scope_expansion"] = expansion.model_dump(mode="json")
+            if decision.expansion is None:
+                invocation_content["scope_expansion_reused"] = True
+        service = decision.arguments.get("service_id")
+        health_key = (
+            service
+            if decision.tool_name == HEALTH_TOOL
+            and isinstance(service, str)
+            and len(decision.arguments) == 1
+            else None
+        )
+        if health_key is not None:
+            if decision.refresh_reason is not None:
+                self._health_cache_refs.pop(health_key, None)
+                invocation_content["refresh_reason"] = decision.refresh_reason
+            elif (health_ref := self._health_cache_refs.get(health_key)) is not None:
+                hit = self.cache.get(health_ref)
+                if isinstance(hit, CacheHit):
+                    trace_event(
+                        "tool_cache",
+                        tool_name=decision.tool_name,
+                        status="HIT",
+                        cache_ref=str(health_ref),
+                        artifact_id=str(hit.metadata.artifact_refs[0]),
+                        dispatched=False,
+                    )
+                    return success(
+                        decision.type,
+                        "Reused the recorded health snapshot; no new query ran.",
+                        {
+                            "artifact_ref": str(hit.metadata.artifact_refs[0]),
+                            "cache_ref": str(health_ref),
+                            "observation": hit.content,
+                            "reused": True,
+                        },
+                    )
+        logs_query = None
+        deployment_query = None
+        if decision.tool_name == DEPLOYMENTS_TOOL:
+            try:
+                deployment_query = ServicePage.model_validate_json(
+                    json.dumps(decision.arguments, allow_nan=False)
+                )
+            except (ValidationError, ValueError, TypeError, RecursionError):
+                pass
+            if deployment_query is not None and deployment_query.cursor is None:
+                service_id = deployment_query.service_id
+                if decision.refresh_reason is not None:
+                    self._deployment_cache_refs.pop(service_id, None)
+                    invocation_content["refresh_reason"] = decision.refresh_reason
+                elif (
+                    deployment_ref := self._deployment_cache_refs.get(service_id)
+                ) is not None:
+                    hit = self.cache.get(deployment_ref)
+                    if isinstance(hit, CacheHit) and isinstance(hit.content, dict):
+                        rows = hit.content.get("items")
+                        if (
+                            isinstance(rows, list)
+                            and len(rows) <= deployment_query.limit
+                        ):
+                            trace_event(
+                                "tool_cache",
+                                tool_name=decision.tool_name,
+                                status="HIT",
+                                cache_ref=str(deployment_ref),
+                                artifact_id=str(hit.metadata.artifact_refs[0]),
+                                dispatched=False,
+                            )
+                            return success(
+                                decision.type,
+                                "Reused the complete deployment observation; no new query ran.",
+                                {
+                                    "artifact_ref": str(hit.metadata.artifact_refs[0]),
+                                    "cache_ref": str(deployment_ref),
+                                    "observation": hit.content,
+                                    "reused": True,
+                                },
+                            )
+        if decision.tool_name == LOGS_TOOL:
+            try:
+                logs_query = LogsInput.model_validate_json(
+                    json.dumps(decision.arguments, allow_nan=False)
+                )
+            except (ValidationError, ValueError, TypeError, RecursionError):
+                pass  # Gateway reports invalid arguments.
+            if decision.refresh_reason is not None:
+                invocation_content["refresh_reason"] = decision.refresh_reason
+            elif logs_query is not None and (reused := self._reuse_logs(logs_query)):
+                trace_event(
+                    "tool_cache",
+                    tool_name=decision.tool_name,
+                    status="REUSE",
+                    artifact_id=reused.output.get("artifact_ref")
+                    if isinstance(reused.output, dict)
+                    else None,
+                    dispatched=False,
+                )
+                return reused
         metrics_key = (
             metrics_query_key(decision.arguments)
             if decision.tool_name == METRICS_TOOL
@@ -594,6 +983,14 @@ class DecisionOrchestrator:
             elif (cache_ref := self._metrics_cache_refs.get(metrics_key)) is not None:
                 hit = self.cache.get(cache_ref)
                 if isinstance(hit, CacheHit):
+                    trace_event(
+                        "tool_cache",
+                        tool_name=decision.tool_name,
+                        status="HIT",
+                        cache_ref=str(cache_ref),
+                        artifact_id=str(hit.metadata.artifact_refs[0]),
+                        dispatched=False,
+                    )
                     return success(
                         decision.type,
                         "Reused the persisted consumer metrics snapshot; no new query ran.",
@@ -610,24 +1007,46 @@ class DecisionOrchestrator:
             decision.tool_name,
             invocation_content,
         )
+        trace_event(
+            "tool_cache", tool_name=decision.tool_name, status="MISS", dispatched=True
+        )
         outcome = await self.gateway.execute(
             decision.tool_name,
             decision.arguments,
             reserve_attempt=self._reserve_tool,
         )
         if outcome.response is None:
-            await self._append(
+            failed_artifact = await self._append(
                 "OBSERVATION",
                 decision.tool_name,
                 {"error_code": outcome.code, "attempts": outcome.attempts},
                 producer=outcome.producer_id,
                 refs=(invocation.artifact_id,),
             )
+            trace_event(
+                "tool_observation",
+                tool_name=decision.tool_name,
+                artifact_id=str(failed_artifact.artifact_id),
+                status="ERROR",
+                error_code=outcome.code,
+            )
             return failure(
                 decision.type,
                 "RETRYABLE_ERROR" if outcome.retryable else "REJECTED",
                 outcome.code or "TOOL_EXECUTION_ERROR",
-                "Gateway did not return an observation.",
+                {
+                    "TOOL_INPUT_INVALID": "Correct the specified tool arguments; no request was dispatched.",
+                    "TOOL_RESOURCE_DENIED": "Choose an authorized resource; repeating this request will be denied.",
+                    "TOOL_PERMISSION_DENIED": "This tool is unavailable to the current caller.",
+                    "TOOL_NOT_REGISTERED": "Choose a tool from the supplied catalog.",
+                }.get(
+                    outcome.code or "", "The tool read did not return an observation."
+                ),
+                output={
+                    "tool_name": decision.tool_name,
+                    "attempts": outcome.attempts,
+                    "details": outcome.details,
+                },
             )
         response = outcome.response
         if (
@@ -643,9 +1062,47 @@ class DecisionOrchestrator:
             refs=(invocation.artifact_id,),
             producer=outcome.producer_id,
         )
-        if decision.tool_name in CORE_EVIDENCE_SOURCES:
-            self._core_observations.append(artifact)
-        elif metrics_key is not None:
+        data_summary = response.payload if isinstance(response.payload, dict) else {}
+        summary_items = data_summary.get("items")
+        trace_event(
+            "tool_observation",
+            tool_name=decision.tool_name,
+            artifact_id=str(artifact.artifact_id),
+            status="PERSISTED",
+            source=response.source,
+            observed_at=response.observed_at.isoformat(),
+            completeness=data_summary.get("completeness"),
+            item_count=len(summary_items) if isinstance(summary_items, list) else None,
+            result_shape="list"
+            if isinstance(summary_items, list)
+            else (
+                "object"
+                if isinstance(response.payload, dict) and "items" not in data_summary
+                else "unknown"
+            ),
+            result_summary={
+                key: data_summary.get(key)
+                for key in (
+                    "service_id",
+                    "group_id",
+                    "health",
+                    "projection_offset",
+                    "error_code",
+                )
+                if key in data_summary
+            },
+        )
+        self._observation_refs[artifact.artifact_id] = artifact.source
+        service = decision.arguments.get("service_id")
+        if (
+            expansion is not None
+            and isinstance(service, str)
+            and service != self._service_id
+            and not self._wide_log_query(decision)
+        ):
+            self._approved_expansions[service] = expansion
+        self._observations.append(artifact)
+        if metrics_key is not None:
             self._metrics_summary = summarize_consumer_metrics(artifact)
         data = response.payload if isinstance(response.payload, dict) else {}
         metadata = CacheMetadata(
@@ -663,8 +1120,29 @@ class DecisionOrchestrator:
         result: dict[str, JsonValue] = {"artifact_ref": str(artifact.artifact_id)}
         try:
             index = self.cache.put(response.payload, metadata)
+            if self.trace is not None:
+                self.trace.emit(
+                    "context_index_added",
+                    cache_ref=str(index.cache_ref),
+                    artifact_refs=[str(ref) for ref in index.artifact_refs],
+                    source=index.source_name,
+                    completeness=index.completeness,
+                    original_content_digest=content_digest(response.payload),
+                )
+            if logs_query is not None:
+                self._log_queries[index.cache_ref] = logs_query
             if metrics_key is not None and metadata.completeness == "COMPLETE":
                 self._metrics_cache_refs[metrics_key] = index.cache_ref
+            if health_key is not None and metadata.completeness == "COMPLETE":
+                self._health_cache_refs[health_key] = index.cache_ref
+            if (
+                deployment_query is not None
+                and deployment_query.cursor is None
+                and metadata.completeness == "COMPLETE"
+            ):
+                self._deployment_cache_refs[deployment_query.service_id] = (
+                    index.cache_ref
+                )
             result["cache_ref"] = str(index.cache_ref)
             result["observation"] = response.payload
         except CacheEntryTooLarge:
@@ -684,7 +1162,13 @@ class DecisionOrchestrator:
             )
         return success(decision.type, "Tool observation persisted.", result)
 
-    async def _artifacts(self, refs: list[UUID]) -> list[Artifact]:
+    async def _artifacts(
+        self,
+        refs: list[UUID],
+        *,
+        locations: dict[UUID, list[JsonValue]] | None = None,
+        ledger_ids: set[UUID] | None = None,
+    ) -> list[Artifact]:
         if not refs:
             return []
         rows = await self.store.list_artifacts(
@@ -692,10 +1176,27 @@ class DecisionOrchestrator:
             action_node_id=self.scope.action_node_id,
             artifact_ids=tuple(set(refs)),
         )
-        if {row.artifact_id for row in rows} != set(refs):
+        missing = set(refs) - {row.artifact_id for row in rows}
+        if missing:
             raise DecisionRejected(
                 "EVIDENCE_REFERENCE_INVALID",
-                "An evidence reference is unavailable in this action.",
+                "Use an Artifact ID from an authorized observation in this action.",
+                output={
+                    "invalid_refs": [
+                        {
+                            "ref": str(ref),
+                            "paths": (locations or {}).get(ref, []),
+                            "reason": "LEDGER_ITEM_ID_NOT_ARTIFACT"
+                            if ledger_ids is not None and ref in ledger_ids
+                            else "ARTIFACT_UNAVAILABLE_IN_ACTION",
+                        }
+                        for ref in sorted(missing)
+                    ],
+                    "available_observation_refs": [
+                        {"ref": str(ref), "source": source}
+                        for ref, source in self._observation_refs.items()
+                    ],
+                },
             )
         return rows
 
@@ -711,13 +1212,40 @@ class DecisionOrchestrator:
     async def _prepare_ledger_update(
         self, patch: LedgerPatch, ledger: ActionLedger
     ) -> LedgerUpdate:
+        trace_event(
+            "ledger_patch_proposed",
+            patch=patch.model_dump(mode="json", exclude_unset=True),
+            before_revision=ledger.revision,
+            before_items=[
+                {
+                    "item_id": str(item.item_id),
+                    "finding": item.finding,
+                    "artifact_refs": [str(ref) for ref in item.artifact_refs],
+                }
+                for item in ledger.items
+            ],
+        )
         if ledger.revision != patch.base_revision:
             raise LedgerRevisionConflict("Ledger patch revision is stale.")
         previous = {item.item_id: item for item in ledger.items}
         items = previous.copy()
         touched: set[UUID] = set()
         refs: list[UUID] = []
-        for operation in patch.operations:
+        locations: dict[UUID, list[JsonValue]] = {}
+        for index, operation in enumerate(patch.operations):
+            if isinstance(operation, AddItem):
+                provided_refs = operation.artifact_refs
+                field = "artifact_refs"
+            elif isinstance(operation, MarkObsolete):
+                provided_refs = []
+                field = "changes.artifact_refs"
+            else:
+                provided_refs = operation.changes.artifact_refs or []
+                field = "changes.artifact_refs"
+            for position, ref in enumerate(provided_refs):
+                locations.setdefault(ref, []).append(
+                    f"operations[{index}].{field}[{position}]"
+                )
             if isinstance(operation, AddItem):
                 existing = next(
                     (
@@ -771,7 +1299,31 @@ class DecisionOrchestrator:
                 "Reference the evidence for answered parts of a PARTIAL or RESOLVED item. "
                 "Keep the item OPEN when no evidence answers it yet.",
             )
-        await self._artifacts(refs)
+        await self._artifacts(refs, locations=locations, ledger_ids=set(previous))
+        missing_structured_refs = [
+            {"item_id": str(item.item_id), "artifact_id": str(ref)}
+            for item in items.values()
+            for ref in self._observation_refs
+            if str(ref) in item.finding and ref not in item.artifact_refs
+        ]
+        trace_event(
+            "ledger_patch_validated",
+            accepted=True,
+            expected_revision=ledger.revision,
+            submitted_fields=[
+                operation.model_dump(mode="json", exclude_unset=True)
+                for operation in patch.operations
+            ],
+            candidate_items=[
+                {
+                    "item_id": str(item.item_id),
+                    "finding": item.finding,
+                    "artifact_refs": [str(ref) for ref in item.artifact_refs],
+                }
+                for item in items.values()
+            ],
+            text_artifact_ids_without_refs=missing_structured_refs,
+        )
         return LedgerUpdate(
             action_node_id=self.scope.action_node_id,
             execution_id=self.lease.execution_id,
@@ -783,12 +1335,27 @@ class DecisionOrchestrator:
 
     async def _save_ledger_update(self, update: LedgerUpdate) -> ActionLedger:
         try:
-            return await self.store.update_ledger(update=update, lease=self.lease)
+            saved = await self.store.update_ledger(update=update, lease=self.lease)
         except WRITE_TRANSPORT_ERRORS as exc:
             if not _write_ack_unknown(exc):
                 raise
             # Reuse the exact candidate and id; Runtime may read back an already committed update.
-            return await self.store.update_ledger(update=update, lease=self.lease)
+            saved = await self.store.update_ledger(update=update, lease=self.lease)
+        trace_event(
+            "ledger_patch_committed",
+            update_id=str(update.update_id),
+            database_commit="CONFIRMED",
+            after_revision=saved.revision,
+            after_items=[
+                {
+                    "item_id": str(item.item_id),
+                    "finding": item.finding,
+                    "artifact_refs": [str(ref) for ref in item.artifact_refs],
+                }
+                for item in saved.items
+            ],
+        )
+        return saved
 
     @staticmethod
     def _conflict(ledger: ActionLedger, kind: DecisionType) -> DecisionResult:
@@ -805,12 +1372,27 @@ class DecisionOrchestrator:
         if not await self.renew_lease():
             raise ActionWriterConflict("Execution is stopping.")
         evidence = await self._artifacts(decision.evidence_refs)
-        if not verify_consumer_regression(
+        if self._completion_policy == "CORRELATION" and not verify_consumer_regression(
             evidence, self._service_id, self._tool_stores.keys()
         ):
             raise DecisionRejected(
                 "DIAGNOSIS_EVIDENCE_INSUFFICIENT",
-                "Cite matching deployment and consumer parser-error observations.",
+                "COMPLETE needs matching deployment and parser-error observations for the "
+                "initial service. Use YIELD with your evidence and remaining questions if "
+                "you cannot establish the required match.",
+            )
+        if (
+            self._completion_policy == "EVIDENCE_REPORT"
+            and not self._report_evidence_ready(evidence)
+        ):
+            raise DecisionRejected(
+                "REPORT_NOT_READY",
+                "Cite two distinct tool observations, including evidence about the starting service. "
+                "Use YIELD only if progress requires waiting for something outside this run.",
+                output={
+                    "initial_service_id": self._service_id,
+                    "required_distinct_sources": 2,
+                },
             )
         ledger = await self.read_ledger()
         try:
@@ -825,6 +1407,13 @@ class DecisionOrchestrator:
             content = self._diagnosis_content(decision, ledger)
             if isinstance(content, DecisionResult):
                 return content
+            if self._completion_policy == "EVIDENCE_REPORT":
+                if not content["unresolved_items"]:
+                    raise DecisionRejected(
+                        "REPORT_LIMITATIONS_REQUIRED",
+                        "State an unresolved check or evidence limitation.",
+                    )
+                content["evidence_assessment"] = "LIMITED_DIAGNOSIS"
             # Both proposals have been checked. Preserve the accepted Ledger even
             # if a later conclusion write or execution close cannot be confirmed.
             if update is not None:
@@ -847,6 +1436,23 @@ class DecisionOrchestrator:
             status_summary="Read-only diagnosis completed.",
         )
         await self._finish(completion, accepted=True)
+        trace_event(
+            "final_diagnosis",
+            decision="COMPLETE",
+            report_artifact_refs=[str(ref) for ref in decision.evidence_refs],
+            claims=[
+                {
+                    "text": decision.conclusion,
+                    "artifact_refs": [str(ref) for ref in decision.evidence_refs],
+                }
+            ],
+            ledger_revision=ledger.revision,
+            ledger_items=[item.model_dump(mode="json") for item in ledger.items],
+            unresolved_items=content["unresolved_items"],
+            diagnosis_level=content.get("evidence_assessment"),
+            acceptance="CONFIRMED",
+            artifact_id=str(conclusion.artifact_id),
+        )
         return success(
             decision.type,
             completion.status_summary,
@@ -854,6 +1460,46 @@ class DecisionOrchestrator:
                 "artifact_ref": str(conclusion.artifact_id),
                 "unresolved_items": content["unresolved_items"],
             },
+        )
+
+    def _report_evidence_ready(self, evidence: list[Artifact]) -> bool:
+        sources: set[str] = set()
+        initial_service_observed = False
+        for artifact in evidence:
+            data = artifact.content
+            if (
+                artifact.artifact_type != "OBSERVATION"
+                or artifact.producer_kind != "TOOL"
+                or artifact.producer_id not in self._tool_stores
+                or not isinstance(data, dict)
+                or "error_code" in data
+            ):
+                continue
+            rows = data.get("items")
+            if not (
+                isinstance(data.get("health"), str) or isinstance(rows, list) and rows
+            ):
+                continue
+            sources.add(artifact.source)
+            initial_service_observed |= data.get("service_id") == self._service_id or (
+                isinstance(rows, list)
+                and any(
+                    isinstance(row, dict) and row.get("service_id") == self._service_id
+                    for row in rows
+                )
+            )
+        return (
+            initial_service_observed
+            and len(sources) >= 2
+            and bool(
+                sources.intersection(
+                    {
+                        "query_service_logs",
+                        "get_deployment_history",
+                        "get_service_dependencies",
+                    }
+                )
+            )
         )
 
     @staticmethod
@@ -923,13 +1569,57 @@ class DecisionOrchestrator:
         }
 
     async def _yield(self, decision: Yield) -> DecisionResult:
+        if self._completion_policy == "EVIDENCE_REPORT":
+            if self._report_evidence_ready(self._observations):
+                raise DecisionRejected(
+                    "REPORT_READY_USE_COMPLETE",
+                    "Deliver a limited report with COMPLETE. Unknown root cause can remain in unresolved_items.",
+                )
+            if decision.wait_for is None:
+                raise DecisionRejected(
+                    "PAUSE_REQUIRES_BLOCKER",
+                    "Specify what must arrive before investigation can resume and explain it in reason.",
+                    output={
+                        "field": "wait_for",
+                        "allowed": [
+                            "EXTERNAL_EVIDENCE",
+                            "APPROVAL",
+                            "DEPENDENCY_RECOVERY",
+                        ],
+                    },
+                )
+        ledger = await self.read_ledger()
+        refs = decision.evidence_refs or list(self._observation_refs)
+        await self._artifacts(refs)
+        try:
+            if decision.ledger_patch is not None:
+                update = await self._prepare_ledger_update(
+                    decision.ledger_patch, ledger
+                )
+                ledger = await self._save_ledger_update(update)
+        except LedgerRevisionConflict:
+            return self._conflict(await self.read_ledger(), decision.type)
         artifact = await self._append(
             "DECISION",
             "agent",
             {
                 "reason": decision.reason,
-                "unresolved_items": list(decision.unresolved_items),
+                **({"wait_for": decision.wait_for} if decision.wait_for else {}),
+                "ledger_revision": ledger.revision,
+                "unresolved_items": list(
+                    dict.fromkeys(
+                        [
+                            *decision.unresolved_items,
+                            *(
+                                item.question
+                                for item in ledger.items
+                                if _unresolved_ledger_item(item)
+                            ),
+                        ]
+                    )
+                ),
             },
+            refs=tuple(dict.fromkeys(refs)),
         )
         await self._finish(
             Completion(
@@ -938,6 +1628,20 @@ class DecisionOrchestrator:
                 output_refs=[str(artifact.artifact_id)],
                 status_summary="Agent yielded execution.",
             )
+        )
+        trace_event(
+            "final_diagnosis",
+            decision="YIELD",
+            report_artifact_refs=[str(ref) for ref in refs],
+            claims=[
+                {"text": decision.reason, "artifact_refs": [str(ref) for ref in refs]}
+            ],
+            ledger_revision=ledger.revision,
+            ledger_items=[item.model_dump(mode="json") for item in ledger.items],
+            unresolved_items=decision.unresolved_items,
+            diagnosis_level="UNCONFIRMED",
+            acceptance="CONFIRMED",
+            artifact_id=str(artifact.artifact_id),
         )
         return success(
             decision.type,
@@ -974,7 +1678,9 @@ class DecisionOrchestrator:
             execution_id=self.lease.execution_id,
         )
 
-    async def stop_safely(self, reason: str) -> None:
+    async def stop_safely(
+        self, reason: str, *, pending_ledger_repair: JsonValue = None
+    ) -> None:
         if not self.finalized:
             [execution] = await self._read_execution()
             if execution.execution_status != "RUNNING":
@@ -982,10 +1688,38 @@ class DecisionOrchestrator:
                 return
             # Use Runtime's database clock and fencing check; a stale lease cannot close an execution.
             self.lease = await self.store.renew_lease(lease=self.lease)
+            output_refs: list[str] = []
+            if reason.endswith("BUDGET_EXHAUSTED") and (
+                self._observation_refs or pending_ledger_repair is not None
+            ):
+                ledger = await self.read_ledger()
+                handoff = await self._append(
+                    "DECISION",
+                    "agent",
+                    {
+                        "reason": reason,
+                        "status": "INCOMPLETE_INVESTIGATION",
+                        "ledger_revision": ledger.revision,
+                        "unresolved_items": [
+                            item.question
+                            for item in ledger.items
+                            if _unresolved_ledger_item(item)
+                        ],
+                        "evidence": [
+                            {"artifact_ref": str(ref), "source": source}
+                            for ref, source in self._observation_refs.items()
+                        ],
+                        "log_coverage": self._log_coverage(),
+                        "uncommitted_ledger_repair": pending_ledger_repair,
+                    },
+                    refs=tuple(self._observation_refs),
+                )
+                output_refs.append(str(handoff.artifact_id))
             await self._finish(
                 Completion(
                     execution_status="UNKNOWN",
                     end_reason="COMPLETED",
+                    output_refs=output_refs,
                     status_summary=reason,
                 )
             )

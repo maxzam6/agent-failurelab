@@ -68,7 +68,7 @@ class SelectSkill(Proposal):
 class ScopeExpansion(Proposal):
     item_id: UUID
     trigger: Literal["CONTRADICTORY_EVIDENCE", "CHANGES_RECOMMENDATION"]
-    reason: ShortText
+    reason: Annotated[str, Field(min_length=1, max_length=600, pattern=r"\S")]
 
 
 class CallTool(Proposal):
@@ -155,8 +155,13 @@ class Complete(Proposal):
 
 class Yield(Proposal):
     type: Literal["YIELD"]
-    reason: ShortText
+    reason: Annotated[str, Field(min_length=1, max_length=1000, pattern=r"\S")]
     unresolved_items: Unresolved
+    evidence_refs: Refs = Field(default_factory=list)
+    ledger_patch: LedgerPatch | None = None
+    wait_for: Literal["EXTERNAL_EVIDENCE", "APPROVAL", "DEPENDENCY_RECOVERY"] | None = (
+        None
+    )
 
 
 AgentDecision = Annotated[
@@ -169,10 +174,21 @@ class DecisionEnvelope(Proposal):
     decision: AgentDecision
 
 
+class ClosingEnvelope(Proposal):
+    decision: Annotated[Complete | Yield, Field(discriminator="type")]
+
+
 class DecisionError(BaseModel):
     code: str
     message: str
     retryable: bool = False
+    stage: str = "decision"
+    write_state: Literal["NOT_ATTEMPTED", "NOT_COMMITTED", "UNCONFIRMED"] = (
+        "UNCONFIRMED"
+    )
+    next_action: Literal["CORRECT", "REPLAN", "RECONCILE", "CLOSE", "STOP", "WAIT"] = (
+        "STOP"
+    )
 
 
 class DecisionResult(BaseModel):

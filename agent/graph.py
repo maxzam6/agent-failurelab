@@ -3,20 +3,29 @@
 import asyncio
 import json
 import math
+import os
 from collections.abc import Coroutine
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, TypeVar
 
 from langgraph.graph import END, START, StateGraph
-from pydantic import ValidationError
+from pydantic import JsonValue, ValidationError
 
+from agent.budget import CLOSING_TURNS
 from agent.context_models import MAX_REQUEST_GENERATIONS
-from agent.decisions import DecisionEnvelope, DecisionResult
+from agent.decisions import (
+    Complete,
+    DecisionEnvelope,
+    DecisionResult,
+    UpdateLedger,
+    Yield,
+)
 from agent.nodes.investigate import ModelDecision, investigate
 from agent.nodes.router import route_next
-from agent.orchestrator import DecisionOrchestrator
+from agent.orchestrator import DecisionOrchestrator, failure
 from agent.state import AgentState
+from agent.trace import artifact_ids, commit_sha, trace_scope
 from runtime.result_store import ActionWriterConflict, WorkerCleanupTimeout
 
 T = TypeVar("T")
@@ -67,6 +76,10 @@ class _Loop:
         self.invalid = 0
         self.last: DecisionResult | None = None
         self.stop: str | None = None
+        self.closing = False
+        self.closing_turns = 0
+        self.close_with_yield = False
+        self.pending_ledger_repair: JsonValue = None
         self.active_work: asyncio.Task[object] | None = None
 
     async def _tracked(self, call: Coroutine[Any, Any, T]) -> T:
@@ -128,29 +141,84 @@ class _Loop:
         if budget.llm_turns >= budget.limits.llm_turns:
             self.stop = "LLM_BUDGET_EXHAUSTED"
             return {}
+        self.closing = self.closing or budget.closing()
+        if self.closing_turns >= CLOSING_TURNS:
+            self.stop = "CLOSING_BUDGET_EXHAUSTED"
+            return {}
         ledger = await self._tracked(self.agent.read_ledger())
         if self.agent.stopping:
             return {}
+        if self.closing:
+            self.closing_turns += 1
         budget.llm_turns += 1
-        self.raw = await investigate(
-            self.model,
-            {
-                **self.bootstrap_data,
-                "now": datetime.now(UTC).isoformat(),
-                "ledger": ledger.model_dump(mode="json", include={"revision", "items"}),
-                "context_index": [
-                    entry.model_dump(mode="json")
-                    for entry in self.agent.cache.get_index()
+        if self.agent.trace is not None:
+            self.agent.trace.turn = budget.llm_turns
+        progress = self.agent.investigation_progress(ledger)
+        context = {
+            **self.bootstrap_data,
+            "now": datetime.now(UTC).isoformat(),
+            "ledger": ledger.model_dump(mode="json", include={"revision", "items"}),
+            "context_index": [
+                entry.model_dump(mode="json") for entry in self.agent.cache.get_index()
+            ],
+            "budget": budget.remaining(),
+            "investigation_progress": progress,
+            "selected_skill": self.agent.selected_skill.model_dump(mode="json")
+            if self.agent.selected_skill
+            else None,
+            "last_result": self.last.model_dump(mode="json") if self.last else None,
+            "schema_feedback": self.feedback,
+            "pending_ledger_repair": self.pending_ledger_repair,
+            "evidence_rules": "Use log_coverage before requesting logs again. "
+            "If a preview is truncated and the missing detail matters, "
+            "request the stored result by cache_ref or ARTIFACTS by artifact ID. "
+            "Use service_health and deployments_seen for observations already gathered. "
+            "Leave optional page limit unset unless needed. For a new service, "
+            "set expansion.item_id from scope.expansion_item_ids and give a short reason. "
+            "Describe a single snapshot with values and source timestamps, without "
+            "claiming a trend or stall duration. Keep leading causes conditional and "
+            "do not rule out untested explanations. "
+            "Fix a pending evidence-reference error before repeating a read. "
+            "If a deployment is a candidate cause, check both sides of the change. "
+            "Use deployments_seen.comparison_window as the log arguments, without a deployment filter. "
+            "Report readiness is a minimum; check available evidence that can change your finding. "
+            "A supported limited report can COMPLETE with unresolved cause. "
+            "YIELD requires waiting for evidence, access, or dependency recovery.",
+            "closing": {
+                "allowed": ["YIELD"]
+                if self.close_with_yield
+                else ["COMPLETE", "YIELD"],
+                "preferred": "YIELD"
+                if self.close_with_yield or not progress["report_ready"]
+                else "COMPLETE",
+                "instruction": "Use COMPLETE with evidence and open checks when report_ready. "
+                "Use YIELD only for a real external dependency; include wait_for and reason. "
+                "Include any corrected ledger_patch in the same decision.",
+            }
+            if self.closing
+            else None,
+        }
+        if self.agent.trace is not None:
+            from agent.model_context import model_context
+
+            projected = model_context(context)
+            index = context["context_index"]
+            available = sorted(self.agent.trace.available_artifact_ids)
+            visible = artifact_ids(projected)
+            self.agent.trace.emit(
+                "context_availability",
+                ledger_revision=ledger.revision,
+                available_artifact_ids=available,
+                context_index_candidates=index,
+                visible_artifact_ids=visible,
+                omitted_artifacts=[
+                    {"artifact_id": ref, "reason": "NOT_IN_MODEL_CONTEXT_PROJECTION"}
+                    for ref in available
+                    if ref not in visible
                 ],
-                "budget": budget.remaining(),
-                "investigation_progress": self.agent.investigation_progress(ledger),
-                "selected_skill": self.agent.selected_skill.model_dump(mode="json")
-                if self.agent.selected_skill
-                else None,
-                "last_result": self.last.model_dump(mode="json") if self.last else None,
-                "schema_feedback": self.feedback,
-            },
-        )
+                model_context_projection=projected,
+            )
+        self.raw = await investigate(self.model, context)
         return {"observed_ledger_revision": ledger.revision}
 
     def validate(self, state: AgentState) -> dict[str, object]:
@@ -178,14 +246,29 @@ class _Loop:
                 ]
             self.feedback = {
                 "code": "REQUEST_INVALID",
+                "stage": "decision_validation",
+                "write_state": "NOT_ATTEMPTED",
+                "next_action": "CORRECT",
                 "rules": rules,
                 "remaining_corrections": MAX_REQUEST_GENERATIONS - self.invalid,
             }
             if self.invalid >= MAX_REQUEST_GENERATIONS:
                 self.stop = "SCHEMA_BUDGET_EXHAUSTED"
+            if self.agent.trace is not None:
+                self.agent.trace.emit(
+                    "decision_validation", accepted=False, feedback=self.feedback
+                )
         else:
             self.invalid = 0
             self.feedback = None
+            if self.agent.trace is not None:
+                self.agent.trace.emit(
+                    "decision_validation",
+                    accepted=True,
+                    decision=self.validated.decision.model_dump(
+                        mode="json", exclude_unset=True
+                    ),
+                )
         finally:
             self.raw = None
         return {}
@@ -193,8 +276,83 @@ class _Loop:
     async def dispatch(self, state: AgentState) -> dict[str, object]:
         if self.validated is None or self.agent.stopping:
             return {}
-        self.last = await self._tracked(self.agent.dispatch(self.validated.decision))
+        decision = self.validated.decision
         self.validated = None
+        if self.closing and not (
+            isinstance(decision, Yield)
+            or isinstance(decision, Complete)
+            and not self.close_with_yield
+        ):
+            self.last = failure(
+                decision.type,
+                "REJECTED",
+                "CLOSING_REQUIRED",
+                "Submit YIELD using accumulated evidence."
+                if self.close_with_yield
+                else "Only closure is available. Submit COMPLETE or YIELD using accumulated evidence.",
+            )
+            if self.agent.trace is not None:
+                self.agent.trace.emit(
+                    "decision_result",
+                    decision_type=decision.type,
+                    status=self.last.status,
+                    error=self.last.error.model_dump(mode="json")
+                    if self.last.error
+                    else None,
+                )
+            return {}
+        self.last = await self._tracked(self.agent.dispatch(decision))
+        if self.agent.trace is not None:
+            self.agent.trace.emit(
+                "decision_result",
+                decision_type=decision.type,
+                status=self.last.status,
+                error=self.last.error.model_dump(mode="json")
+                if self.last.error
+                else None,
+                output=self.last.output,
+            )
+        if (
+            self.closing
+            and self.last.error
+            and self.last.error.code == "DIAGNOSIS_EVIDENCE_INSUFFICIENT"
+        ):
+            self.close_with_yield = True
+        patch = (
+            decision
+            if isinstance(decision, UpdateLedger)
+            else decision.ledger_patch
+            if isinstance(decision, (Complete, Yield))
+            else None
+        )
+        if patch is not None:
+            if self.agent.trace is not None:
+                self.agent.trace.emit(
+                    "ledger_patch_result",
+                    patch=patch.model_dump(mode="json", exclude_unset=True),
+                    status=self.last.status,
+                    rejection_reason=self.last.error.code if self.last.error else None,
+                    write_state=self.last.error.write_state
+                    if self.last.error
+                    else "CONFIRMED",
+                )
+            if self.last.status == "SUCCEEDED":
+                self.pending_ledger_repair = None
+            elif self.last.error and self.last.error.code in {
+                "EVIDENCE_REFERENCE_INVALID",
+                "LEDGER_REVISION_CONFLICT",
+                "LEDGER_ITEM_INVALID",
+                "LEDGER_EVIDENCE_REQUIRED",
+            }:
+                self.pending_ledger_repair = {
+                    "patch": patch.model_dump(
+                        mode="json", exclude_unset=True, exclude={"type"}
+                    ),
+                    "error": self.last.error.code,
+                    "details": self.last.output,
+                    "instruction": "This patch was not committed. Correct the specified fields "
+                    "and submit it again. Keep the new evidence and the rest of the patch.",
+                }
         if self.last.status == "FATAL_ERROR":
             self.stop = self.last.error.code if self.last.error else "FATAL_ERROR"
         elif self.agent.finalized:
@@ -203,7 +361,7 @@ class _Loop:
             "TOOL_BUDGET_EXHAUSTED",
             "CONTEXT_BUDGET_EXHAUSTED",
         }:
-            self.stop = self.last.error.code
+            self.closing = True
         return self.agent.state_update()
 
     async def stop_work(self) -> bool:
@@ -255,6 +413,7 @@ _PROPOSAL_FIELDS = frozenset(
         "unresolved_items",
         "unresolved_item_ids",
         "reason",
+        "wait_for",
     }
 )
 
@@ -290,6 +449,17 @@ async def run_agent(
     if not math.isfinite(renewal_interval_seconds) or renewal_interval_seconds <= 0:
         raise ValueError("Renewal interval must be positive.")
     loop = _Loop(orchestrator, model)
+    trace = orchestrator.trace
+    if trace is not None:
+        trace.emit(
+            "execution_started",
+            commit_sha=commit_sha(),
+            model=os.getenv("OPENAI_MODEL"),
+            scenario_label=trace.scenario_label,
+            budget=orchestrator.budget.limits.__dict__,
+            task_id=str(orchestrator.scope.task_id),
+            action_node_id=str(orchestrator.scope.action_node_id),
+        )
 
     async def heartbeat() -> None:
         while True:
@@ -312,8 +482,9 @@ async def run_agent(
                 raise
             loop.stop = "TIME_BUDGET_EXHAUSTED"
 
-    running = asyncio.create_task(execute())
-    renewing = asyncio.create_task(heartbeat())
+    with trace_scope(trace):
+        running = asyncio.create_task(execute())
+        renewing = asyncio.create_task(heartbeat())
 
     async def cleanup() -> None:
         await asyncio.gather(loop.stop_work(), _drain(running), _drain(renewing))
@@ -349,13 +520,16 @@ async def run_agent(
             "TIME_BUDGET_EXHAUSTED",
             "TOOL_BUDGET_EXHAUSTED",
             "CONTEXT_BUDGET_EXHAUSTED",
+            "CLOSING_BUDGET_EXHAUSTED",
             "AGENT_EXECUTION_FAILED",
             "DECISION_EXECUTION_FAILED",
             "ARTIFACT_INTEGRITY_CONFLICT",
         }:
             try:
                 async with asyncio.timeout(5):
-                    await orchestrator.stop_safely(loop.stop)
+                    await orchestrator.stop_safely(
+                        loop.stop, pending_ledger_repair=loop.pending_ledger_repair
+                    )
             except ActionWriterConflict:
                 return RunOutcome("LEASE_LOST", loop.last)
             except WorkerCleanupTimeout:
@@ -366,3 +540,11 @@ async def run_agent(
     finally:
         orchestrator.stopping = True
         await _join_cleanup(asyncio.create_task(cleanup()))
+        if trace is not None:
+            trace.finish(
+                status=loop.stop
+                or ("COMPLETED" if orchestrator.finalized else "UNCONFIRMED"),
+                model=os.getenv("OPENAI_MODEL"),
+                budget=orchestrator.budget.limits.__dict__,
+                tool_dispatches=orchestrator.budget.tool_calls,
+            )

@@ -2,9 +2,10 @@ import asyncio
 import json
 from collections.abc import AsyncIterator, Iterator
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import cast
 from unittest.mock import AsyncMock
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import httpx
 import pytest
@@ -21,6 +22,7 @@ from agent.decisions import DecisionEnvelope, DecisionResult
 from agent.graph import run_agent
 from agent.orchestrator import ArtifactIntegrityConflict, DecisionOrchestrator
 from agent.skill_registry import SkillRegistry
+from agent.trace import ExecutionTrace
 from gateway.executor import ToolExecutor
 from gateway.sandbox_tools import SANDBOX_PRODUCER, SANDBOX_READ, sandbox_registry
 from runtime.result_store import (
@@ -113,6 +115,8 @@ async def investigation(
         services=DEMO_SERVICES,
         groups=frozenset({GROUP}),
     )
+    profile = getattr(request, "param", None)
+    generic_report = profile == "evidence-report"
     orchestrator = DecisionOrchestrator(
         store=store,
         tool_stores={SANDBOX_PRODUCER: tool_store},
@@ -124,8 +128,9 @@ async def investigation(
         lease=lease,
         agent_producer="investigator",
         budget=ExecutionBudget(ExecutionLimits()),
-        service_id=CONSUMER,
-        initial_skill=getattr(request, "param", None),
+        service_id=PROJECTION if generic_report else CONSUMER,
+        initial_skill=None if generic_report else profile,
+        completion_policy="EVIDENCE_REPORT" if generic_report else "CORRELATION",
     )
     return orchestrator, store, tool_store
 
@@ -151,6 +156,97 @@ def logs() -> dict[str, object]:
 def last_ref(result: object) -> str:
     assert isinstance(result, dict)
     return str(result["artifact_ref"])
+
+
+@pytest.mark.parametrize("trace_enabled", [False, True])
+async def test_optional_trace_records_cache_visibility_and_omitted_ledger_refs(
+    investigation: tuple[DecisionOrchestrator, PostgresRuntime, PostgresRuntime],
+    tmp_path: Path,
+    trace_enabled: bool,
+) -> None:
+    agent, store, _ = investigation
+    path = tmp_path / "execution.trace.jsonl"
+    if trace_enabled:
+        assert agent.scope.execution_id is not None
+        agent.trace = ExecutionTrace(
+            path, agent.scope.execution_id, scenario_label="mock-case"
+        )
+    turn = 0
+    observation_ref = ""
+
+    async def model(context: dict[str, object]) -> object:
+        nonlocal turn, observation_ref
+        turn += 1
+        if turn == 1:
+            return tool("get_service_health", service_id=CONSUMER)
+        if turn == 2:
+            last = context["last_result"]
+            assert isinstance(last, dict)
+            observation_ref = last_ref(last["output"])
+            return tool("get_service_health", service_id=CONSUMER)
+        if turn == 3:
+            return proposal(
+                "UPDATE_LEDGER",
+                base_revision=0,
+                operations=[
+                    {
+                        "type": "ADD",
+                        "question": "What caused the incident?",
+                        "status": "OPEN",
+                        "finding": f"Health observation {observation_ref} needs explanation.",
+                        "artifact_refs": [],
+                    }
+                ],
+            )
+        return proposal(
+            "YIELD",
+            reason="Need external evidence to distinguish causes.",
+            unresolved_items=["Cause unknown"],
+            evidence_refs=[observation_ref],
+        )
+
+    outcome = await run_agent(agent, model, renewal_interval_seconds=5)
+    assert outcome.code == "YIELD"
+    assert agent.budget.tool_calls == 1
+    ledger = await store.read_ledger(
+        task_id=agent.scope.task_id,
+        plan_version_id=agent.scope.plan_version_id,
+        action_node_id=agent.scope.action_node_id,
+    )
+    assert ledger.revision == 1
+    assert ledger.items[0].artifact_refs == []
+    if not trace_enabled:
+        assert not path.exists()
+        return
+    events = [
+        json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()
+    ]
+    assert events[0]["scenario_label"] == "mock-case"
+    cache = [event for event in events if event["event"] == "tool_cache"]
+    assert [event["status"] for event in cache] == ["MISS", "HIT"]
+    assert (
+        next(event for event in events if event["event"] == "gateway_execution")[
+            "dispatch_status"
+        ]
+        == "DISPATCHED"
+    )
+    contexts = [event for event in events if event["event"] == "context_availability"]
+    assert observation_ref in contexts[1]["visible_artifact_ids"]
+    patch = next(
+        event for event in events if event["event"] == "ledger_patch_validated"
+    )
+    assert patch["submitted_fields"][0]["artifact_refs"] == []
+    assert patch["text_artifact_ids_without_refs"] == [
+        {"item_id": str(ledger.items[0].item_id), "artifact_id": observation_ref}
+    ]
+    committed = next(
+        event for event in events if event["event"] == "ledger_patch_committed"
+    )
+    assert committed["after_revision"] == 1
+    assert committed["after_items"][0]["artifact_refs"] == []
+    final = next(event for event in events if event["event"] == "final_diagnosis")
+    assert final["decision"] == "YIELD"
+    assert final["claims"][0]["artifact_refs"] == [observation_ref]
 
 
 @pytest.mark.parametrize("investigation", ["consumer-regression"], indirect=True)
@@ -493,6 +589,94 @@ async def test_bundled_write_failure_keeps_only_confirmed_records(
         await store.renew_lease(lease=agent.lease)
 
 
+@pytest.mark.parametrize("investigation", ["evidence-report"], indirect=True)
+async def test_limited_projection_report_delivers_without_claiming_root_cause(
+    investigation: tuple[DecisionOrchestrator, PostgresRuntime, PostgresRuntime],
+) -> None:
+    agent, store, _ = investigation
+    malformed = await dispatch(agent, tool("get_service_health"))
+    assert malformed.error and malformed.error.stage == "tool_read"
+    assert malformed.error.write_state == "NOT_ATTEMPTED"
+    assert malformed.error.next_action == "CORRECT"
+    assert malformed.output == {
+        "tool_name": "get_service_health",
+        "attempts": 0,
+        "details": {"fields": [{"field": "service_id", "rule": "missing"}]},
+    }
+    no_blocker = await dispatch(
+        agent, proposal("YIELD", reason="Cause uncertain", unresolved_items=[])
+    )
+    assert no_blocker.error and no_blocker.error.code == "PAUSE_REQUIRES_BLOCKER"
+    health = await dispatch(agent, tool("get_service_health", service_id=PROJECTION))
+    metrics = await dispatch(agent, tool("get_consumer_group_metrics", group_id=GROUP))
+    refs = [last_ref(health.output), last_ref(metrics.output)]
+    report = {
+        "conclusion": "The projection and consumer share a recorded offset. The cause is unconfirmed.",
+        "evidence_refs": refs,
+        "unresolved_items": [
+            "Inspect the failed record before selecting a recovery action."
+        ],
+    }
+    premature = await dispatch(agent, proposal("COMPLETE", **report))
+    assert premature.error and premature.error.code == "REPORT_NOT_READY"
+    ledger = await dispatch(
+        agent,
+        proposal(
+            "UPDATE_LEDGER",
+            base_revision=0,
+            operations=[
+                {
+                    "type": "ADD",
+                    "question": "Does a consumer error explain the projection gap?",
+                    "status": "OPEN",
+                    "finding": "Check whether the consumer has relevant errors.",
+                    "artifact_refs": refs,
+                },
+            ],
+        ),
+    )
+    assert ledger.status == "SUCCEEDED"
+    [gap] = (await agent.read_ledger()).items
+    log_query = logs()["decision"]
+    assert isinstance(log_query, dict)
+    log_query["expansion"] = {
+        "item_id": str(gap.item_id),
+        "trigger": "CHANGES_RECOMMENDATION",
+        "reason": "Check if the consumer logs can explain the recorded lag.",
+    }
+    log = await dispatch(agent, {"decision": log_query})
+    refs.append(last_ref(log.output))
+    avoid_yield = await dispatch(
+        agent,
+        proposal(
+            "YIELD",
+            reason="Need the raw message to verify root cause.",
+            wait_for="EXTERNAL_EVIDENCE",
+            unresolved_items=[],
+        ),
+    )
+    assert avoid_yield.error and avoid_yield.error.code == "REPORT_READY_USE_COMPLETE"
+    completed = await dispatch(
+        agent, proposal("COMPLETE", **report, unresolved_item_ids=[str(gap.item_id)])
+    )
+    assert completed.status == "SUCCEEDED"
+    context = await store.read_context(
+        task_id=agent.scope.task_id, action_node_id=agent.scope.action_node_id
+    )
+    [execution] = context.result_blocks
+    assert execution.execution_status == "SUCCEEDED"
+    [conclusion] = await store.list_artifacts(
+        task_id=agent.scope.task_id,
+        action_node_id=agent.scope.action_node_id,
+        artifact_ids=(UUID(execution.output_refs[0]),),
+    )
+    assert isinstance(conclusion.content, dict)
+    assert conclusion.content["evidence_assessment"] == "LIMITED_DIAGNOSIS"
+    assert conclusion.content["causal_root_cause_verified"] is False
+    unresolved = conclusion.content["unresolved_items"]
+    assert isinstance(unresolved, list) and gap.question in unresolved
+
+
 @pytest.mark.parametrize("first_tool", ["get_deployment_history", "get_service_health"])
 async def test_model_directed_loop_on_postgres(
     investigation: tuple[DecisionOrchestrator, PostgresRuntime, PostgresRuntime],
@@ -829,6 +1013,103 @@ async def test_model_errors_stop_without_agent_yield(
     [row] = context.result_blocks
     assert row.execution_status == "UNKNOWN" and row.end_reason == "COMPLETED"
     assert row.status_summary == expected
+
+
+@pytest.mark.parametrize("yield_successfully", [True, False])
+async def test_closing_retains_ledger_repair_and_evidence(
+    investigation: tuple[DecisionOrchestrator, PostgresRuntime, PostgresRuntime],
+    yield_successfully: bool,
+) -> None:
+    agent, store, _ = investigation
+    log = await dispatch(agent, logs())
+    ref = last_ref(log.output)
+    await dispatch(
+        agent,
+        proposal(
+            "UPDATE_LEDGER",
+            base_revision=0,
+            operations=[
+                {
+                    "type": "ADD",
+                    "question": "Is the reportable cause confirmed?",
+                    "status": "OPEN",
+                    "finding": "Pending log review.",
+                    "artifact_refs": [],
+                }
+            ],
+        ),
+    )
+    [item] = (await agent.read_ledger()).items
+    item_id = str(item.item_id)
+    patch = {
+        "base_revision": 1,
+        "operations": [
+            {
+                "type": "UPDATE",
+                "item_id": item_id,
+                "changes": {
+                    "status": "PARTIAL",
+                    "finding": "The logs show parser errors; the raw message is unavailable.",
+                    "artifact_refs": [item_id, ref],
+                },
+            }
+        ],
+    }
+    agent.budget = ExecutionBudget(ExecutionLimits(llm_turns=3))
+    turn = 0
+
+    async def model(context: dict[str, object]) -> object:
+        nonlocal turn
+        turn += 1
+        if turn == 1:
+            assert context["closing"] is None
+            return proposal("UPDATE_LEDGER", **patch)
+        repair = context["pending_ledger_repair"]
+        assert isinstance(repair, dict) and repair["patch"] == patch
+        assert repair["details"]["invalid_refs"] == [
+            {
+                "ref": item_id,
+                "paths": ["operations[0].changes.artifact_refs[0]"],
+                "reason": "LEDGER_ITEM_ID_NOT_ARTIFACT",
+            }
+        ]
+        assert context["closing"] is not None
+        if turn == 2 or not yield_successfully:
+            return tool("get_service_health", service_id=CONSUMER)
+        corrected_patch = repair["patch"]
+        corrected_patch["operations"][0]["changes"]["artifact_refs"] = [ref]
+        return proposal(
+            "YIELD",
+            reason="Cannot determine the cause without the raw event.",
+            evidence_refs=[ref],
+            unresolved_items=["Review the event sample."],
+            ledger_patch=corrected_patch,
+        )
+
+    outcome = await run_agent(agent, model, renewal_interval_seconds=10)
+    assert outcome.code == ("YIELD" if yield_successfully else "LLM_BUDGET_EXHAUSTED")
+    assert turn == 3 and agent.budget.tool_calls == 0
+    context = await store.read_context(
+        task_id=agent.scope.task_id, action_node_id=agent.scope.action_node_id
+    )
+    [execution] = context.result_blocks
+    assert execution.execution_status == "UNKNOWN"
+    [handoff_id] = execution.output_refs
+    [handoff] = await store.list_artifacts(
+        task_id=agent.scope.task_id,
+        action_node_id=agent.scope.action_node_id,
+        artifact_ids=(UUID(handoff_id),),
+    )
+    assert handoff.artifact_type == "DECISION" and list(
+        map(str, handoff.references)
+    ) == [ref]
+    assert isinstance(handoff.content, dict)
+    if yield_successfully:
+        assert context.ledger.revision == 2
+        assert "raw message is unavailable" in context.ledger.items[0].finding
+    else:
+        assert context.ledger.revision == 1
+        assert handoff.content["uncommitted_ledger_repair"] is not None
 
 
 async def test_lease_loss_stops_blocked_model_and_no_tool_is_dispatched(
@@ -1562,6 +1843,70 @@ async def test_progress_and_evidence_backed_scope_expansion(
     for invocation in invocations:
         assert isinstance(invocation.content, dict)
         assert invocation.content["scope_expansion"] == expansion
+    reused_scope = await dispatch(
+        agent, tool("get_deployment_history", service_id=PROJECTION)
+    )
+    assert reused_scope.status == "SUCCEEDED" and agent.budget.tool_calls == 4
+    still_wide = await dispatch(
+        agent,
+        tool(
+            "query_service_logs",
+            service_id=PROJECTION,
+            start=(now - timedelta(days=2)).isoformat(),
+            end=now.isoformat(),
+        ),
+    )
+    assert still_wide.error and still_wide.error.code == denied.error.code
+    await dispatch(
+        agent,
+        proposal(
+            "UPDATE_LEDGER",
+            base_revision=2,
+            operations=[{"type": "MARK_OBSOLETE", "item_id": str(gap.item_id)}],
+        ),
+    )
+    expired_scope = await dispatch(agent, outside)
+    assert expired_scope.error and expired_scope.error.code == denied.error.code
+    assert agent.budget.tool_calls == 4
+
+
+async def test_log_reuse_requires_full_coverage_and_complete_page(
+    investigation: tuple[DecisionOrchestrator, PostgresRuntime, PostgresRuntime],
+) -> None:
+    agent, _, _ = investigation
+    now = datetime.now(UTC)
+    window = {
+        "service_id": CONSUMER,
+        "start": (now - timedelta(hours=1)).isoformat(),
+        "end": now.isoformat(),
+    }
+    page = await dispatch(agent, tool("query_service_logs", **window, limit=1))
+    assert page.status == "PARTIAL"
+    complete = await dispatch(agent, tool("query_service_logs", **window))
+    assert complete.status == "SUCCEEDED" and agent.budget.tool_calls == 2
+    narrow = {
+        **window,
+        "start": (now - timedelta(minutes=25)).isoformat(),
+        "level": "ERROR",
+    }
+    repeat = await dispatch(agent, tool("query_service_logs", **narrow))
+    assert last_ref(repeat.output) == last_ref(complete.output)
+    assert agent.budget.tool_calls == 2
+    wider = {**window, "end": (now + timedelta(minutes=1)).isoformat()}
+    new_window = await dispatch(agent, tool("query_service_logs", **wider))
+    assert last_ref(new_window.output) != last_ref(complete.output)
+    assert agent.budget.tool_calls == 3
+    refreshed = await dispatch(
+        agent,
+        proposal(
+            "CALL_TOOL",
+            tool_name="query_service_logs",
+            arguments=narrow,
+            refresh_reason="Check for logs that arrived late.",
+        ),
+    )
+    assert last_ref(refreshed.output) != last_ref(complete.output)
+    assert agent.budget.tool_calls == 4
 
 
 async def test_metrics_reuse_preserves_scope_and_timestamps(

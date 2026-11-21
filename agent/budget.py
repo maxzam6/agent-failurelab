@@ -4,6 +4,9 @@ import math
 from dataclasses import dataclass
 from time import monotonic
 
+CLOSING_TURNS = 2
+CLOSING_SECONDS = 15
+
 
 @dataclass(frozen=True)
 class ExecutionLimits:
@@ -34,6 +37,16 @@ class ExecutionBudget:
             return False
         self.tool_calls += 1
         return True
+
+    def closing(self) -> bool:
+        remaining_turns = self.limits.llm_turns - self.llm_turns
+        # Small test or caller-provided limits still permit an initial decision.
+        reserved_turns = min(CLOSING_TURNS, self.limits.llm_turns - 1)
+        return (
+            remaining_turns <= reserved_turns
+            or self.tool_calls >= self.limits.tool_calls
+            or self.remaining_seconds() <= min(CLOSING_SECONDS, self.limits.seconds / 4)
+        )
 
     def remaining(self) -> dict[str, int | float]:
         return {

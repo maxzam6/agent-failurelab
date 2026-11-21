@@ -7,6 +7,7 @@ import pytest
 
 from agent import model
 from agent.decisions import DecisionEnvelope
+from agent.model_context import LOG_MESSAGE_PREVIEW, model_context
 
 pytestmark = pytest.mark.anyio
 
@@ -14,6 +15,48 @@ pytestmark = pytest.mark.anyio
 @pytest.fixture
 def anyio_backend() -> str:
     return "asyncio"
+
+
+def test_observation_projection_preserves_diagnostic_text_and_result_shape() -> None:
+    prefix = "Captured identical bytes and topic schema. " * 5
+    verdict = "v1 parsed successfully; v2 rejected the required legacy field."
+    message = prefix + verdict
+    for observation, expected in (
+        (
+            {"health": "DEGRADED", "projection_offset": 120},
+            {"health": "DEGRADED", "projection_offset": 120},
+        ),
+        (
+            {
+                "items": [
+                    {"message": message},
+                    {"message": "x" * (LOG_MESSAGE_PREVIEW + 1)},
+                ]
+            },
+            {
+                "items": [
+                    {"message": message},
+                    {"message": "x" * LOG_MESSAGE_PREVIEW, "message_truncated": True},
+                ],
+                "item_count": 2,
+            },
+        ),
+    ):
+        projected = model_context(
+            {
+                "last_result": {
+                    "decision_type": "CALL_TOOL",
+                    "output": {
+                        "artifact_ref": "evidence-id",
+                        "observation": observation,
+                    },
+                }
+            }
+        )
+        assert projected["last_result"] == {
+            "decision_type": "CALL_TOOL",
+            "output": {"artifact_ref": "evidence-id", "observation": expected},
+        }
 
 
 @pytest.mark.parametrize(
@@ -24,10 +67,12 @@ def anyio_backend() -> str:
         ("", "https://api.deepseek.com/chat/completions"),
     ],
 )
+@pytest.mark.parametrize("closing", [False, True])
 async def test_model_adapter_uses_structured_function_call(
     monkeypatch: pytest.MonkeyPatch,
     base_url: str | None,
     request_url: str,
+    closing: bool,
 ) -> None:
     monkeypatch.setenv("OPENAI_MODEL", "deepseek-test-model")
     if base_url is None:
@@ -52,7 +97,23 @@ async def test_model_adapter_uses_structured_function_call(
         assert function["function"]["strict"] is False
         schema = function["function"]["parameters"]
         assert schema["additionalProperties"] is False
-        assert len(schema["properties"]["decision"]["oneOf"]) == 6
+        assert len(schema["properties"]["decision"]["oneOf"]) == (2 if closing else 6)
+        working = json.loads(body["messages"][1]["content"])
+        assert working["ledger"]["items"] == [
+            {
+                "item_id": "ledger-id",
+                "question": "Finished",
+                "status": "RESOLVED",
+                "artifact_refs": ["obs-id"],
+            }
+        ]
+        assert "full-resolved-finding" not in body["messages"][1]["content"]
+        if closing:
+            assert "tools" not in working
+        else:
+            assert working["tools"] == [
+                {"name": "health", "required": ["service_id"], "optional": []}
+            ]
         assert body["parallel_tool_calls"] is False
         assert "secret-placeholder" not in request.content.decode()
         return httpx.Response(
@@ -62,6 +123,11 @@ async def test_model_adapter_uses_structured_function_call(
                 "object": "chat.completion",
                 "created": 1700000000,
                 "model": "test-compat",
+                "usage": {
+                    "prompt_tokens": 123,
+                    "completion_tokens": 17,
+                    "total_tokens": 140,
+                },
                 "choices": [
                     {
                         "index": 0,
@@ -99,9 +165,44 @@ async def test_model_adapter_uses_structured_function_call(
             "DeepSeekChatOpenAI",
             lambda **kwargs: adapter(http_async_client=client, **kwargs),
         )
-        decide = model.openai_decider("Read only.")
-        raw = await decide({"ledger": {"revision": 0, "items": []}})
+        usage = []
+        decide = model.openai_decider("Read only.", on_usage=usage.append)
+        raw = await decide(
+            {
+                "closing": {"allowed": ["COMPLETE", "YIELD"]} if closing else None,
+                "ledger": {
+                    "revision": 1,
+                    "items": [
+                        {
+                            "item_id": "ledger-id",
+                            "question": "Finished",
+                            "status": "RESOLVED",
+                            "artifact_refs": ["obs-id"],
+                            "finding": "full-resolved-finding",
+                        }
+                    ],
+                },
+                "tools": [
+                    {
+                        "name": "health",
+                        "input_schema": {
+                            "required": ["service_id"],
+                            "properties": {"service_id": {"type": "string"}},
+                        },
+                    }
+                ],
+            }
+        )
     assert DecisionEnvelope.model_validate(raw).decision.type == "YIELD"
+    assert usage == [
+        {
+            "input_tokens": 123,
+            "output_tokens": 17,
+            "total_tokens": 140,
+            "input_token_details": {},
+            "output_token_details": {},
+        }
+    ]
 
 
 @pytest.mark.parametrize(
