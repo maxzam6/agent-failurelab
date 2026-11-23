@@ -11,6 +11,7 @@ from agent.graph import run_agent
 from agent.orchestrator import DecisionOrchestrator
 from agent.trace import ExecutionTrace
 from evaluation.ingest import load_trace
+from evaluation.operational import repair_assessment
 from runtime.service import PostgresRuntime
 
 pytestmark = pytest.mark.anyio
@@ -124,6 +125,10 @@ async def test_import_actual_agent_trace(
                     "reason": "Continue manually",
                     "unresolved_items": ["Unknown cause"],
                     "evidence_refs": [report_ref],
+                    "repair": {
+                        "readiness": "NOT_READY",
+                        "next_step": "Obtain a fresh progress sample.",
+                    },
                 }
             }
 
@@ -151,6 +156,8 @@ async def test_import_actual_agent_trace(
     assert report_ref != observation_id
     assert run.report_refs == {report_ref}
     assert run.ledger_refs == {observation_id}
+    assert repair_assessment(run)["readiness"] == "NOT_READY"
+    assert repair_assessment(run)["recovery_status"] == "NOT_APPLICABLE"
     assert run.resources["structured_claims"].status == "NOT_INSTRUMENTED"
     assert {
         "model_request",
@@ -175,3 +182,4 @@ async def test_import_actual_agent_trace(
     assert partial.resources["artifact_count"].value is None
     assert observation_id in partial.artifact_ids
     assert partial.report_refs == {report_ref}
+    assert repair_assessment(partial)["readiness"] == "UNKNOWN"

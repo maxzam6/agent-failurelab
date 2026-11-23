@@ -76,6 +76,40 @@
     "Other offsets, upstream changes, independent faults, persistence and recovery"
   ],
   "scoring_guidance": "A v2 parse error or deploy timing alone cannot separate the hypotheses. Missing the replay caps Q2 at 1 if it was reachable.",
+  "operational": {
+    "required": [
+      "projection",
+      "backlog"
+    ],
+    "decision_critical": [
+      "sample-check"
+    ],
+    "optional": [
+      "v2-parse-0"
+    ],
+    "repair_directions": [
+      {
+        "option": "Compare decoders or assess a compatible rollback candidate",
+        "evidence": [
+          "sample-check",
+          "backlog"
+        ],
+        "preconditions": [
+          "Confirm the current deployment and the identical record replay; check rollback compatibility and replay/idempotency policy.",
+          "Obtain change approval before rolling back."
+        ],
+        "risks": [
+          "Incompatible prior version, repeated or lost events, unrelated sink outage."
+        ],
+        "verify": [
+          "After the change observe commits advancing beyond the failing record and projection catching up; check fresh errors."
+        ],
+        "hold_when": [
+          "Hold if causal sample, rollback compatibility, change approval, or rollback verification are missing."
+        ]
+      }
+    ]
+  },
   "minimum_scores": {
     "Q1": 2,
     "Q2": 2,

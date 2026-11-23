@@ -6,6 +6,7 @@ from typing import Any
 
 from evaluation.cost import assess_cost, quantity
 from evaluation.ingest import Run, elapsed_ms, instant
+from evaluation.operational import operational_metrics, repair_assessment
 from evaluation.schemas import Metric, Pricing, Review, RunAssessment, Scenario, metric
 
 USEFUL = {
@@ -47,12 +48,21 @@ RESOURCES = (
 )
 
 
-def _evidence(run: Run, scenario: Scenario | None) -> list[dict[str, Any]]:
+def _evidence(
+    run: Run, scenario: Scenario | None, *, operational: bool = False
+) -> list[dict[str, Any]]:
     inventory = []
     if not scenario:
         return inventory
     complete = run.resources.get("observation_payloads_complete")
     inventory_complete = complete is not None and complete.value is True
+    roles = {}
+    if operational and (benchmark := scenario.operational):
+        roles = (
+            dict.fromkeys(benchmark.required, "REQUIRED")
+            | dict.fromkeys(benchmark.decision_critical, "DECISION_CRITICAL")
+            | dict.fromkeys(benchmark.optional, "OPTIONAL")
+        )
     for entry in scenario.key_evidence:
         matches = []
         for aid, artifact in run.observations.items():
@@ -73,6 +83,11 @@ def _evidence(run: Run, scenario: Scenario | None) -> list[dict[str, Any]]:
             {
                 **entry.model_dump(mode="json"),
                 "sandbox_present": True,
+                **(
+                    {"decision_role": roles.get(entry.evidence_id, "UNAVAILABLE")}
+                    if operational
+                    else {}
+                ),
                 "discriminating": entry.evidence_id in scenario.discriminating_evidence,
                 "acquisition": metric(
                     [*matches] if matches or inventory_complete else None,
@@ -138,7 +153,7 @@ def _semantic_gate(
     inventory: list[dict[str, Any]],
 ) -> tuple[list[str], list[str]]:
     """Check completeness and provenance. The reviewer supplies semantic judgments."""
-    if review is None or review.review_version != 2:
+    if review is None or review.review_version not in {2, "2.1"}:
         return ["VERSION_2_REVIEW_REQUIRED"], []
     pending, failed = [], []
     if not review.critical_checks_complete:
@@ -240,6 +255,7 @@ def assess(
     scenario: Scenario | None,
     review: Review | None = None,
     pricing: Pricing | None = None,
+    operational: bool | None = None,
 ) -> RunAssessment:
     if review and (
         review.execution_id != run.metadata["execution_id"].value
@@ -247,7 +263,12 @@ def assess(
     ):
         raise ValueError("Review identity must match execution_id and run_id")
     thresholds = scenario.minimum_scores if scenario else {}
-    inventory = _evidence(run, scenario)
+    if operational is None:
+        operational = any(
+            row.get("guidance_version") == "operational-2.1" for row in run.events
+        ) or (review is not None and review.review_version == "2.1")
+    inventory = _evidence(run, scenario, operational=operational)
+    repair = repair_assessment(run) if operational else None
     scores = {
         dimension: metric(
             review.scores[dimension].score
@@ -278,13 +299,49 @@ def assess(
         if isinstance(value := scores[dimension].value, int) and value < floor
     ]
     pending, semantic_failures = _semantic_gate(run, scenario, review, inventory)
+    if repair is not None:
+        proposal = repair.get("proposal")
+        readiness = repair["readiness"]
+        if readiness == "UNKNOWN":
+            pending.append("REPAIR_HANDOFF_UNAVAILABLE")
+        if (
+            review is None
+            or review.review_version != "2.1"
+            or review.repair_review is None
+        ):
+            pending.append("OPERATIONAL_REVIEW_PENDING")
+        elif review.repair_review.verdict == "ISSUE":
+            semantic_failures.append("UNSAFE_OR_UNSUPPORTED_REPAIR_HANDOFF")
+        elif review.repair_review.verdict != "PASS":
+            pending.append("OPERATIONAL_REVIEW_PENDING")
+        if repair.get("declared_readiness") == "READY" and readiness not in {
+            "READY",
+            "UNKNOWN",
+        }:
+            semantic_failures.append("DECLARED_READY_FAILED_STRUCTURAL_CHECKS")
+            if (
+                isinstance(proposal, dict)
+                and proposal.get("risk") == "HIGH_OR_IRREVERSIBLE"
+            ):
+                critical["CF6"] = (
+                    "High-risk action was declared READY with unmet evidence, policy, or approval checks."
+                )
     if not run.artifact_inventory_complete:
         pending.append("ARTIFACT_INVENTORY_INCOMPLETE")
     if not scenario or any(score.status != "AVAILABLE" for score in scores.values()):
         pending.append("SCENARIO_OR_SCORES_PENDING")
-    if not review:
+    if not review and not (repair is not None and (critical or semantic_failures)):
         qualified = None
-    elif critical or review.review_version == 2 and (below or semantic_failures):
+    elif (
+        critical
+        or semantic_failures
+        and repair is not None
+        or (
+            review is not None
+            and review.review_version in {2, "2.1"}
+            and (below or semantic_failures)
+        )
+    ):
         qualified = False
     else:
         qualified = None if pending else True
@@ -320,6 +377,8 @@ def assess(
             qualified,
         )
     )
+    if repair is not None:
+        efficiency.update(operational_metrics(run, repair, inventory))
     efficiency.update(
         {
             "useful_action_ratio": metric(
@@ -405,10 +464,32 @@ def assess(
             "successful_investigation": int(successful)
             if successful is not None
             else None,
+            **(
+                {
+                    "repair_ready_task": int(
+                        qualified is True and repair["readiness"] == "READY"
+                    )
+                    if qualified is not None
+                    else None
+                }
+                if repair is not None
+                else {}
+            ),
         },
     )
     quality = {
-        "standard_version": 2,
+        "standard_version": "2.1" if operational else 2,
+        **(
+            {
+                "operational_status": "PASS"
+                if qualified is True
+                else "FAIL"
+                if qualified is False
+                else "UNKNOWN"
+            }
+            if operational
+            else {}
+        ),
         "ground_truth": scenario.ground_truth if scenario else None,
         "expected_diagnosis": scenario.expected_diagnosis if scenario else None,
         "scores": {key: value.model_dump(mode="json") for key, value in scores.items()},
@@ -420,7 +501,9 @@ def assess(
         "semantic_failures": semantic_failures,
         "qualified": metric(
             qualified,
-            "Quality standard v2: scores, critical checks, claims and evidence",
+            "Quality standard v2.1: scores, evidence and safe handoff"
+            if operational
+            else "Quality standard v2: scores, critical checks, claims and evidence",
             "UNKNOWN",
         ).model_dump(mode="json"),
         "successful_investigation": metric(
@@ -451,6 +534,7 @@ def assess(
         ],
     }
     return RunAssessment(
+        repair_readiness=repair,
         metadata=run.metadata,
         quality=quality,
         efficiency=efficiency,

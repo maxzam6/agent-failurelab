@@ -153,6 +153,7 @@ class _Loop:
         budget.llm_turns += 1
         if self.agent.trace is not None:
             self.agent.trace.turn = budget.llm_turns
+            self.agent.trace.selected_proposal_id = None
         progress = self.agent.investigation_progress(ledger)
         context = {
             **self.bootstrap_data,
@@ -181,7 +182,7 @@ class _Loop:
             "Fix a pending evidence-reference error before repeating a read. "
             "If a deployment is a candidate cause, check both sides of the change. "
             "Use deployments_seen.comparison_window as the log arguments, without a deployment filter. "
-            "Report readiness is a minimum; check available evidence that can change your finding. "
+            "Report readiness is a minimum; prioritize evidence that changes the next safe action. "
             "A supported limited report can COMPLETE with unresolved cause. "
             "YIELD requires waiting for evidence, access, or dependency recovery.",
             "closing": {

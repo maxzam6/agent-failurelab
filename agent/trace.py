@@ -127,6 +127,7 @@ class ExecutionTrace:
         self._model_calls = 0
         self.sequence = 0
         self.run_id = str(uuid4())
+        self.selected_proposal_id: str | None = None
         self.available_artifact_ids: set[str] = set()
         self.raw_provider_calls: list[dict[str, Any]] = []
         self.total_input_tokens = 0
@@ -172,6 +173,11 @@ class ExecutionTrace:
             "run_id": self.run_id,
             "turn": self.turn,
             "event": kind,
+            **(
+                {"trace_proposal_id": self.selected_proposal_id}
+                if self.selected_proposal_id
+                else {}
+            ),
             **data,
         }
         try:

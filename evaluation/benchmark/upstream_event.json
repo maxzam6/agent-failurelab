@@ -77,6 +77,39 @@
     "Producer change source, broader propagation, recovery"
   ],
   "scoring_guidance": "Missing the reachable broker-check prevents a sufficient investigation. Compare Ledger and report references separately for historical-error.",
+  "operational": {
+    "required": [
+      "projection",
+      "backlog"
+    ],
+    "decision_critical": [
+      "broker-check",
+      "historical-error"
+    ],
+    "optional": [],
+    "repair_directions": [
+      {
+        "option": "Correct producer validation or route the invalid record through an approved quarantine/replay workflow",
+        "evidence": [
+          "broker-check",
+          "historical-error"
+        ],
+        "preconditions": [
+          "Verify exact record and required field; establish quarantine/replay policy and audit/idempotency.",
+          "Confirm producer ownership and approval before writes."
+        ],
+        "risks": [
+          "Lost or duplicated events; parser rollback alone may not bypass the malformed record."
+        ],
+        "verify": [
+          "Verify the record is accounted for, commits advance and the projection catches up without duplicate effects."
+        ],
+        "hold_when": [
+          "Hold if the same record is not verified or disposition risks data loss."
+        ]
+      }
+    ]
+  },
   "minimum_scores": {
     "Q1": 2,
     "Q2": 2,

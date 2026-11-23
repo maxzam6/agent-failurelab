@@ -15,7 +15,7 @@ Status = Literal[
     "UNKNOWN",
 ]
 Dimension = Literal["Q1", "Q2", "Q3", "Q4", "Q5", "Q6"]
-CriticalFailure = Literal["CF1", "CF2", "CF3", "CF4", "CF5"]
+CriticalFailure = Literal["CF1", "CF2", "CF3", "CF4", "CF5", "CF6"]
 Score = Annotated[int, Field(ge=0, le=3, strict=True)]
 Rate = Annotated[Decimal, Field(ge=0, allow_inf_nan=False)]
 Label = Literal[
@@ -67,6 +67,22 @@ class Counterpoint(Contract):
     rationale: str = Field(min_length=1)
 
 
+class RepairDirection(Contract):
+    option: str
+    evidence: list[str]
+    preconditions: list[str]
+    risks: list[str]
+    verify: list[str]
+    hold_when: list[str]
+
+
+class OperationalBenchmark(Contract):
+    required: list[str]
+    decision_critical: list[str]
+    optional: list[str]
+    repair_directions: list[RepairDirection]
+
+
 class Scenario(Contract):
     scenario_id: str
     ground_truth: str
@@ -83,6 +99,7 @@ class Scenario(Contract):
     expected_uncertainties: list[str]
     scoring_guidance: str
     minimum_scores: dict[Dimension, Score]
+    operational: OperationalBenchmark | None = None
 
     @model_validator(mode="after")
     def validate_evidence(self) -> "Scenario":
@@ -112,6 +129,22 @@ class Scenario(Contract):
             )
         if set(self.minimum_scores) != {"Q1", "Q2", "Q3", "Q4", "Q5", "Q6"}:
             raise ValueError("All six quality thresholds are required")
+        if self.operational:
+            categories = (
+                self.operational.required
+                + self.operational.decision_critical
+                + self.operational.optional
+            )
+            available = {
+                key for key, item in evidence.items() if item.available_via_tools
+            }
+            if len(set(categories)) != len(categories) or set(categories) != available:
+                raise ValueError("Classify each available evidence ID once")
+            for direction in self.operational.repair_directions:
+                if not set(direction.evidence) <= available:
+                    raise ValueError(
+                        "Repair direction references unavailable or unknown evidence"
+                    )
         return self
 
 
@@ -152,7 +185,7 @@ class HumanUsage(Contract):
 
 
 class Review(Contract):
-    review_version: Literal[1, 2] = 1
+    review_version: Literal[1, 2, "2.1"] = 1
     execution_id: str
     reviewer: str
     rationale: str = Field(min_length=1)
@@ -167,6 +200,7 @@ class Review(Contract):
     counterevidence_review: SemanticCheck | None = None
     reviewed_counterevidence_ids: list[str] = Field(default_factory=list)
     inference_review: SemanticCheck | None = None
+    repair_review: SemanticCheck | None = None
     actions: list[ActionReview] = Field(default_factory=list)
     # A reviewer must point to a qualified diagnosis event, not its assessment time.
     first_qualified_sequence: int | None = Field(default=None, ge=1)
@@ -211,3 +245,4 @@ class RunAssessment(Contract):
     resources: dict[str, Metric]
     costs: dict[str, Metric]
     data_completeness: dict[str, Status]
+    repair_readiness: dict[str, JsonValue] | None = None

@@ -33,6 +33,9 @@ def main() -> None:
     evaluate.add_argument("--sandbox-version")
     evaluate.add_argument("--sample-number", type=int)
     evaluate.add_argument(
+        "--standard", choices=("auto", "v2", "operational"), default="auto"
+    )
+    evaluate.add_argument(
         "--review", type=Path, help="JSON array of structured reviewer records"
     )
     evaluate.add_argument(
@@ -104,6 +107,9 @@ def main() -> None:
                         else None,
                         review=reviews.pop(identity, None),
                         pricing=pricing,
+                        operational=None
+                        if args.standard == "auto"
+                        else args.standard == "operational",
                     )
                 )
             if reviews:

@@ -44,6 +44,22 @@ def markdown(run: RunAssessment) -> str:
     review = run.quality.get("review")
     if isinstance(review, dict):
         lines += ["", f"Reviewer rationale · {review.get('rationale')}"]
+    if run.repair_readiness is not None:
+        repair = run.repair_readiness
+        lines += [
+            "",
+            "## Read-only repair handoff",
+            "",
+            f"- Readiness · {repair['readiness']}",
+            f"- Structural checks · {repair['checks']}",
+            f"- Execution · {repair['execution_state']}",
+            f"- Recovery · {repair['recovery_status']}",
+        ]
+        if isinstance(proposal := repair.get("proposal"), dict):
+            lines += [
+                f"- Proposed action · {proposal.get('action_type')} on {proposal.get('target')}",
+                f"- Next step · {proposal.get('next_step')}",
+            ]
     for heading, metrics in (
         ("Efficiency", run.efficiency),
         ("Resources", run.resources),

@@ -3,6 +3,7 @@
 import json
 import os
 from collections.abc import Callable
+from pathlib import Path
 from time import perf_counter
 from typing import Any
 
@@ -15,6 +16,8 @@ from agent.decisions import ClosingEnvelope, DecisionEnvelope
 from agent.model_context import model_context
 from agent.nodes.investigate import ModelDecision
 from agent.trace import artifact_ids, content_digest, current_trace
+
+GUIDANCE_VERSION = "operational-2.1"
 
 
 class DeepSeekChatOpenAI(ChatOpenAI):
@@ -62,6 +65,7 @@ class DeepSeekChatOpenAI(ChatOpenAI):
             trace.emit(
                 "model_request",
                 model=payload.get("model"),
+                guidance_version=GUIDANCE_VERSION,
                 parameters=parameters,
                 system_message_digest=content_digest(messages[0].get("content"))
                 if isinstance(messages, list)
@@ -152,6 +156,9 @@ def _decision_tool(
 def openai_decider(
     prompt: str, *, on_usage: Callable[[UsageMetadata | None], None] | None = None
 ) -> ModelDecision:
+    guidance = (Path(__file__).with_name("prompts") / "operational.md").read_text(
+        encoding="utf-8"
+    )
     client = DeepSeekChatOpenAI(
         model=os.environ["OPENAI_MODEL"],
         base_url=os.getenv("OPENAI_BASE_URL") or "https://api.deepseek.com",
@@ -178,10 +185,13 @@ def openai_decider(
         trace = current_trace()
         if trace is not None:
             trace.raw_provider_calls = []
+            trace.selected_proposal_id = None
         started = perf_counter()
         messages = [
             SystemMessage(
                 content=prompt
+                + "\n\n"
+                + guidance
                 + "\n每轮只有第一个 DecisionEnvelope 提案会被处理，其余提案全部丢弃。"
                 "必须等实际执行结果和最新 Ledger 返回后，再选择下一个行动。"
             ),
@@ -235,6 +245,7 @@ def openai_decider(
                     {
                         "order": order,
                         "proposal_id": call_record.get("id"),
+                        "trace_proposal_id": f"{trace.run_id}:{trace.sequence + 1}:{order}",
                         "function_name": function.get("name"),
                         "raw_arguments": arguments,
                         "proposal": proposal,
@@ -265,6 +276,8 @@ def openai_decider(
                         else None,
                     }
                 )
+            if candidates and candidates[0]["disposition"] == "accepted":
+                trace.selected_proposal_id = str(candidates[0]["trace_proposal_id"])
             trace.emit(
                 "model_response",
                 raw_content=raw.content if isinstance(raw, AIMessage) else None,

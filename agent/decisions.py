@@ -135,6 +135,29 @@ class UpdateLedger(LedgerPatch):
     type: Literal["UPDATE_LEDGER"]
 
 
+class RepairPrecondition(Proposal):
+    check: ShortText
+    state: Literal["MET", "MISSING", "BLOCKED"]
+    evidence_refs: Refs = Field(default_factory=list)
+
+
+class RepairHandoff(Proposal):
+    readiness: Literal["NOT_READY", "READY", "BLOCKED", "HUMAN_APPROVAL_REQUIRED"]
+    action_type: Name | None = None
+    target: ShortText | None = None
+    finding_refs: Refs = Field(default_factory=list)
+    evidence_refs: Refs = Field(default_factory=list)
+    preconditions: list[RepairPrecondition] = Field(default_factory=list, max_length=8)
+    risk: Literal["LOW_REVERSIBLE", "MODERATE", "HIGH_OR_IRREVERSIBLE", "UNKNOWN"] = (
+        "UNKNOWN"
+    )
+    unresolved_risks: list[ShortText] = Field(default_factory=list, max_length=8)
+    approval_required: bool | None = None
+    expected_effects: list[ShortText] = Field(default_factory=list, max_length=8)
+    verification_plan: list[ShortText] = Field(default_factory=list, max_length=8)
+    next_step: Text
+
+
 class Complete(Proposal):
     type: Literal["COMPLETE"]
     conclusion: Text = Field(
@@ -143,6 +166,7 @@ class Complete(Proposal):
     )
     evidence_refs: Annotated[list[UUID], Field(min_length=1, max_length=MAX_REFS)]
     unresolved_items: Unresolved
+    repair: RepairHandoff | None = None
     unresolved_item_ids: Annotated[list[UUID], Field(max_length=20)] = Field(
         default_factory=list
     )
@@ -157,6 +181,7 @@ class Yield(Proposal):
     type: Literal["YIELD"]
     reason: Annotated[str, Field(min_length=1, max_length=1000, pattern=r"\S")]
     unresolved_items: Unresolved
+    repair: RepairHandoff | None = None
     evidence_refs: Refs = Field(default_factory=list)
     ledger_patch: LedgerPatch | None = None
     wait_for: Literal["EXTERNAL_EVIDENCE", "APPROVAL", "DEPENDENCY_RECOVERY"] | None = (

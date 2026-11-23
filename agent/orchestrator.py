@@ -48,6 +48,7 @@ from agent.diagnosis import (
     verify_consumer_regression,
 )
 from agent.model_context import log_message_preview
+from agent.repair import assess_repair
 from agent.skill_registry import Skill, SkillRegistry
 from agent.state import AgentState
 from agent.trace import ExecutionTrace, content_digest, trace_event
@@ -846,6 +847,7 @@ class DecisionOrchestrator:
             "tool_selected",
             tool_name=decision.tool_name,
             arguments=decision.arguments,
+            refresh_reason=decision.refresh_reason,
             service_id=decision.arguments.get("service_id"),
             scope_validation="PENDING"
             if self._outside_initial_scope(decision)
@@ -1367,6 +1369,25 @@ class DecisionOrchestrator:
             output={"revision": ledger.revision},
         )
 
+    def _repair_handoff(
+        self, decision: Complete | Yield, ledger: ActionLedger, refs: list[UUID]
+    ) -> dict[str, JsonValue]:
+        if decision.repair is None:
+            return {}
+        findings = {
+            str(item.item_id): {str(ref) for ref in item.artifact_refs}
+            for item in ledger.items
+            if item.finding.strip() and item.status.strip().upper() != "OBSOLETE"
+        }
+        return {
+            "repair_readiness": assess_repair(
+                decision.repair,
+                findings=findings,
+                observations={str(ref) for ref in self._observation_refs},
+                report_refs={str(ref) for ref in refs},
+            )
+        }
+
     async def _complete(self, decision: Complete) -> DecisionResult:
         # Confirm ownership against the database before evaluating evidence; final writes recheck fencing.
         if not await self.renew_lease():
@@ -1407,6 +1428,8 @@ class DecisionOrchestrator:
             content = self._diagnosis_content(decision, ledger)
             if isinstance(content, DecisionResult):
                 return content
+            repair = self._repair_handoff(decision, ledger, decision.evidence_refs)
+            content.update(repair)
             if self._completion_policy == "EVIDENCE_REPORT":
                 if not content["unresolved_items"]:
                     raise DecisionRejected(
@@ -1452,6 +1475,7 @@ class DecisionOrchestrator:
             diagnosis_level=content.get("evidence_assessment"),
             acceptance="CONFIRMED",
             artifact_id=str(conclusion.artifact_id),
+            **repair,
         )
         return success(
             decision.type,
@@ -1599,10 +1623,12 @@ class DecisionOrchestrator:
                 ledger = await self._save_ledger_update(update)
         except LedgerRevisionConflict:
             return self._conflict(await self.read_ledger(), decision.type)
+        repair = self._repair_handoff(decision, ledger, refs)
         artifact = await self._append(
             "DECISION",
             "agent",
             {
+                **repair,
                 "reason": decision.reason,
                 **({"wait_for": decision.wait_for} if decision.wait_for else {}),
                 "ledger_revision": ledger.revision,
@@ -1642,6 +1668,7 @@ class DecisionOrchestrator:
             diagnosis_level="UNCONFIRMED",
             acceptance="CONFIRMED",
             artifact_id=str(artifact.artifact_id),
+            **repair,
         )
         return success(
             decision.type,
