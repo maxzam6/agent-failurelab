@@ -1,0 +1,225 @@
+"""Serial Round 1 launcher. legacy_runner.py supplies the original seed and Prompt."""
+
+import asyncio
+import hashlib
+import json
+import os
+import subprocess
+import sys
+from dataclasses import asdict
+from datetime import UTC, datetime
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from sqlalchemy import select
+from sqlalchemy.engine import make_url
+
+from agent.trace import _configured_secrets, _redact
+from evaluation.benchmark import load_scenario
+from evaluation.ingest import load_trace
+from legacy_runner import CASES, PROMPT, ExecutionLimits
+from runtime.database import DatabaseSettings, create_database
+from sandbox.models import consumer_offsets, queue_partitions, service_logs, services
+
+ROOT = Path(r"D:\agent-failurelab")
+OUT = Path(__file__).resolve().parent
+TARGET = "f9a9eaf21ebc918c9c10ab0e8a7a21dd1e5d2d39"
+GROUP = "baseline-r2-operational"
+R1 = ROOT / ".agent-traces/baseline-r1-20261122-021931"
+
+def source_hashes():
+    tracked = git("diff", "--name-only", "HEAD", "--").splitlines()
+    untracked = git("ls-files", "--others", "--exclude-standard").splitlines()
+    return {path: sha(ROOT / path) for path in sorted(set(tracked + untracked))}
+
+def round1_hashes():
+    return {str(path.relative_to(R1)): sha(path) for path in sorted(R1.rglob("*"))
+            if path.is_file() and "__pycache__" not in path.parts}
+
+
+
+def utc():
+    return datetime.now(UTC).isoformat()
+
+
+def save(path, value):
+    payload = json.dumps(_redact(value, _configured_secrets()), ensure_ascii=False, indent=2)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(payload + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+def sha(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def git(*args):
+    return subprocess.check_output(["git", *args], cwd=ROOT, text=True).strip()
+
+
+def preflight():
+    if Path.cwd().resolve() != ROOT.resolve() or git("rev-parse", "HEAD") != TARGET:
+        raise RuntimeError("Pinned base checkout required")
+    import agent.model
+    if Path(agent.model.__file__).resolve() != ROOT / "agent" / "model.py":
+        raise RuntimeError("Unexpected Agent module source")
+    provider = urlsplit(os.getenv("OPENAI_BASE_URL") or "https://api.deepseek.com")
+    if (provider.scheme, provider.hostname) != ("https", "api.deepseek.com") or provider.username or provider.password or provider.query or provider.fragment:
+        raise RuntimeError("Unexpected provider")
+    if not os.getenv("OPENAI_API_KEY") or os.getenv("OPENAI_MODEL") != "deepseek-flash":
+        raise RuntimeError("Model configuration missing")
+    url = make_url(os.environ["AF_EVAL_TEST_DATABASE_URL"])
+    if (url.drivername, url.host, url.port, url.database) != (
+        "postgresql+psycopg", "127.0.0.1", 55432, "agent_failurelab_test",
+    ):
+        raise RuntimeError("Expected dedicated loopback PostgreSQL test database")
+    engine, _ = create_database(DatabaseSettings(os.environ["AF_EVAL_TEST_DATABASE_URL"]))
+    try:
+        with engine.connect() as conn:
+            database, version, createdb = conn.exec_driver_sql(
+                "SELECT current_database(), current_setting('server_version_num'), "
+                "(SELECT rolcreatedb OR rolsuper FROM pg_roles WHERE rolname=current_user)"
+            ).one()
+        if database != url.database or not 170000 <= int(version) < 180000 or not createdb:
+            raise RuntimeError("Test DB identity, version, or CREATE DATABASE permission")
+    finally:
+        engine.dispose()
+    return {"entry_database": url.database, "address": "127.0.0.1:55432", "version": version,
+            "provider_url": f"{provider.scheme}://{provider.netloc}{provider.path}"}
+
+
+def check_seed(session, case):
+    checked = []
+    for evidence in load_scenario(case).key_evidence:
+        if not evidence.available_via_tools:
+            continue
+        if evidence.tool == "query_service_logs":
+            rows = session.execute(select(service_logs).where(service_logs.c.service_id == evidence.resource)).mappings()
+        elif evidence.tool == "get_service_health":
+            rows = session.execute(select(services).where(services.c.service_id == evidence.resource)).mappings()
+        elif evidence.tool == "get_consumer_group_metrics":
+            rows = session.execute(
+                select(consumer_offsets, queue_partitions.c.high_watermark)
+                .join(queue_partitions, (consumer_offsets.c.topic == queue_partitions.c.topic)
+                      & (consumer_offsets.c.partition == queue_partitions.c.partition))
+                .where(consumer_offsets.c.consumer_group_id == evidence.resource)
+            ).mappings()
+            rows = [dict(row) | {"lag": row["high_watermark"] - row["committed_offset"]} for row in rows]
+        else:
+            raise RuntimeError(f"{case}: unknown benchmark observation kind")
+        if not any(all(row.get(key) == value for key, value in evidence.match.items()) for row in rows):
+            raise RuntimeError(f"{case}: seed mismatch for {evidence.evidence_id}")
+        checked.append(evidence.evidence_id)
+    return checked
+
+
+def assess(case, sample, directory, row, result):
+    trace = OUT / row["trace"]
+    [run] = load_trace(trace, GROUP, provider="deepseek")
+    command = [
+        sys.executable, "-m", "evaluation", "assess", str(trace), "--group", GROUP,
+        "--scenario", case, "--provider", "deepseek", "--sample-number", str(sample), "--standard", "operational",
+        "--tool-version", "m13", "--sandbox-version", "m13",
+        "--out", str(directory / "assessment.json"), "--report", str(directory / "assessment.md"),
+    ]
+    subprocess.run(command, cwd=ROOT, check=True, capture_output=True)
+    [data] = json.loads((directory / "assessment.json").read_text(encoding="utf-8"))
+    footer = next((event for event in run.events if event["event"] == "execution_finished"), {})
+    calls = sum(event["event"] == "model_request" for event in run.events)
+    row.update(
+        assessment=f"{case}/sample-{sample}/assessment.json",
+        report=f"{case}/sample-{sample}/assessment.md",
+        repair_readiness=data["repair_readiness"]["readiness"],
+        operational_status=data["quality"]["operational_status"],
+        validation={
+            "trace_complete": run.resources["trace_complete"].value is True,
+            "identity_matches": all(run.metadata[key].value == value for key, value in (
+                ("execution_id", row["execution_id"]), ("run_id", row["run_id"]),
+                ("scenario_id", case), ("commit_sha", TARGET),
+            )),
+            "request_count": calls,
+            "footer_requests_match": footer.get("total_model_calls") == calls,
+            "footer_turns_match": result is not None and footer.get("decision_turns") == result["turns"],
+            "final_ledger_refs_match": result is not None and run.ledger_refs == {
+                ref for item in result["ledger"]["items"] for ref in item["artifact_refs"]
+            },
+            "model_errors": [event.get("error_type") for event in run.events if event["event"] == "model_request_failed"],
+            "quality_unknown": data["quality"]["qualified"]["status"] == "UNKNOWN",
+            "cost_unconfigured": data["costs"]["model_cost"]["status"] == "COST_UNCONFIGURED",
+        },
+    )
+
+
+async def main():
+    isolation = preflight()
+    if sys.argv[1:] == ["--preflight"]:
+        print(json.dumps({"preflight": "ok", "model": os.environ["OPENAI_MODEL"], **isolation}), flush=True)
+        return
+    path = OUT / "run-manifest.json"
+    if sys.argv[1:] or path.exists():
+        raise RuntimeError("Use a fresh directory. This runner never resumes or retries.")
+    from baseline_case import run_case
+    manifest = {
+        "experiment_group": GROUP, "commit_sha": TARGET, "repository": str(ROOT),
+        "started_at_utc": utc(), "case_order": list(CASES), "repetitions": 2, "concurrency": 1,
+        "automatic_experiment_retries": 0, "provider": "deepseek", "model": os.environ["OPENAI_MODEL"],
+        "adapter_parameters": {"max_retries": 0, "timeout": 30, "max_tokens": 2200,
+                               "thinking": {"type": "disabled"}, "tool_choice": "required",
+                               "parallel_tool_calls": False, "strict": False},
+        "execution_limits": asdict(ExecutionLimits()), "isolation": isolation,
+        "prompt_sha256": hashlib.sha256(PROMPT.encode()).hexdigest(),
+        "harness_sha256": {name: sha(OUT / name) for name in ("legacy_runner.py", "baseline_case.py", "run_baseline.py")},
+        "uv_lock_sha256": sha(ROOT / "uv.lock"),
+        "benchmark_sha256": {case: sha(ROOT / "evaluation" / "benchmark" / f"{case}.json") for case in CASES},
+        "base_guidance_source": "Round 1 legacy_runner.py",
+        "supplemental_guidance_sha256": sha(ROOT / "agent/prompts/operational.md"),
+        "working_tree_files_sha256": source_hashes(),
+        "round1_files_sha256": round1_hashes(),
+        "working_tree_clean": False,
+        "cases": [],
+    }
+    save(path, manifest)
+    for case, sample in ((case, sample) for case in CASES for sample in (1, 2)):
+        if source_hashes() != manifest["working_tree_files_sha256"]:
+            raise RuntimeError("Working tree changed during experiment")
+        directory = OUT / case / f"sample-{sample}"
+        directory.mkdir(parents=True)
+        os.environ["AGENT_TRACE_DIR"] = str(directory)
+        row = {"scenario_id": case, "sample_number": sample, "started_at_utc": utc(), "stage": "starting"}
+        manifest["cases"].append(row)
+
+        def update(**values):
+            row.update(values)
+            save(path, manifest)
+
+        update()
+        print(json.dumps({"scenario": case, "sample": sample, "status": "starting"}), flush=True)
+        result = None
+        try:
+            result = await run_case(case, sample, update, check_seed)
+            save(directory / "run-result.json", result)
+            update(result=f"{case}/sample-{sample}/run-result.json", outcome=result["outcome"],
+                   execution_status=result["execution_status"], end_reason=result["end_reason"])
+        except Exception as exc:
+            update(harness_error=type(exc).__name__)
+        try:
+            assess(case, sample, directory, row, result)
+        except Exception as exc:
+            update(assessment_error=type(exc).__name__)
+        update(finished_at_utc=utc())
+        print(json.dumps({"scenario": case, "sample": sample, "readiness": row.get("repair_readiness"), "outcome": row.get("outcome"),
+                          "stage": row["stage"], "harness_error": row.get("harness_error"),
+                          "assessment_error": row.get("assessment_error"),
+                          "model_requests": row.get("validation", {}).get("request_count")}), flush=True)
+    manifest["finished_at_utc"] = utc()
+    manifest["round1_intact"] = round1_hashes() == manifest["round1_files_sha256"]
+    manifest["working_tree_intact"] = source_hashes() == manifest["working_tree_files_sha256"]
+    save(path, manifest)
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except Exception as exc:
+        print(json.dumps({"fatal_error_type": type(exc).__name__}), flush=True)
+        raise SystemExit(1) from None

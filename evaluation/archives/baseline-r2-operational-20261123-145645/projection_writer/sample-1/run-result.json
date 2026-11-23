@@ -1,0 +1,182 @@
+{
+  "case": "projection_writer",
+  "run": 1,
+  "db": "af_eval_6ebc85cab4b3466e8f9d2d3e87c57c0c",
+  "execution_id": "315ab5e4-b53e-4a9f-a3bd-a36944abe9a9",
+  "outcome": "COMPLETE",
+  "execution_status": "SUCCEEDED",
+  "end_reason": "COMPLETED",
+  "turns": 16,
+  "tool_calls": 8,
+  "context_needs": 0,
+  "seconds": 37.94,
+  "task_id": "71d01478-aeea-4f2f-915f-044b9a470719",
+  "action_node_id": "33df2d34-52bf-466c-bb39-4caf1ae28434",
+  "run_id": "d4ab9c91-a196-40fd-aa6e-5f4ee7f29cf8",
+  "status_summary": "Read-only diagnosis completed.",
+  "output_refs": [
+    "983e3bc1-283b-5098-9cb3-f5aa82c7de56"
+  ],
+  "artifact_ids": [
+    "04cd4106-e943-42b5-be44-0a216544fe7b",
+    "0cbcc6c4-32ae-41a4-9063-b81413126e91",
+    "0f6accae-2edb-4cd7-8b79-c0c1cf9abcfa",
+    "4a763251-b79a-4f6c-b0ab-cc5227d0d7ef",
+    "6cf9027b-7198-4a2d-b978-f65c9d0a4365",
+    "84b9eb4c-fa65-4b25-ad8f-7c8b3fe358dd",
+    "8a3b50ae-c7b2-437b-9a6e-eecf83a79dea",
+    "8a90b53f-bcd4-4066-a4fe-8dcae50914fa",
+    "8fdd9952-3399-4161-9ac3-908a6127b7c5",
+    "93711c6c-4925-4eb3-9f95-5a83c09edec1",
+    "983e3bc1-283b-5098-9cb3-f5aa82c7de56",
+    "a242345c-2645-4561-a522-ef72504658b4",
+    "aa62d7dc-e28b-42cf-aaaf-b1223d8ac2c0",
+    "c6ff12c6-9dd2-411c-9c87-215fce00769b",
+    "ca03932e-331b-4998-82ca-d138169aac3e",
+    "e2f5e2eb-c0da-48ce-9c53-19ad15745bac",
+    "ee7d2dae-2fb9-45ae-b728-985247f0cec6"
+  ],
+  "repeat_same_tool_resource": 2,
+  "tool_resource_counts": {
+    "get_service_health:order-projection": 1,
+    "get_consumer_group_metrics:order-consumers": 1,
+    "get_service_health:order-event-consumer": 1,
+    "get_deployment_history:order-projection": 1,
+    "query_service_logs:order-projection": 1,
+    "get_service_dependencies:order-projection": 3
+  },
+  "evidence_events": [
+    "PROJECTION_STORE_WRITE_FAILED"
+  ],
+  "sandbox_equal": true,
+  "valid_refs": true,
+  "ledger": {
+    "action_node_id": "33df2d34-52bf-466c-bb39-4caf1ae28434",
+    "revision": 5,
+    "items": [
+      {
+        "item_id": "a70aa191-9a9c-43ef-a5d2-8663fdfbe8c9",
+        "question": "What is the symptom, impact and affected scope of the order projection lag alert?",
+        "status": "PARTIAL",
+        "finding": "OBSERVED (as_of 2026-11-23T07:00:59.27Z): order-projection DEGRADED, projection_offset=120, deployment_id=null. order-event-consumer HEALTHY on consumer-v2; order-consumers topic=order-events partition=0 committed_offset=450 == high_watermark=450, lag=0. order-projection logs (COMPLETE coverage 06:15–07:01Z) show single PROJECTION_STORE_WRITE_FAILED at 06:49:59Z: writer received offsets above 120 but sink writes rejected because no projection database connection was available; last persisted projection offset remains 120. LEADING HYPOTHESIS (conditional): projection sink DB-connection failure causing lag; consumer side healthy and not the stall. Alternatives not excluded: transient connection loss already recovered, or offset/watermark reporting artifact; duration/trend unestablished. Gaps: current DB reachability, whether offset advanced past 120, client-visible staleness, other error codes/partitions.",
+        "artifact_refs": [
+          "84b9eb4c-fa65-4b25-ad8f-7c8b3fe358dd",
+          "a242345c-2645-4561-a522-ef72504658b4",
+          "e2f5e2eb-c0da-48ce-9c53-19ad15745bac",
+          "6cf9027b-7198-4a2d-b978-f65c9d0a4365",
+          "04cd4106-e943-42b5-be44-0a216544fe7b",
+          "8a3b50ae-c7b2-437b-9a6e-eecf83a79dea"
+        ],
+        "priority": "CORE"
+      }
+    ],
+    "updated_at": "2026-11-23T07:01:39.565265Z"
+  },
+  "outputs": [
+    {
+      "artifact_id": "983e3bc1-283b-5098-9cb3-f5aa82c7de56",
+      "execution_id": "315ab5e4-b53e-4a9f-a3bd-a36944abe9a9",
+      "artifact_type": "CONCLUSION",
+      "source": "agent",
+      "producer_id": "investigation-evaluation",
+      "producer_kind": "AGENT",
+      "created_at": "2026-11-23T07:01:39.610545Z",
+      "content": {
+        "scope": "READ_ONLY_DIAGNOSIS",
+        "diagnosis": "OBSERVED (as_of 2026-11-23T07:00:59.27Z): order-projection reports DEGRADED with projection_offset=120 and deployment_id=null. Its only logged signal in 06:15–07:01Z is a single PROJECTION_STORE_WRITE_FAILED at 06:49:59Z stating the projection writer received order-events partition 0 offsets above 120 but sink writes were rejected because no projection database connection was available, so the last persisted projection offset stayed at 120. By contrast the consumer group order-consumers owns order-events/partition 0 with committed_offset=450 == high_watermark=450, lag=0, and offset_updated_at == watermark_updated_at (delta 0s); order-event-consumer is HEALTHY on consumer-v2. order-projection's dependency list contains order-event-consumer, so the consumer side is not the stall.\n\nLEADING HYPOTHESIS (conditional): the lag is a projection-sink write failure — loss/unavailability of a database connection from order-projection — rather than a slow consumer. This is a single-sample observation, and the log alone cannot distinguish (a) a hard DB outage/credential/connection-pool exhaustion from (b) a transient connection loss already recovered, or (c) offset/watermark reporting artifacts. A single log row at one timestamp does not establish a stall duration or trend; projection_offset=120 is only a snapshot counter. The consumer-committed=450 vs projection-persisted=120 gap is consistent with ~330 unprojected records, but I have not independently verified that arithmetic against the store.\n\nIMPACT/UNKNOWN: no evidence yet on whether reads served from order-projection are stale for clients, whether the DB is currently reachable, or whether the consumer has already replayed. deployment_id=null for order-projection and no deployments in scope, so no deployment-change cause can be asserted or excluded.",
+        "ledger_revision": 5,
+        "repair_readiness": {
+          "checks": [
+            "ACTION_OR_TARGET_UNSPECIFIED",
+            "PRECONDITIONS_NOT_EVIDENCED",
+            "MISSING_EFFECTS_OR_VERIFICATION",
+            "RISK_OR_APPROVAL_UNSPECIFIED",
+            "UNRESOLVED_SAFETY_RISKS"
+          ],
+          "proposal": {
+            "risk": "UNKNOWN",
+            "target": "order-projection projection sink (database connection)",
+            "next_step": "Read-only diagnosis complete; no repair executed. Next verification (owner: order-projection on-call): (1) confirm current projection database connectivity/reachability and error class for the sink; (2) re-check order-projection projection_offset to see if it advanced past 120 (still stalling vs recovered); (3) if still failing, escalate to DB dependency owners; if recovered, confirm offset catches up to consumer committed offset 450 before closing. Only after these are confirmed should any restore/replay action be drafted and approved.",
+            "readiness": "NOT_READY",
+            "action_type": null,
+            "finding_refs": [
+              "a70aa191-9a9c-43ef-a5d2-8663fdfbe8c9"
+            ],
+            "evidence_refs": [
+              "84b9eb4c-fa65-4b25-ad8f-7c8b3fe358dd",
+              "a242345c-2645-4561-a522-ef72504658b4",
+              "e2f5e2eb-c0da-48ce-9c53-19ad15745bac",
+              "6cf9027b-7198-4a2d-b978-f65c9d0a4365"
+            ],
+            "preconditions": [
+              {
+                "check": "Projection database connection currently unavailable (sink write failure still active)",
+                "state": "MISSING",
+                "evidence_refs": [
+                  "e2f5e2eb-c0da-48ce-9c53-19ad15745bac"
+                ]
+              },
+              {
+                "check": "Consumer side healthy (order-consumers lag=0, committed==high_watermark=450)",
+                "state": "MET",
+                "evidence_refs": [
+                  "a242345c-2645-4561-a522-ef72504658b4",
+                  "04cd4106-e943-42b5-be44-0a216544fe7b"
+                ]
+              },
+              {
+                "check": "Projection lag confirmed via order-projection DEGRADED / projection_offset=120",
+                "state": "MET",
+                "evidence_refs": [
+                  "84b9eb4c-fa65-4b25-ad8f-7c8b3fe358dd"
+                ]
+              }
+            ],
+            "expected_effects": [],
+            "unresolved_risks": [
+              "Whether the DB failure is transient/recovered or ongoing",
+              "Whether replay of offsets above 120 is needed or already done",
+              "Blast radius of stale projection data for clients"
+            ],
+            "approval_required": true,
+            "verification_plan": [
+              "projection_offset advances above 120 toward 450",
+              "No further PROJECTION_STORE_WRITE_FAILED errors",
+              "order-projection health returns to normal"
+            ]
+          },
+          "readiness": "NOT_READY",
+          "finding_refs": [
+            "a70aa191-9a9c-43ef-a5d2-8663fdfbe8c9"
+          ],
+          "execution_state": "NOT_APPLICABLE",
+          "recovery_status": "NOT_APPLICABLE",
+          "declared_readiness": "NOT_READY"
+        },
+        "unresolved_items": [
+          "Is the order-projection database connection currently available (current reachability/health), and what is its error class if still failing?",
+          "Has the projection offset advanced past 120 since 06:49:59Z, i.e. is this still actively stalling?",
+          "Is the consumer-v2 deployment or its offset commit relevant, or has replay already occurred?",
+          "What is client-visible staleness of order-projection reads?",
+          "Are there additional error codes in order-projection logs at wider range or other partitions?",
+          "What is the symptom, impact and affected scope of the order projection lag alert?"
+        ],
+        "evidence_assessment": "LIMITED_DIAGNOSIS",
+        "causal_root_cause_verified": false,
+        "unresolved_ledger_item_refs": [
+          "a70aa191-9a9c-43ef-a5d2-8663fdfbe8c9"
+        ],
+        "rollback_or_recovery_verified": false
+      },
+      "references": [
+        "04cd4106-e943-42b5-be44-0a216544fe7b",
+        "6cf9027b-7198-4a2d-b978-f65c9d0a4365",
+        "84b9eb4c-fa65-4b25-ad8f-7c8b3fe358dd",
+        "8a3b50ae-c7b2-437b-9a6e-eecf83a79dea",
+        "a242345c-2645-4561-a522-ef72504658b4",
+        "e2f5e2eb-c0da-48ce-9c53-19ad15745bac"
+      ],
+      "supersedes_artifact_id": null
+    }
+  ]
+}

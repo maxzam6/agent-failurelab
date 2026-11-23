@@ -1,0 +1,137 @@
+"""Isolated execution adapter for one historical seed case."""
+
+from legacy_runner import *
+
+
+async def run_case(case, repetition, update, check_seed):
+    update(stage="create_test_database")
+    url, name = new_database()
+    update(database=name, stage="migrate")
+    sandbox_token = secrets.token_urlsafe()
+    env = {key: value for key, value in os.environ.items() if key not in {"OPENAI_API_KEY", "RUNTIME_DATABASE_URL"}}
+    env.update(DATABASE_URL=url, SANDBOX_DATABASE_URL=url, SANDBOX_READ_TOKEN=sandbox_token)
+    migrated = await asyncio.create_subprocess_exec(
+        sys.executable, "-m", "alembic", "upgrade", "head", env=env,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    if await migrated.wait():
+        raise RuntimeError("migration")
+    settings = DatabaseSettings(url)
+    engine, sessions = create_database(settings)
+    actor = "investigation-evaluation"
+    store = PostgresRuntime(sessions, actor_id=actor, lease_seconds=settings.lease_seconds)
+    tool_store = PostgresRuntime(
+        sessions, actor_id=actor, lease_seconds=settings.lease_seconds,
+        producer_kind="TOOL", producer_id=SANDBOX_PRODUCER,
+    )
+    server = None
+    try:
+        update(stage="seed_benchmark")
+        seeded_at = datetime.now(UTC)
+        with sessions.begin() as session:
+            seed_case(session, case, seeded_at)
+            checked = check_seed(session, case)
+        update(seed_utc=seeded_at.isoformat(), seeded_evidence_checked=checked, stage="start_sandbox")
+        before = sandbox_snapshot(sessions)
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        server = await asyncio.create_subprocess_exec(
+            sys.executable, "-m", "uvicorn", "sandbox.main:app", "--host", "127.0.0.1",
+            "--port", str(port), "--no-access-log", env=env,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        task = await store.create_task(objective=ALARM)
+        plan = await store.create_plan(task_id=task)
+        action = uuid4()
+        await store.initialize_action(action=ActionDefinition(
+            action_node_id=action, plan_version_id=plan, action_type="DIAGNOSE",
+            goal=ALARM, description="Read-only alert investigation.",
+            required_state={}, preconditions=[], declared_effects={},
+        ))
+        await store.publish_plan(plan_version_id=plan)
+        lease = await store.start_execution(task_id=task, action_node_id=action)
+        scope = ContextScope(task_id=task, plan_version_id=plan, action_node_id=action, execution_id=lease.execution_id)
+        async with httpx.AsyncClient(
+            base_url=f"http://127.0.0.1:{port}",
+            headers={"Authorization": f"Bearer {sandbox_token}"},
+            trust_env=False,
+        ) as client:
+            for _ in range(80):
+                try:
+                    if (await client.get("/health/ready")).status_code == 200:
+                        break
+                except httpx.TransportError:
+                    pass
+                if server.returncode is not None:
+                    raise RuntimeError("sandbox startup")
+                await asyncio.sleep(0.1)
+            else:
+                raise RuntimeError("sandbox readiness")
+            registry = sandbox_registry(client, execution_id=lease.execution_id, services=DEMO_SERVICES, groups=frozenset({GROUP}))
+            budget = ExecutionBudget(ExecutionLimits())
+            orchestrator = DecisionOrchestrator(
+                store=store, tool_stores={SANDBOX_PRODUCER: tool_store},
+                context_service=ContextService(store), cache=ExecutionContextCache(),
+                skills=SkillRegistry(()), gateway=ToolExecutor(registry, permissions=frozenset({SANDBOX_READ})),
+                scope=scope, lease=lease, agent_producer=actor, budget=budget, service_id=PROJECTION,
+                scenario_label=case,
+            )
+            writer = orchestrator.trace
+            if writer is None:
+                raise RuntimeError("Trace writer was not enabled")
+            update(task_id=str(task), plan_id=str(plan), action_node_id=str(action),
+                   execution_id=str(scope.execution_id), run_id=writer.run_id,
+                   trace=f"{case}/sample-{repetition}/{writer.path.name}", stage="run_agent")
+            provider = openai_decider(PROMPT)
+
+            async def decide(context):
+                return await provider({**context, "authorized_service_ids": sorted(DEMO_SERVICES), "authorized_group_ids": [GROUP]})
+
+            start = monotonic()
+            outcome = await run_agent(orchestrator, decide, renewal_interval_seconds=settings.lease_seconds / 3)
+            seconds = round(monotonic() - start, 2)
+
+        update(stage="read_persisted_result", outcome=outcome.code)
+        snapshot = await store.read_context(task_id=task, action_node_id=action)
+        artifacts = await store.list_artifacts(task_id=task, action_node_id=action)
+        row_ids = {str(a.artifact_id) for a in artifacts}
+        persisted_observations = [a for a in artifacts if a.artifact_type == "OBSERVATION" and isinstance(a.content, dict) and "observed_at" in a.content]
+        evidence_events = sorted({
+            item["error_code"]
+            for a in persisted_observations
+            for item in a.content.get("items", [])
+            if isinstance(item, dict) and isinstance(item.get("error_code"), str)
+        })
+        counts = Counter(
+            (a.source, a.content.get("service_id") or a.content.get("group_id") or "")
+            for a in persisted_observations
+        )
+        [execution] = snapshot.result_blocks
+        outputs = [a for a in artifacts if str(a.artifact_id) in execution.output_refs]
+        present_refs = all(
+            str(ref) in row_ids
+            for row in snapshot.ledger.items
+            for ref in row.artifact_refs
+        ) and all(ref in row_ids for ref in execution.output_refs)
+        return {
+            "case": case, "run": repetition, "db": name,
+            "execution_id": str(execution.execution_id), "outcome": outcome.code,
+            "execution_status": execution.execution_status, "end_reason": execution.end_reason,
+            "turns": budget.llm_turns, "tool_calls": budget.tool_calls, "context_needs": budget.context_needs,
+            "seconds": seconds, "task_id": str(task), "action_node_id": str(action),
+            "run_id": writer.run_id, "status_summary": execution.status_summary,
+            "output_refs": execution.output_refs, "artifact_ids": sorted(row_ids),
+            "repeat_same_tool_resource": sum(n - 1 for n in counts.values()),
+            "tool_resource_counts": {f"{tool}:{resource}": n for (tool, resource), n in counts.items()},
+            "evidence_events": evidence_events, "sandbox_equal": before == sandbox_snapshot(sessions),
+            "valid_refs": present_refs,
+            "ledger": snapshot.ledger.model_dump(mode="json"),
+            "outputs": [a.model_dump(mode="json") for a in outputs],
+        }
+    finally:
+        if server is not None and server.returncode is None:
+            server.terminate()
+            await server.wait()
+        engine.dispose()

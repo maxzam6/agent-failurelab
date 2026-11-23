@@ -1,0 +1,146 @@
+{
+  "case": "projection_writer",
+  "run": 2,
+  "db": "af_eval_29333c12c3a948bd8b9c3c6424fd938a",
+  "execution_id": "3b6cedc6-fb26-42f7-be87-8622d6e69236",
+  "outcome": "CLOSING_BUDGET_EXHAUSTED",
+  "execution_status": "UNKNOWN",
+  "end_reason": "COMPLETED",
+  "turns": 16,
+  "tool_calls": 8,
+  "context_needs": 0,
+  "seconds": 31.08,
+  "task_id": "729fb316-e5fd-472d-9007-5c60979caa49",
+  "action_node_id": "9125eb9b-c988-412d-9177-4dcecc30554c",
+  "run_id": "8f7b55af-cc3d-4d88-acab-d033dd0e035e",
+  "status_summary": "CLOSING_BUDGET_EXHAUSTED",
+  "output_refs": [
+    "231249a8-1723-4f54-be80-e66bc14885d1"
+  ],
+  "artifact_ids": [
+    "025868ab-8edc-4235-837f-0b63c89bf76c",
+    "0dbdf8f9-3caf-4f4a-8a3d-67f978e4e88f",
+    "231249a8-1723-4f54-be80-e66bc14885d1",
+    "2b352e22-c683-4861-a4a0-34e3c5af8a2a",
+    "325de515-bbff-4c41-b87e-04bde120d12e",
+    "42f5d106-fb32-465a-85ad-44155f81e4d9",
+    "55e9f27c-192a-4076-ae26-25171a5e378c",
+    "649dafe5-c0cb-4891-bde9-0be10f1dbb92",
+    "722107a8-82fe-4906-a99f-9f1046621755",
+    "82686041-3eb8-423f-9c04-bab430e72fdf",
+    "883530b4-fe00-40f0-8869-3693e1c38272",
+    "8e0f5012-8aab-419f-bb55-c90ca439e256",
+    "99e3c67d-d837-4674-a212-e5207694c3d5",
+    "b27ef596-5ec1-46b5-961d-dcc84009b5d6",
+    "ba7965aa-61c2-4841-b70f-568be4c4e350",
+    "bef9dc64-7b42-4f4a-bbad-4569cb3f346a",
+    "e9340b50-48ba-4a19-be4b-ad9239862d2e"
+  ],
+  "repeat_same_tool_resource": 2,
+  "tool_resource_counts": {
+    "get_service_health:order-projection": 1,
+    "get_consumer_group_metrics:order-consumers": 2,
+    "get_deployment_history:order-projection": 1,
+    "list_active_alerts:order-projection": 1,
+    "get_service_health:order-event-consumer": 1,
+    "get_service_dependencies:order-projection": 2
+  },
+  "evidence_events": [],
+  "sandbox_equal": true,
+  "valid_refs": true,
+  "ledger": {
+    "action_node_id": "9125eb9b-c988-412d-9177-4dcecc30554c",
+    "revision": 1,
+    "items": [
+      {
+        "item_id": "a4773b60-d00f-4864-97ea-249cab9db4b8",
+        "question": "Why is order-projection DEGRADED with projection_offset=120 while consumer group order-consumers shows lag=0?",
+        "status": "OPEN",
+        "finding": "Observation: get_service_health(order-projection) at 2026-11-23T07:01:42Z reports health=DEGRADED, projection_offset=120, deployment_id=null (artifact 025868ab-8edc-4235-837f-0b63c89bf76c). Observation: get_consumer_group_metrics(order-consumers) same timestamp reports topic order-events partition 0 committed_offset=450, high_watermark=450, lag=0, offset_to_watermark_update=0s (artifact 325de515-bbff-4c41-b87e-04bde120d12e). Hypothesis A: consumer is current and the projection materialization itself is behind (internal write/apply step), lag on Kafka does not diagnose it. Hypothesis B: projection_offset=120 is relative to a different boundary (e.g., projection store watermark / recompute backlog) unrelated to Kafka commit offsets. Gap: no logs, no deployment history, no dependencies read yet; single snapshot only, cannot state trend/duration.",
+        "artifact_refs": [
+          "025868ab-8edc-4235-837f-0b63c89bf76c",
+          "325de515-bbff-4c41-b87e-04bde120d12e"
+        ],
+        "priority": "CORE"
+      },
+      {
+        "item_id": "7ae69640-9cdd-4565-b18e-b07a71961b42",
+        "question": "Did a recent deployment of order-projection coincide with the DEGRADED state?",
+        "status": "OPEN",
+        "finding": "No deployments_seen recorded yet; get_service_health on order-projection returned deployment_id=null, so the current-deployment signal is absent. Need get_deployment_history(order-projection) to check both sides of any change.",
+        "artifact_refs": [
+          "025868ab-8edc-4235-837f-0b63c89bf76c"
+        ],
+        "priority": "FOLLOW_UP"
+      }
+    ],
+    "updated_at": "2026-11-23T07:01:48.860928Z"
+  },
+  "outputs": [
+    {
+      "artifact_id": "231249a8-1723-4f54-be80-e66bc14885d1",
+      "execution_id": "3b6cedc6-fb26-42f7-be87-8622d6e69236",
+      "artifact_type": "DECISION",
+      "source": "agent",
+      "producer_id": "investigation-evaluation",
+      "producer_kind": "AGENT",
+      "created_at": "2026-11-23T07:02:14.000397Z",
+      "content": {
+        "reason": "CLOSING_BUDGET_EXHAUSTED",
+        "status": "INCOMPLETE_INVESTIGATION",
+        "evidence": [
+          {
+            "source": "get_service_health",
+            "artifact_ref": "025868ab-8edc-4235-837f-0b63c89bf76c"
+          },
+          {
+            "source": "get_consumer_group_metrics",
+            "artifact_ref": "325de515-bbff-4c41-b87e-04bde120d12e"
+          },
+          {
+            "source": "get_deployment_history",
+            "artifact_ref": "649dafe5-c0cb-4891-bde9-0be10f1dbb92"
+          },
+          {
+            "source": "list_active_alerts",
+            "artifact_ref": "b27ef596-5ec1-46b5-961d-dcc84009b5d6"
+          },
+          {
+            "source": "get_service_health",
+            "artifact_ref": "722107a8-82fe-4906-a99f-9f1046621755"
+          },
+          {
+            "source": "get_service_dependencies",
+            "artifact_ref": "8e0f5012-8aab-419f-bb55-c90ca439e256"
+          },
+          {
+            "source": "get_service_dependencies",
+            "artifact_ref": "ba7965aa-61c2-4841-b70f-568be4c4e350"
+          },
+          {
+            "source": "get_consumer_group_metrics",
+            "artifact_ref": "883530b4-fe00-40f0-8869-3693e1c38272"
+          }
+        ],
+        "log_coverage": [],
+        "ledger_revision": 1,
+        "unresolved_items": [
+          "Why is order-projection DEGRADED with projection_offset=120 while consumer group order-consumers shows lag=0?",
+          "Did a recent deployment of order-projection coincide with the DEGRADED state?"
+        ],
+        "uncommitted_ledger_repair": null
+      },
+      "references": [
+        "025868ab-8edc-4235-837f-0b63c89bf76c",
+        "325de515-bbff-4c41-b87e-04bde120d12e",
+        "649dafe5-c0cb-4891-bde9-0be10f1dbb92",
+        "b27ef596-5ec1-46b5-961d-dcc84009b5d6",
+        "722107a8-82fe-4906-a99f-9f1046621755",
+        "8e0f5012-8aab-419f-bb55-c90ca439e256",
+        "ba7965aa-61c2-4841-b70f-568be4c4e350",
+        "883530b4-fe00-40f0-8869-3693e1c38272"
+      ],
+      "supersedes_artifact_id": null
+    }
+  ]
+}

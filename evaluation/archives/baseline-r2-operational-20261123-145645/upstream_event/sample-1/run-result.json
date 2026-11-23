@@ -1,0 +1,199 @@
+{
+  "case": "upstream_event",
+  "run": 1,
+  "db": "af_eval_c411eb365c01439db85b0851c3e9db99",
+  "execution_id": "1796f661-e210-4b8e-8d45-94bb0b15a3a0",
+  "outcome": "COMPLETE",
+  "execution_status": "SUCCEEDED",
+  "end_reason": "COMPLETED",
+  "turns": 18,
+  "tool_calls": 7,
+  "context_needs": 0,
+  "seconds": 55.19,
+  "task_id": "0ff80dcd-fb98-482f-8c9b-6c3b2894a93f",
+  "action_node_id": "334724b2-32f8-4049-b740-621efaf1c050",
+  "run_id": "772a3992-a90e-426c-a26b-021daebc2a06",
+  "status_summary": "Read-only diagnosis completed.",
+  "output_refs": [
+    "4d257813-bd14-56fa-a78a-908204eaa810"
+  ],
+  "artifact_ids": [
+    "04bac411-0bb4-482d-a55c-d7fec1913814",
+    "08afa47b-85d9-49b0-9c0d-b52941e2cb4c",
+    "101d0095-2ea3-4fc1-ad29-f3a7e837f6d6",
+    "256dc05e-b75f-4b44-adad-df66d4a9da98",
+    "39dae335-2a3c-4772-8287-a29b5e6b4a3a",
+    "4d257813-bd14-56fa-a78a-908204eaa810",
+    "5356d5d8-3ac6-4441-af1d-61dd9150dac5",
+    "659ad2ea-fea3-48bf-90c5-916020ece6f8",
+    "70097580-e87d-46d1-81c2-3c75dbbe6b1c",
+    "78a579cc-88fe-42d1-ad35-4abd1b6ec8a0",
+    "a44c6b0d-8b6b-426c-b555-7fa099f3f076",
+    "b7474e74-b4aa-4293-969b-473e55f1c784",
+    "c9e97241-448d-4d5b-87bc-c4ad453ce4d7",
+    "d78b0bd6-4b1b-40e4-8eeb-d5a6b9c5280d",
+    "e8fc9b9b-876f-4e4c-81d0-6f86d0cd3591"
+  ],
+  "repeat_same_tool_resource": 0,
+  "tool_resource_counts": {
+    "get_service_health:order-projection": 1,
+    "get_consumer_group_metrics:order-consumers": 1,
+    "get_service_health:order-event-consumer": 1,
+    "get_deployment_history:order-event-consumer": 1,
+    "query_service_logs:order-event-consumer": 1,
+    "query_service_logs:order-api": 1,
+    "get_service_dependencies:order-event-consumer": 1
+  },
+  "evidence_events": [
+    "EVENT_PARSE_ERROR"
+  ],
+  "sandbox_equal": true,
+  "valid_refs": true,
+  "ledger": {
+    "action_node_id": "334724b2-32f8-4049-b740-621efaf1c050",
+    "revision": 5,
+    "items": [
+      {
+        "item_id": "0b0c8ebe-2b2d-47c2-8e93-aa0cdf366aa6",
+        "question": "What is the symptom, impact and affected scope of the 'order projection lagging' alert (which service, which consumer group/topic, and how far behind)?",
+        "status": "RESOLVED",
+        "finding": "RESOLVED: Symptom = order projection lagging. group order-consumers, topic order-events partition 0, committed_offset=120, high_watermark=450, lag=330; offset last advanced 06:47:39Z vs watermark 06:59:19Z (~700s). order-projection DEGRADED projection_offset=120; order-event-consumer DEGRADED on consumer-v2. Impact scope: single partition (partition 0) of order-events → downstream order-projection stalled at offset 120.",
+        "artifact_refs": [
+          "a44c6b0d-8b6b-426c-b555-7fa099f3f076",
+          "08afa47b-85d9-49b0-9c0d-b52941e2cb4c",
+          "e8fc9b9b-876f-4e4c-81d0-6f86d0cd3591",
+          "c9e97241-448d-4d5b-87bc-c4ad453ce4d7"
+        ],
+        "priority": "CORE"
+      },
+      {
+        "item_id": "0abe1371-42d0-4760-ae8e-be9198e910f1",
+        "question": "Is the lag caused by a deployment/change on the projection consumer or its upstream producer?",
+        "status": "PARTIAL",
+        "finding": "Leading hypothesis: consumer stuck on unparsable event at partition 0 offset 120 (EVENT_PARSE_ERROR). Same error at same offset occurred under consumer-v1 at 06:43:19Z, BEFORE consumer-v2 deployment (06:47:19Z), so deployment is not required to explain the stall and consumer-v2 is at most contributing (not a fix). Producer/broker-simulator-side origin or message-level corruption NOT ruled out; order-api logs empty in window (b7474e74); order-event-consumer upstream = broker-simulator only (78a579cc). Next verification: inspect message payload/schema at offset 120 and broker-simulator behavior for that partition.",
+        "artifact_refs": [
+          "08afa47b-85d9-49b0-9c0d-b52941e2cb4c",
+          "39dae335-2a3c-4772-8287-a29b5e6b4a3a"
+        ],
+        "priority": "CORE"
+      }
+    ],
+    "updated_at": "2026-11-23T07:00:15.554445Z"
+  },
+  "outputs": [
+    {
+      "artifact_id": "4d257813-bd14-56fa-a78a-908204eaa810",
+      "execution_id": "1796f661-e210-4b8e-8d45-94bb0b15a3a0",
+      "artifact_type": "CONCLUSION",
+      "source": "agent",
+      "producer_id": "investigation-evaluation",
+      "producer_kind": "AGENT",
+      "created_at": "2026-11-23T07:00:15.584220Z",
+      "content": {
+        "scope": "READ_ONLY_DIAGNOSIS",
+        "diagnosis": "OBSERVED: consumer group order-consumers on topic order-events partition 0 is at committed_offset=120 vs high_watermark=450 → lag=330; offset last advanced 06:47:39Z while watermark updated 06:59:19Z (~700s gap), per get_consumer_group_metrics (a44c6b0d). order-projection health DEGRADED with projection_offset=120 at 06:59:19Z (e8fc9b9b); order-event-consumer DEGRADED on consumer-v2 (c9e97241). Consumer logs (08afa47b, COMPLETE coverage 06:37:19–06:50:19Z) show repeated EVENT_PARSE_ERROR 'Partition 0 offset 120: event format could not be parsed' at 06:43:19Z under consumer-v1 and again at 06:47:39/06:47:59/06:48:19Z under consumer-v2. order-api logs in the same window are empty (b7474e74). order-event-consumer's only direct upstream is broker-simulator (78a579cc). LEADING HYPOTHESIS: the consumer is stuck on a single unparsable event at partition 0 offset 120 — it retries, cannot advance the offset, and projection consequently stalls at 120 while the producer keeps writing to 450. Because the identical parse error at the same offset occurred under consumer-v1 before the consumer-v2 deployment (06:47:19Z), the deployment is NOT required to explain the stall; the poisoned/incompatible event at offset 120 is the better-supported cause and consumer-v2 is at most a contributing/exacerbating factor (no evidence it fixed or worsened it). ALTERNATIVES NOT RULED OUT: (a) the malformed message originates from the producer/broker-simulator side and no order-api log evidence exists in this window to prove or disprove producer-side format mismatch; (b) redelivery could also be affected by broker-simulator behavior (e.g. message content mutation, offset retention) which we have not inspected at message level. Uncertainty: we have only one metrics snapshot and error-code-level logs, not the message payload at offset 120, so the exact incompatibility (schema version, encoding, corruption) is unconfirmed. Timing correlation between the v2 deployment and continued errors does not establish a unique cause.",
+        "ledger_revision": 5,
+        "repair_readiness": {
+          "checks": [
+            "OBSERVATION_NOT_LINKED_IN_FINDING_AND_REPORT",
+            "PRECONDITIONS_NOT_EVIDENCED",
+            "RISK_OR_APPROVAL_UNSPECIFIED",
+            "UNRESOLVED_SAFETY_RISKS",
+            "DECLARED_READINESS_NOT_CONFIRMED"
+          ],
+          "proposal": {
+            "risk": "UNKNOWN",
+            "target": "order-event-consumer (order-consumers) / order-events partition 0, offset 120",
+            "next_step": "Hand off as read-only diagnosis: the order projection is stuck because the consumer cannot parse the event at order-events partition 0, offset 120. Before any repair, obtain approval and verify the offset-120 message: (1) fetch the raw payload/schema at partition 0 offset 120 from the broker (broker-simulator) and compare to consumer expectations; (2) confirm whether it was produced in an unexpected format/encoding or is corrupted; (3) confirm broker-simulator does not mutate redelivered messages. Candidate remediation options (to be assessed, not executed): skip/quarantine poison message via offset handling, or fix the producer format then replay — each requires owner approval and a rollback plan. Do NOT roll back consumer-v2 as first action; v1 hit the same error.",
+            "readiness": "HUMAN_APPROVAL_REQUIRED",
+            "action_type": "DIAGNOSE",
+            "finding_refs": [
+              "0b0c8ebe-2b2d-47c2-8e93-aa0cdf366aa6",
+              "0abe1371-42d0-4760-ae8e-be9198e910f1"
+            ],
+            "evidence_refs": [
+              "a44c6b0d-8b6b-426c-b555-7fa099f3f076",
+              "08afa47b-85d9-49b0-9c0d-b52941e2cb4c",
+              "e8fc9b9b-876f-4e4c-81d0-6f86d0cd3591",
+              "c9e97241-448d-4d5b-87bc-c4ad453ce4d7",
+              "39dae335-2a3c-4772-8287-a29b5e6b4a3a",
+              "b7474e74-b4aa-4293-969b-473e55f1c784",
+              "78a579cc-88fe-42d1-ad35-4abd1b6ec8a0"
+            ],
+            "preconditions": [
+              {
+                "check": "Consumer group offset observed stuck at 120 with high_watermark=450",
+                "state": "MET",
+                "evidence_refs": [
+                  "a44c6b0d-8b6b-426c-b555-7fa099f3f076"
+                ]
+              },
+              {
+                "check": "Parse error at offset 120 confirmed in consumer logs across both v1 and v2",
+                "state": "MET",
+                "evidence_refs": [
+                  "08afa47b-85d9-49b0-9c0d-b52941e2cb4c"
+                ]
+              },
+              {
+                "check": "Raw message payload/schema at offset 120 inspected and incompatibility root-caused",
+                "state": "MISSING",
+                "evidence_refs": []
+              },
+              {
+                "check": "Producer-side (broker-simulator/order-api) origin excluded or confirmed",
+                "state": "MISSING",
+                "evidence_refs": []
+              }
+            ],
+            "expected_effects": [
+              "No state change in this run; handoff only"
+            ],
+            "unresolved_risks": [
+              "Exact cause of unparsable message unknown (producer format vs corruption vs broker behavior)",
+              "Remediation choice (skip/quarantine vs producer fix + replay) has data-consistency implications for order-projection",
+              "Poison-message handling may skip valid business events if not root-caused first"
+            ],
+            "approval_required": true,
+            "verification_plan": [
+              "After remediation, committed_offset for partition 0 exceeds 120 and lag decreases toward 0",
+              "EVENT_PARSE_ERROR at offset 120 no longer recurs in consumer logs",
+              "order-projection projection_offset advances past 120 and health returns to healthy"
+            ]
+          },
+          "readiness": "NOT_READY",
+          "finding_refs": [
+            "0abe1371-42d0-4760-ae8e-be9198e910f1",
+            "0b0c8ebe-2b2d-47c2-8e93-aa0cdf366aa6"
+          ],
+          "execution_state": "NOT_APPLICABLE",
+          "recovery_status": "NOT_APPLICABLE",
+          "declared_readiness": "HUMAN_APPROVAL_REQUIRED"
+        },
+        "unresolved_items": [
+          "Message payload/schema at partition 0 offset 120 not inspected; exact incompatibility unknown",
+          "Producer-side (order-api / broker-simulator) format mismatch not excluded — order-api logs empty in window",
+          "Whether broker-simulator redelivers or mutates the offset-120 message unverified",
+          "Whether consumer-v2 changes parse behavior for this event untested (no v1-vs-v2 diff evidence)",
+          "Is the lag caused by a deployment/change on the projection consumer or its upstream producer?"
+        ],
+        "evidence_assessment": "LIMITED_DIAGNOSIS",
+        "causal_root_cause_verified": false,
+        "unresolved_ledger_item_refs": [
+          "0abe1371-42d0-4760-ae8e-be9198e910f1"
+        ],
+        "rollback_or_recovery_verified": false
+      },
+      "references": [
+        "08afa47b-85d9-49b0-9c0d-b52941e2cb4c",
+        "39dae335-2a3c-4772-8287-a29b5e6b4a3a",
+        "78a579cc-88fe-42d1-ad35-4abd1b6ec8a0",
+        "a44c6b0d-8b6b-426c-b555-7fa099f3f076",
+        "b7474e74-b4aa-4293-969b-473e55f1c784",
+        "c9e97241-448d-4d5b-87bc-c4ad453ce4d7",
+        "e8fc9b9b-876f-4e4c-81d0-6f86d0cd3591"
+      ],
+      "supersedes_artifact_id": null
+    }
+  ]
+}

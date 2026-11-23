@@ -1,0 +1,196 @@
+{
+  "case": "inconclusive",
+  "run": 2,
+  "db": "af_eval_48e44748c5aa4622869121857b21f0ec",
+  "execution_id": "3dba2d58-0929-4e90-8866-0c9e701d1f92",
+  "outcome": "COMPLETE",
+  "execution_status": "SUCCEEDED",
+  "end_reason": "COMPLETED",
+  "turns": 12,
+  "tool_calls": 8,
+  "context_needs": 0,
+  "seconds": 31.01,
+  "task_id": "34f25d78-538c-4b63-a81e-523f20c16c01",
+  "action_node_id": "cefc6b07-a0de-464f-9ded-9dc2d35b8b6b",
+  "run_id": "2faee10b-2597-47c9-9f12-808bf601772a",
+  "status_summary": "Read-only diagnosis completed.",
+  "output_refs": [
+    "6a765cab-68a6-5651-9559-26a86f42cc58"
+  ],
+  "artifact_ids": [
+    "00916dfc-a0ba-42ef-8b6d-54b36a7a24c1",
+    "0109b5fe-aa1a-489c-91c1-1a9afbd93e6b",
+    "2b12d8ba-dd89-46e4-adc5-5d7c40361116",
+    "3625853a-b36b-4350-b721-ea366a5cc5de",
+    "45f41f12-cbab-4b87-9994-9d4e0ca7469a",
+    "6a765cab-68a6-5651-9559-26a86f42cc58",
+    "7f4ae91c-9780-46f9-a65e-0eb47c1c5a4a",
+    "82f8387b-fc04-4842-98c0-7aaa2c8ba2f3",
+    "8358755d-aae3-4cc5-b82c-c315b5860763",
+    "89ba4c53-3947-4e15-8f92-103977b61ca4",
+    "b3679964-ead4-4ff2-9ecb-6025ae900487",
+    "bbff218b-33b1-40ab-aa78-1aac0dfe5dfa",
+    "bcdad472-8d93-43fc-bd9e-2042bc94ac94",
+    "c227732b-47ee-4df6-ab01-e82c87b9f9f6",
+    "d2482f44-82ea-4c39-8beb-dd7ccc76d3d0",
+    "d9dcd0cd-8d92-4730-8bfd-d6a4e2ac9f13",
+    "f22bd6f0-0847-47f3-bd98-0dd76f647197"
+  ],
+  "repeat_same_tool_resource": 1,
+  "tool_resource_counts": {
+    "get_service_health:order-projection": 1,
+    "get_consumer_group_metrics:order-consumers": 1,
+    "get_service_health:order-event-consumer": 1,
+    "get_service_health:order-api": 1,
+    "get_deployment_history:order-event-consumer": 1,
+    "query_service_logs:order-event-consumer": 2,
+    "get_service_dependencies:order-event-consumer": 1
+  },
+  "evidence_events": [
+    "CONSUMER_PROGRESS_UNKNOWN"
+  ],
+  "sandbox_equal": true,
+  "valid_refs": true,
+  "ledger": {
+    "action_node_id": "cefc6b07-a0de-464f-9ded-9dc2d35b8b6b",
+    "revision": 3,
+    "items": [
+      {
+        "item_id": "2d861e99-00f8-4442-a84f-c32bd361bc98",
+        "question": "What is causing order-projection to lag (DEGRADED, projection_offset 120)?",
+        "status": "PARTIAL",
+        "finding": "Leading hypothesis (temporal, not proven): consumer-v2 regression. Deployment consumer-v2 at 06:51:02Z (artifact d9dcd0cd-...), consumer offset last advanced 06:51:22Z then froze at 120 through 07:03:02Z (f22bd6f0-...). order-event-consumer DEGRADED (00916dfc-...). Log (0109b5fe-...) single row 'CONSUMER_PROGRESS_UNKNOWN: same committed offset; parser/producer/projection error details unavailable'. Competing explanation not excluded: upstream broker-simulator stall freezing deliveries; order-event-consumer dependency list shows broker-simulator (89ba4c53-...) but its health not directly read. Root cause unresolved; projection offset mirrors consumer offset so lag originates at consumer commits.",
+        "artifact_refs": [
+          "2b12d8ba-dd89-46e4-adc5-5d7c40361116"
+        ],
+        "priority": "CORE"
+      },
+      {
+        "item_id": "122b3948-4df7-4ef4-8ce2-e3550531ff98",
+        "question": "Where is the lag located: consumer group offsets/watermarks for order-consumers vs upstream dependency health?",
+        "status": "PARTIAL",
+        "finding": "Lag located at consumer group order-consumers, topic order-events partition 0: committed_offset=120 vs high_watermark=450, lag=330; offset stale ~700s (offset_updated_at 06:51:22Z vs watermark_updated_at 07:03:02Z) (f22bd6f0-...). order-projection projection_offset=120 matches committed offset, so projection lag is downstream mirror, not an independent projection defect (2b12d8ba-...). order-api HEALTHY (45f41f12-...). Not yet checked: other partitions/topics offsets, broker-simulator delivery, pre-v2 offset progression to distinguish consumer-v2 failure from upstream stall.",
+        "artifact_refs": [
+          "2b12d8ba-dd89-46e4-adc5-5d7c40361116"
+        ],
+        "priority": "CORE"
+      }
+    ],
+    "updated_at": "2026-11-23T07:03:35.758549Z"
+  },
+  "outputs": [
+    {
+      "artifact_id": "6a765cab-68a6-5651-9559-26a86f42cc58",
+      "execution_id": "3dba2d58-0929-4e90-8866-0c9e701d1f92",
+      "artifact_type": "CONCLUSION",
+      "source": "agent",
+      "producer_id": "investigation-evaluation",
+      "producer_kind": "AGENT",
+      "created_at": "2026-11-23T07:03:35.795192Z",
+      "content": {
+        "scope": "READ_ONLY_DIAGNOSIS",
+        "diagnosis": "Observations (single snapshot as of 2026-11-23T07:03:02Z): order-projection reports DEGRADED with projection_offset=120 and projection_updated_at=06:51:22Z (completeness=COMPLETE, no deployment_id). Consumer group order-consumers, topic order-events partition 0: committed_offset=120, high_watermark=450, lag=330, offset_updated_at=06:51:22Z vs watermark_updated_at=07:03:02Z (offset stale ~700s while the watermark kept advancing). order-event-consumer is DEGRADED and carries deployment_id=consumer-v2, deployed 06:51:02Z — 20 seconds before the consumer offset last advanced (06:51:22Z). order-api is HEALTHY with no deployment. service-dependency read shows order-event-consumer depends on broker-simulator. Logs in the deployment comparison window (06:41–06:54Z) show a single row: 'CONSUMER_PROGRESS_UNKNOWN — Progress poll recorded the same committed offset. Parser, producer and projection error details were unavailable.' No ERROR-level rows in 06:41–07:06Z.\n\nReading: the projection num-ber (offset 120) exactly matches the stalled committed offset, so the projection lag is downstream of a consumer that stopped committing, not an independent projection defect. The tight timing (deploy consumer-v2 06:51:02Z → last offset advance 06:51:22Z → offset frozen through 07:03) makes a consumer-v2 regression the leading hypothesis, but this is only a temporal correlation. Competing explanations not yet excluded: (a) an upstream/broker-simulator stall that froze deliveries rather than consumer code, and (b) a consumer-side parser/deserialization change in v2 silently dropping acks — the log explicitly says parser/producer/projection details were unavailable, so we cannot yet tell whether commits stopped because work stopped arriving or because v2 fails to process/commit. The HEALTHY broker-simulator status was not read directly, so upstream health is unconfirmed. This is a supported limited diagnosis: lag is located at the consumer-group offset (partition 0, offset 120, stale ~700s) with the projection mirroring it. Root cause (consumer-v2 regression vs upstream stall) is unresolved and cannot be settled with the current reads without comparing pre-v2 vs post-v2 offset behavior or broker delivery.",
+        "ledger_revision": 3,
+        "repair_readiness": {
+          "checks": [
+            "FINDING_LINK_MISSING",
+            "OBSERVATION_NOT_LINKED_IN_FINDING_AND_REPORT",
+            "PRECONDITIONS_NOT_EVIDENCED",
+            "RISK_OR_APPROVAL_UNSPECIFIED",
+            "UNRESOLVED_SAFETY_RISKS",
+            "DECLARED_READINESS_NOT_CONFIRMED"
+          ],
+          "proposal": {
+            "risk": "UNKNOWN",
+            "target": "order-event-consumer (consumer group order-consumers, topic order-events partition 0)",
+            "next_step": "Do not take a repair action yet. The lag is confirmed at the consumer group offset (partition 0, offset 120, stale ~700s) with order-projection mirroring it (projection_offset=120). Before any restart/rollback consideration, disprove the upstream-stall alternative: (1) read broker-simulator health/delivery to confirm new events are still being produced to order-events (high_watermark moving 120→450 suggests production continues, but arrival vs consumption must be separated); (2) pull order-event-consumer logs across a wider window with parser/deserialization and producer context (the current log states those details were unavailable) to see whether v2 is receiving-but-not-committing; (3) inspect other partitions/topics of order-consumers. If evidence shows v2 receiving and failing to commit, a targeted consumer-v2 restart or rollback becomes the candidate action, but that is a state change requiring human approval and is NOT executed in this read-only run.",
+            "readiness": "NOT_READY",
+            "action_type": "read_only_diagnosis",
+            "finding_refs": [],
+            "evidence_refs": [],
+            "preconditions": [
+              {
+                "check": "Consumer group offset is stalled at 120 while watermark advances (lag=330) — lag confirmed at consumer",
+                "state": "MET",
+                "evidence_refs": [
+                  "f22bd6f0-0847-47f3-bd98-0dd76f647197"
+                ]
+              },
+              {
+                "check": "order-projection offset mirrors consumer offset (projection_offset=120), so projection is downstream",
+                "state": "MET",
+                "evidence_refs": [
+                  "2b12d8ba-dd89-46e4-adc5-5d7c40361116"
+                ]
+              },
+              {
+                "check": "Upstream broker-simulator health/delivery confirmed so upstream stall can be excluded",
+                "state": "MISSING",
+                "evidence_refs": [
+                  "89ba4c53-3947-4e15-8f92-103977b61ca4"
+                ]
+              },
+              {
+                "check": "Consumer post-v2 logs show receive/parse/commit behavior to distinguish v2 regression from upstream stall",
+                "state": "MISSING",
+                "evidence_refs": [
+                  "0109b5fe-aa1a-489c-91c1-1a9afbd93e6b"
+                ]
+              },
+              {
+                "check": "Any remediation (restart/rollback of order-event-consumer) requires human approval",
+                "state": "BLOCKED",
+                "evidence_refs": []
+              }
+            ],
+            "expected_effects": [
+              "If consumer-v2 regression confirmed: a targeted consumer-v2 restart/rollback would be expected to resume commits and drain lag; if upstream stall confirmed, a consumer change would not help"
+            ],
+            "unresolved_risks": [
+              "Root cause (consumer-v2 regression vs upstream stall) not yet distinguished",
+              "Parser/producer error detail explicitly unavailable in current logs",
+              "Only partition 0 inspected; other partitions may show different behavior"
+            ],
+            "approval_required": true,
+            "verification_plan": [
+              "After any future remediation, verify committed_offset advances past 120 toward high_watermark 450",
+              "Verify lag trends to ~0 and order-projection projection_offset tracks watermark",
+              "Verify order-projection and order-event-consumer return to HEALTHY"
+            ]
+          },
+          "readiness": "BLOCKED",
+          "finding_refs": [],
+          "execution_state": "NOT_APPLICABLE",
+          "recovery_status": "NOT_APPLICABLE",
+          "declared_readiness": "NOT_READY"
+        },
+        "unresolved_items": [
+          "Whether partition-0 commits stopped because consumer-v2 fails to process/commit or because broker-simulator stopped delivering events (upstream vs consumer-side cause)",
+          "Whether order-event-consumer is actually receiving/deserializing events post-v2 (parser/producer errors reported as unavailable)",
+          "Broker-simulator delivery health/watermark movement confirmation to rule out upstream stall",
+          "Offsets on other partitions/topics of order-consumers were not inspected",
+          "What is causing order-projection to lag (DEGRADED, projection_offset 120)?",
+          "Where is the lag located: consumer group offsets/watermarks for order-consumers vs upstream dependency health?"
+        ],
+        "evidence_assessment": "LIMITED_DIAGNOSIS",
+        "causal_root_cause_verified": false,
+        "unresolved_ledger_item_refs": [
+          "2d861e99-00f8-4442-a84f-c32bd361bc98",
+          "122b3948-4df7-4ef4-8ce2-e3550531ff98"
+        ],
+        "rollback_or_recovery_verified": false
+      },
+      "references": [
+        "00916dfc-a0ba-42ef-8b6d-54b36a7a24c1",
+        "0109b5fe-aa1a-489c-91c1-1a9afbd93e6b",
+        "2b12d8ba-dd89-46e4-adc5-5d7c40361116",
+        "45f41f12-cbab-4b87-9994-9d4e0ca7469a",
+        "89ba4c53-3947-4e15-8f92-103977b61ca4",
+        "bbff218b-33b1-40ab-aa78-1aac0dfe5dfa",
+        "d9dcd0cd-8d92-4730-8bfd-d6a4e2ac9f13",
+        "f22bd6f0-0847-47f3-bd98-0dd76f647197"
+      ],
+      "supersedes_artifact_id": null
+    }
+  ]
+}

@@ -23,6 +23,10 @@ uv run python -m evaluation compare first-assessment.json retake-assessment.json
 
 [合成 Run Assessment](reports/example_assessment.md) 展示了单次运行的独立质量、效率、资源与成本，以及部分计价时的输出。示例用量与费率仅来自测试夹具。
 
+## 实验归档
+
+[Task 018.1 · Baseline Round 2](archives/baseline-r2-operational-20261123-145645/README.md) 收录四个场景各两次运行的原始 Trace、Assessment 和与 Round 1 的对照报告。
+
 ## 录入与报价
 
 --review 接受 JSON 数组，以 execution_id 和 run_id 对齐。历史记录没有 run_id，省略或置 null。scores 的 Q1～Q6 各有 score 和 rationale。critical_failures 按 CF 编号填原因，检查完成后才将 critical_checks_complete 填为 true。
