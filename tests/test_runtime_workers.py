@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, Mock
 from uuid import UUID, uuid4
 
 import pytest
+from clock_timeline import Timeline
 from sqlalchemy.orm import Session, sessionmaker
 
 from agent import context_service
@@ -81,6 +82,7 @@ async def test_worker_cleanup_controls_cancellation_and_retry(
     runtime = PostgresRuntime(
         sessions,
         actor_id="test",
+        clock=Timeline().instance(sessions),
         worker_cleanup_timeout_seconds=0.2 if outcome == "cleanup_unconfirmed" else 2,
     )
     scope = ContextScope(

@@ -7,6 +7,7 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
+from clock_timeline import clock_for
 from sqlalchemy import text, update
 from test_preflight_capture import request, submit
 
@@ -37,7 +38,7 @@ async def start(database):
     engine, sessions = database
     with sessions() as session:
         assert int(session.scalar(text("SHOW server_version_num"))) // 10000 == 17
-    lab = await prepare(sessions, seed_sandbox=True)
+    lab = await prepare(sessions, seed_sandbox=True, clock=clock_for(sessions))
     assert (
         await lab.permissions.initialize(lab.task, lab.demand)
     ).outcome == "APPROVED"
@@ -173,8 +174,8 @@ async def test_complete_recheck_allows_normal_permission_flow(clock_database, ki
 
 
 @pytest.mark.parametrize("kind", ["deployment", "projection", "after_reviewer"])
-async def test_relevant_change_invalidates_and_recaptures(clock_database, kind):
-    lab, site = await start(clock_database)
+async def test_relevant_change_invalidates_and_recaptures(sandbox_database, kind):
+    lab, site = await start(sandbox_database)
     previous = lab.published_snapshot
     assert previous.capture
     if kind == "deployment":
@@ -436,7 +437,7 @@ async def test_window_keeps_original_upper_bound_during_commit(
 
 async def test_initial_scope_checks_events_before_any_grant(clock_database):
     _, sessions = clock_database
-    lab = await prepare(sessions, seed_sandbox=True)
+    lab = await prepare(sessions, seed_sandbox=True, clock=clock_for(sessions))
     contract = lab.repair.assess(lab.attempt.proposal).effect_contract
     assert contract
     demand = lab.demand.model_copy(

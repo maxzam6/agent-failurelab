@@ -1,95 +1,124 @@
-"""Isolated real PostgreSQL fixture shared by Runtime and Agent integration tests."""
+"""Isolated PostgreSQL fixtures for Runtime, Agent, and Sandbox tests."""
 
 import os
-import subprocess
-import sys
-from collections.abc import Iterator
-from uuid import uuid4
+from collections.abc import Generator
+from contextlib import contextmanager
+from datetime import datetime
 
 import pytest
-from psycopg import sql
-from sqlalchemy import Engine
+from clock_timeline import Timeline
+from postgres_test_db import PostgresTemplate
+from sqlalchemy import Engine, make_url
 from sqlalchemy.orm import Session, sessionmaker
 
+from agent import context_service, graph, orchestrator
 from runtime.database import DatabaseSettings, create_database
+from sandbox import observations, seed
+from sandbox.database import _sessions
+
+Database = tuple[Engine, sessionmaker[Session]]
 
 
-@pytest.fixture(scope="module")
-def database() -> Iterator[tuple[Engine, sessionmaker[Session]]]:
-    url = os.getenv("RUNTIME_TEST_DATABASE_URL")
-    if not url:
+@pytest.fixture(scope="session")
+def postgres_admin() -> Generator[Engine]:
+    configured_url = os.getenv("RUNTIME_TEST_DATABASE_URL")
+    if not configured_url:
         pytest.skip(
             "Set RUNTIME_TEST_DATABASE_URL to a dedicated local PostgreSQL test server"
         )
-    engine, _ = create_database(DatabaseSettings(url))
-    if not (engine.url.database or "").endswith("_test") or engine.url.host not in {
-        "127.0.0.1",
-        "localhost",
-    }:
+    url = make_url(configured_url)
+    if (
+        not (url.database or "").endswith("_test")
+        or url.host
+        not in {
+            "127.0.0.1",
+            "localhost",
+        }
+        or url.query.keys() & {"host", "hostaddr", "port", "dbname", "service"}
+    ):
         raise ValueError("Tests require an explicitly named local *_test database")
-    name = "af_test_" + uuid4().hex
-    # 不复用开发数据库：创建本次测试专属空库。
-    raw = engine.raw_connection()
+    admin, _ = create_database(DatabaseSettings(configured_url))
     try:
-        connection = raw.driver_connection
-        assert connection is not None
-        connection.autocommit = True
-        connection.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
+        yield admin
     finally:
-        raw.close()
-    test_url = engine.url.set(database=name).render_as_string(hide_password=False)
-    env = dict(os.environ, DATABASE_URL=test_url)
+        admin.dispose()
 
-    for _ in range(2):
-        subprocess.run(
-            [sys.executable, "-m", "alembic", "upgrade", "head"],
-            env=env,
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-    subprocess.run(
-        [sys.executable, "-m", "alembic", "check"],
-        env=env,
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    test_engine, sessions = create_database(DatabaseSettings(test_url))
-    try:
-        yield test_engine, sessions
-    finally:
-        test_engine.dispose()
-        engine.dispose()
-    # 保留测试库便于审查；不删除任何已有数据或 Docker volume。
+
+@pytest.fixture(scope="session")
+def postgres_template(postgres_admin: Engine) -> Generator[PostgresTemplate]:
+    with PostgresTemplate.create(postgres_admin) as template:
+        yield template
 
 
 @pytest.fixture
-def clock_database(database):
-    """Fresh watermark per injected timeline; clone the already migrated test template."""
-    engine, _ = database
-    engine.dispose()
-    url = os.environ["RUNTIME_TEST_DATABASE_URL"]
-    admin, _ = create_database(DatabaseSettings(url))
-    # Keep clones compatible with the isolated Sandbox app name guard.
-    name = "af_test_" + uuid4().hex
-    try:
-        with admin.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
-            template = engine.url.database
-            assert template and template.startswith("af_test_")
-            conn.exec_driver_sql(
-                sql.SQL("CREATE DATABASE {} TEMPLATE {}")
-                .format(sql.Identifier(name), sql.Identifier(template))
-                .as_string()
-            )
-        isolated, sessions = create_database(
-            DatabaseSettings(
-                admin.url.set(database=name).render_as_string(hide_password=False)
-            )
-        )
+def test_time(monkeypatch: pytest.MonkeyPatch) -> Timeline:
+    timeline = Timeline(automatic=True)
+
+    class FixtureDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            now = timeline.now()
+            return now.replace(tzinfo=None) if tz is None else now.astimezone(tz)
+
+    for module in (context_service, graph, orchestrator, seed):
+        monkeypatch.setattr(module, "datetime", FixtureDatetime)
+
+    original_observation = observations._observation
+
+    def timed_observation(*args, **kwargs):
+        # Leave Sandbox cursor decoding and its datetime type checks intact.
+        return original_observation(*args, **kwargs) | {
+            "observed_at": timeline.now().isoformat()
+        }
+
+    monkeypatch.setattr(observations, "_observation", timed_observation)
+    return timeline
+
+
+@contextmanager
+def _timed_clone(
+    postgres_template: PostgresTemplate, test_time: Timeline
+) -> Generator[Database]:
+    with postgres_template.clone() as isolated:
+        engine, sessions = isolated
+        name = engine.url.database
+        assert name is not None
+        stop_sql_clock = test_time.route_sql_clock(name)
         try:
-            yield isolated, sessions
+            sessions.configure(
+                info={"test_runtime_clock": test_time.instance(sessions)}
+            )
+            yield isolated
         finally:
-            isolated.dispose()
+            stop_sql_clock()
+
+
+@pytest.fixture
+def database(
+    postgres_template: PostgresTemplate, test_time: Timeline
+) -> Generator[Database]:
+    with _timed_clone(postgres_template, test_time) as isolated:
+        yield isolated
+
+
+@pytest.fixture
+def clock_database(
+    postgres_template: PostgresTemplate, test_time: Timeline
+) -> Generator[Database]:
+    with _timed_clone(postgres_template, test_time) as isolated:
+        yield isolated
+
+
+@pytest.fixture
+def sandbox_database(clock_database: Database) -> Generator[Database]:
+    engine, _ = clock_database
+    readers = _sessions(engine.url.render_as_string(hide_password=False))
+    try:
+        yield clock_database
     finally:
-        admin.dispose()
+        # The Sandbox test app owns its writer pool. Close the shared reader pool
+        # before the cloned database is dropped.
+        reader_engine = readers.kw["bind"]
+        assert isinstance(reader_engine, Engine)
+        reader_engine.dispose()
+        _sessions.cache_clear()

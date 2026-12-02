@@ -1,10 +1,11 @@
 """真实 PostgreSQL 集成测试；每次会话新建专用数据库，不清空已有库。"""
 
 import asyncio
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 from uuid import UUID, uuid4
 
 import pytest
+from clock_timeline import TEST_UTC, clock_for
 from sqlalchemy import Connection, Engine, event, select, text
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.orm import Mapper, Session, sessionmaker
@@ -61,7 +62,12 @@ def anyio_backend() -> str:
 
 @pytest.fixture
 def runtime(database: tuple[Engine, sessionmaker[Session]]) -> PostgresRuntime:
-    return PostgresRuntime(database[1], actor_id="integration-test", lease_seconds=30)
+    return PostgresRuntime(
+        database[1],
+        actor_id="integration-test",
+        lease_seconds=30,
+        clock=clock_for(database[1]),
+    )
 
 
 async def setup_action(
@@ -348,7 +354,7 @@ async def test_artifact_append_references_and_immutable_history(
         source="test",
         producer_id="integration-test",
         producer_kind="AGENT",
-        created_at=datetime.now(UTC),
+        created_at=TEST_UTC,
         content={},
         references=[],
     )
@@ -473,7 +479,9 @@ async def test_cross_task_access_rejected(
     database: Database, runtime: PostgresRuntime
 ) -> None:
     task, _, action = await setup_action(runtime)
-    stranger = PostgresRuntime(database[1], actor_id="someone-else")
+    stranger = PostgresRuntime(
+        database[1], actor_id="someone-else", clock=clock_for(database[1])
+    )
     with pytest.raises(PermissionError):
         await stranger.read_context(task_id=task, action_node_id=action)
 
@@ -592,7 +600,7 @@ async def test_expired_lease_cannot_renew_or_append(
         source="test",
         producer_id="integration-test",
         producer_kind="AGENT",
-        created_at=datetime.now(UTC),
+        created_at=TEST_UTC,
         content={},
         references=[],
     )
@@ -612,7 +620,7 @@ async def test_artifact_cross_task_and_producer_claim(runtime: PostgresRuntime) 
         source="test",
         producer_id="integration-test",
         producer_kind="AGENT",
-        created_at=datetime.now(UTC),
+        created_at=TEST_UTC,
         content={},
         references=[],
     )
@@ -694,7 +702,7 @@ async def test_revision_and_artifact_delete_are_rejected(
         source="test",
         producer_id="integration-test",
         producer_kind="AGENT",
-        created_at=datetime.now(UTC),
+        created_at=TEST_UTC,
         content={},
         references=[],
     )
@@ -757,7 +765,9 @@ async def test_database_rejects_completed_execution_without_end_reason(
 async def test_completion_handles_database_clock_rollback(
     clock_database: Database, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    runtime = PostgresRuntime(clock_database[1], actor_id="clock-test")
+    runtime = PostgresRuntime(
+        clock_database[1], actor_id="clock-test", clock=clock_for(clock_database[1])
+    )
     task, plan, action = await setup_action(runtime)
     lease = await runtime.start_execution(task_id=task, action_node_id=action)
     (started,) = await runtime.list_result_blocks(
@@ -813,7 +823,9 @@ async def test_draft_dependency_can_be_removed_and_readded(
     _, other_plan, other_action = await setup_action(runtime, publish=False)
     edge = await add_test_edge(runtime, plan, action)
     other_edge = await add_test_edge(runtime, other_plan, other_action)
-    stranger = PostgresRuntime(database[1], actor_id="another-owner")
+    stranger = PostgresRuntime(
+        database[1], actor_id="another-owner", clock=clock_for(database[1])
+    )
     with pytest.raises(PermissionError):
         await stranger.remove_dependency(**edge)
     assert await runtime.remove_dependency(**edge)
@@ -963,7 +975,7 @@ async def test_context_bundle_reads_postgres_with_scoped_artifacts(
         source="test",
         producer_id="integration-test",
         producer_kind="AGENT",
-        created_at=datetime.now(UTC),
+        created_at=TEST_UTC,
         content={"state": "unknown"},
         references=[],
     )
@@ -1011,7 +1023,9 @@ async def test_context_bundle_reads_postgres_with_scoped_artifacts(
     ):
         with pytest.raises(ContextReferenceError):
             await ContextService(runtime).build_context(invalid_scope, needs[0])
-    stranger = PostgresRuntime(database[1], actor_id="another-owner")
+    stranger = PostgresRuntime(
+        database[1], actor_id="another-owner", clock=clock_for(database[1])
+    )
     with pytest.raises(ContextPermissionError):
         await ContextService(stranger).build_context(scope, needs[0])
     with pytest.raises(ContextPermissionError):
@@ -1025,7 +1039,7 @@ async def test_context_history_limit_reaches_postgres(
     database: Database, runtime: PostgresRuntime, count: int
 ) -> None:
     task, plan, node = await setup_action(runtime)
-    now = datetime.now(UTC)
+    now = TEST_UTC
     with database[1].begin() as session:
         session.add_all(
             ResultRow(

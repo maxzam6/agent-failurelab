@@ -5,7 +5,7 @@ import os
 import socket
 import sys
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from threading import Event, Thread
 from time import perf_counter
@@ -14,9 +14,9 @@ from uuid import UUID, uuid4
 import httpx
 import pytest
 import uvicorn
+from clock_timeline import TEST_UTC
 from fastapi.encoders import jsonable_encoder
-from psycopg import sql
-from sqlalchemy import create_engine, select
+from sqlalchemy import select
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -48,9 +48,10 @@ from sandbox.simulation import Scenario, progress, seed_stage1, tick
 
 
 class Recorder:
-    def __init__(self, client, tokens):
+    def __init__(self, client, tokens, timeline):
         self.client = client
         self.tokens = tokens
+        self.timeline = timeline
         self.rows = []
 
     def request(self, method, path, *, payload=None, identity="writer"):
@@ -63,7 +64,7 @@ class Recorder:
             "path": path,
             "request": payload,
             "identity": identity,
-            "at": datetime.now(UTC).isoformat(),
+            "at": self.timeline.now().isoformat(),
         }
         try:
             response = self.client.request(
@@ -103,26 +104,10 @@ class Server(uvicorn.Server):
 
 
 @pytest.fixture
-def lab(database, request):
-    template, _ = database
-    url = template.url
-    admin = create_engine(url.set(database="postgres"))
-    name = "af_test_" + uuid4().hex
-    raw = admin.raw_connection()
-    try:
-        conn = raw.driver_connection
-        assert conn is not None
-        conn.autocommit = True
-        conn.execute(
-            sql.SQL("CREATE DATABASE {} TEMPLATE {}").format(
-                sql.Identifier(name), sql.Identifier(url.database)
-            )
-        )
-    finally:
-        raw.close()
-        admin.dispose()
-    test_url = url.set(database=name)
-    engine = create_engine(test_url)
+def lab(sandbox_database, request, test_time):
+    engine, _ = sandbox_database
+    test_url = engine.url
+    name = test_url.database
     env = "stage1-" + name
     scenarios: dict[str, Scenario] = {
         "upstream": "upstream_event",
@@ -154,13 +139,12 @@ def lab(database, request):
                 base_url=f"http://{address}:{port}", trust_env=False, timeout=9
             ) as client:
                 recorder = Recorder(
-                    client, {"writer": writer_token, "reader": reader_token}
+                    client, {"writer": writer_token, "reader": reader_token}, test_time
                 )
                 yield engine, env, faults, recorder
         finally:
             server.should_exit = True
             thread.join(8)
-            engine.dispose()
             assert not thread.is_alive()
 
 
@@ -180,7 +164,7 @@ def payload(env, **changes):
         "operation_id": str(uuid4()),
         "attempt_id": str(uuid4()),
         "idempotency_key": uuid4().hex,
-        "deadline": (datetime.now(UTC) + timedelta(minutes=3)).isoformat(),
+        "deadline": (TEST_UTC + timedelta(minutes=3)).isoformat(),
         "payload_hash": req.fingerprint(),
         **changes,
     }
@@ -501,7 +485,7 @@ def test_sandbox_http_and_assessment(case, lab, monkeypatch, tmp_path):
 
     def arm(point, hook=fail):
         def hit():
-            fault_log.append({"point": point, "at": datetime.now(UTC).isoformat()})
+            fault_log.append({"point": point, "at": http.timeline.now().isoformat()})
             hook()
 
         faults.arm(point, identity, hit)
@@ -671,7 +655,7 @@ def test_sandbox_http_and_assessment(case, lab, monkeypatch, tmp_path):
             stuck = observe(http)
             assert stuck["offset"] == 120
             # Query the captured parser comparison through the real read surface.
-            end = datetime.now(UTC) + timedelta(minutes=1)
+            end = http.timeline.now() + timedelta(minutes=1)
             response = http.request(
                 "GET",
                 f"/v1/services/{CONSUMER}/logs?start={(end - timedelta(minutes=10)).isoformat().replace('+00:00', 'Z')}&end={end.isoformat().replace('+00:00', 'Z')}",
@@ -781,8 +765,12 @@ def test_sandbox_http_and_assessment(case, lab, monkeypatch, tmp_path):
             actor_id="f7-policy-fixture", role="REPAIR_AGENT", environments=(env,)
         )
         authority = OperationAuthority(principal, sandbox_resource_registry((env,)))
+        sessions = sessionmaker(engine)
         service = PostgresRuntime(
-            sessionmaker(engine), actor_id=principal.actor_id, authority=authority
+            sessions,
+            actor_id=principal.actor_id,
+            authority=authority,
+            clock=http.timeline.instance(sessions),
         )
         target = ResourceIdentity(
             environment_id=env, resource_type=DEPLOYMENT[0], resource_id=CONSUMER

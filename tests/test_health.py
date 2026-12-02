@@ -75,9 +75,9 @@ async def test_readiness_when_database_is_unavailable(
 async def test_readiness_with_postgresql(
     client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
-    database: tuple[Engine, sessionmaker[Session]],
+    sandbox_database: tuple[Engine, sessionmaker[Session]],
 ) -> None:
-    engine, sessions = database
+    engine, sessions = sandbox_database
     with sessions.begin() as session:
         seed_regression(session)
     monkeypatch.setenv("SANDBOX_READ_TOKEN", "test-token")

@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from clock_timeline import Timeline
 from sqlalchemy.orm import sessionmaker
 
 from evaluation.__main__ import main
@@ -44,8 +45,12 @@ def runtime(caller=None, registry=None):
         if caller
         else None
     )
+    sessions = sessionmaker()
     return PostgresRuntime(
-        sessionmaker(), actor_id="trusted-fixture", authority=authority
+        sessions,
+        actor_id="trusted-fixture",
+        authority=authority,
+        clock=Timeline().instance(sessions),
     )
 
 
@@ -356,9 +361,11 @@ def test_bound_context_role_separation_and_advisory_effects():
         no_context.principal is None
         and no_context.reasons[0].code == "PRINCIPAL_UNTRUSTED"
     )
+    sessions = sessionmaker()
     with pytest.raises(ValueError, match="actor_id"):
         PostgresRuntime(
-            sessionmaker(),
+            sessions,
+            clock=Timeline().instance(sessions),
             actor_id="someone-else",
             authority=OperationAuthority(human, sandbox_resource_registry((ENV,))),
         )

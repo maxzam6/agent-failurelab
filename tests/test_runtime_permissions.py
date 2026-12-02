@@ -3,17 +3,16 @@
 import asyncio
 import json
 import os
-from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import UUID, uuid4
 
 import pytest
+from clock_timeline import Timeline, clock_for
 from langchain_core.messages import AIMessage
 from sqlalchemy import event
 
 from agent.permission_review import permission_reviewer
 from evaluation.permission_experiment import mock_reviewer, prepare
-from runtime.clock import RuntimeClock
 from runtime.models import PermissionEventRow
 from runtime.permission_models import Scope
 from runtime.permissions import PermissionRuntime
@@ -48,18 +47,6 @@ def wrong_scope(scenario, **changes):
     )
 
 
-class Clock:
-    seconds = 0
-
-    def __init__(self, sessions):
-        self.base = datetime(2100, 1, 1, tzinfo=UTC)
-        self.clock = RuntimeClock(
-            sessions,
-            wall=lambda _: self.base + timedelta(seconds=self.seconds),
-            monotonic=lambda: int(self.seconds * 1_000_000_000),
-        )
-
-
 @pytest.mark.anyio
 @pytest.mark.parametrize(
     ("case", "outcome", "reason"),
@@ -75,7 +62,9 @@ class Clock:
 )
 async def test_initial_boundary(database, case, outcome, reason):
     _, sessions = database
-    lab = await prepare(sessions, autonomous=case != "conservative-default")
+    lab = await prepare(
+        sessions, autonomous=case != "conservative-default", clock=clock_for(sessions)
+    )
     control = lab.permissions
     demand = initial(lab, [lab.scope])
     if case == "hard-ceiling":
@@ -149,12 +138,13 @@ async def test_initial_boundary(database, case, outcome, reason):
 )
 async def test_dynamic_review(clock_database, case, outcome, reason):
     _, sessions = clock_database
-    clock = Clock(sessions)
+    timeline = Timeline()
+    clock = timeline.instance(sessions)
     state_current = True
     lab = await prepare(
         sessions,
         reasonable=case != "contradictory-facts",
-        clock=clock.clock,
+        clock=clock,
         verify_snapshot=lambda session, snapshot: state_current,
     )
     control = lab.permissions
@@ -221,7 +211,7 @@ async def test_dynamic_review(clock_database, case, outcome, reason):
                 lab.snapshot.model_copy(update={"reference": "new-live-state"}),
             )
         if case == "expired-evidence":
-            clock.seconds = 4
+            timeline.step(4, 4)
         if case == "live-state-changed":
             state_current = False
         if case == "review-failed":
@@ -258,15 +248,16 @@ async def test_dynamic_review(clock_database, case, outcome, reason):
 @pytest.mark.parametrize("case", ["expired", "revoked", "exhausted", "write-failure"])
 async def test_grant_lifecycle(clock_database, case):
     _, sessions = clock_database
-    clock = Clock(sessions)
-    lab = await prepare(sessions, clock=clock.clock)
+    timeline = Timeline()
+    clock = timeline.instance(sessions)
+    lab = await prepare(sessions, clock=clock)
     control = lab.permissions
     assert (
         await control.initialize(lab.task, initial(lab, [lab.scope]))
     ).outcome == "APPROVED"
     grant_id = UUID((await control.audit(lab.task))["grants"][0]["grant_id"])
     if case == "expired":
-        clock.seconds = 46
+        timeline.step(46, 46)
     if case == "revoked":
         assert (
             await control.revoke(lab.task, grant_id, "Test revocation")
@@ -300,7 +291,7 @@ async def test_grant_lifecycle(clock_database, case):
 @pytest.mark.anyio
 async def test_concurrent_challenges_and_replay(database):
     _, sessions = database
-    lab = await prepare(sessions)
+    lab = await prepare(sessions, clock=clock_for(sessions))
     control = lab.permissions
     await control.initialize(lab.task, lab.demand)
     current = await control.authorize_attempt(lab.task, lab.attempt)
@@ -407,8 +398,9 @@ async def test_challenge_expires_and_active_stage1_gateway_stays_closed(clock_da
     from gateway.registry import RegisteredTool, ToolRegistry
 
     _, sessions = clock_database
-    clock = Clock(sessions)
-    lab = await prepare(sessions, clock=clock.clock)
+    timeline = Timeline()
+    clock = timeline.instance(sessions)
+    lab = await prepare(sessions, clock=clock)
     control = lab.permissions
     await control.initialize(lab.task, lab.demand)
     result = await control.authorize_attempt(lab.task, lab.attempt)
@@ -441,7 +433,7 @@ async def test_challenge_expires_and_active_stage1_gateway_stays_closed(clock_da
     )
     assert rejected.attempts == 0 and rejected.code == "SIDE_EFFECT_DENIED"
 
-    clock.seconds = 121
+    timeline.step(121, 121)
 
     async def never(context, read):
         pytest.fail("Expired challenge cannot call the reviewer")
@@ -465,7 +457,7 @@ async def test_permission_evaluation_export(database, reasonable, tmp_path):
     from evaluation.permission_experiment import evidence_for
 
     _, sessions = database
-    lab = await prepare(sessions, reasonable=reasonable)
+    lab = await prepare(sessions, reasonable=reasonable, clock=clock_for(sessions))
     control = lab.permissions
     initial = await control.initialize(lab.task, lab.demand)
     first = await control.authorize_attempt(lab.task, lab.attempt)

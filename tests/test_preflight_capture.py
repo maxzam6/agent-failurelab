@@ -9,6 +9,7 @@ from threading import Event
 from uuid import uuid4
 
 import pytest
+from clock_timeline import clock_for
 from fastapi.testclient import TestClient
 from sqlalchemy import Engine, event, text
 from sqlalchemy.exc import DBAPIError, NoResultFound
@@ -23,7 +24,6 @@ from runtime.authority import (
     Principal,
     ResourceIdentity,
 )
-from runtime.clock import RuntimeClock
 from runtime.models import ClockEventRow, PermissionStateRow
 from runtime.permission_models import Snapshot
 from sandbox import events, preflight
@@ -41,12 +41,12 @@ from sandbox.simulation import publish, seed_stage1
 
 
 @pytest.fixture
-def site(clock_database):
-    engine, sessions = clock_database
+def site(sandbox_database):
+    engine, sessions = sandbox_database
     with sessions.begin() as session:
         assert int(session.scalar(text("SHOW server_version_num"))) // 10000 == 17
         seed_stage1(session, ENVIRONMENT, "version_regression")
-    return engine, sessions, RuntimeClock(sessions)
+    return engine, sessions, clock_for(sessions)
 
 
 def decision():
@@ -350,7 +350,7 @@ def test_partial_and_uninstrumented_coverage_stay_explicit(site, monkeypatch):
 def test_capture_requires_the_environment_row(clock_database):
     _, sessions = clock_database
     with pytest.raises(NoResultFound):
-        capture_preflight(sessions, RuntimeClock(sessions), decision(), task_id=uuid4())
+        capture_preflight(sessions, clock_for(sessions), decision(), task_id=uuid4())
     archive(
         "F-missing", outcome={"successful_capture": False, "reason": "NoResultFound"}
     )
@@ -380,7 +380,7 @@ async def test_experiment_publishes_actual_capture_and_exports_evaluation(
     clock_database,
 ):
     _, sessions = clock_database
-    lab = await prepare(sessions, seed_sandbox=True)
+    lab = await prepare(sessions, seed_sandbox=True, clock=clock_for(sessions))
     snap = lab.published_snapshot
     obs, artifact = snap.capture, lab.capture_artifact
     assert obs and artifact

@@ -1,7 +1,7 @@
 import asyncio
 import json
 from collections.abc import AsyncIterator, Iterator
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 from pathlib import Path
 from typing import cast
 from unittest.mock import AsyncMock
@@ -9,6 +9,7 @@ from uuid import UUID, uuid4
 
 import httpx
 import pytest
+from clock_timeline import TEST_UTC, clock_for
 from psycopg.errors import StatementCompletionUnknown
 from sqlalchemy import Engine
 from sqlalchemy.exc import IntegrityError, InterfaceError, OperationalError
@@ -79,11 +80,13 @@ async def investigation(
     client: httpx.AsyncClient,
     request: pytest.FixtureRequest,
 ) -> tuple[DecisionOrchestrator, PostgresRuntime, PostgresRuntime]:
-    store = PostgresRuntime(database[1], actor_id="investigator")
+    clock = clock_for(database[1])
+    store = PostgresRuntime(database[1], actor_id="investigator", clock=clock)
     tool_store = PostgresRuntime(
         database[1],
         actor_id="investigator",
         producer_id=SANDBOX_PRODUCER,
+        clock=clock,
         producer_kind="TOOL",
     )
     task = await store.create_task(objective="Diagnose stalled consumption")
@@ -144,7 +147,7 @@ def tool(name: str, **arguments: object) -> dict[str, object]:
 
 
 def logs() -> dict[str, object]:
-    now = datetime.now(UTC)
+    now = TEST_UTC
     return tool(
         "query_service_logs",
         service_id=CONSUMER,
@@ -367,7 +370,7 @@ async def test_preloaded_skill_can_follow_contradictory_evidence(
     database: tuple[Engine, sessionmaker[Session]],
 ) -> None:
     agent, store, _ = investigation
-    previous_error = datetime.now(UTC) - timedelta(minutes=30)
+    previous_error = TEST_UTC - timedelta(minutes=30)
     log_id = str(uuid4())
     with database[1].begin() as session:
         session.execute(
@@ -1720,7 +1723,7 @@ async def test_progress_and_evidence_backed_scope_expansion(
     assert (
         denied.error and denied.error.code == "INVESTIGATION_SCOPE_EXPANSION_REQUIRED"
     )
-    now = datetime.now(UTC)
+    now = TEST_UTC
     wide_logs = await dispatch(
         agent,
         tool(
@@ -1874,7 +1877,7 @@ async def test_log_reuse_requires_full_coverage_and_complete_page(
     investigation: tuple[DecisionOrchestrator, PostgresRuntime, PostgresRuntime],
 ) -> None:
     agent, _, _ = investigation
-    now = datetime.now(UTC)
+    now = TEST_UTC
     window = {
         "service_id": CONSUMER,
         "start": (now - timedelta(hours=1)).isoformat(),

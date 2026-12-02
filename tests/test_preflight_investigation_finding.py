@@ -6,6 +6,7 @@ from datetime import timedelta
 from uuid import UUID, uuid4
 
 import pytest
+from clock_timeline import clock_for
 from langchain_core.messages import AIMessage, ToolMessage
 from sqlalchemy import text, update
 from test_preflight_capture import request
@@ -117,7 +118,9 @@ async def start(database, case):
     _, sessions = database
     with sessions() as session:
         assert int(session.scalar(text("SHOW server_version_num"))) // 10000 == 17
-    lab, truth, _, attempt, artifacts = await prepare_case(sessions, case)
+    lab, truth, _, attempt, artifacts = await prepare_case(
+        sessions, case, clock=clock_for(sessions)
+    )
     assert attempt.request_id and attempt.reason == UNRESOLVED
     return lab, truth, attempt, artifacts
 

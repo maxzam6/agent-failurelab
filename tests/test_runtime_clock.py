@@ -4,11 +4,12 @@ import asyncio
 import json
 import os
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
 
 import pytest
+from clock_timeline import Timeline, clock_for
 from pydantic import BaseModel
 from sqlalchemy import create_engine, event, select, text
 from sqlalchemy.exc import DBAPIError
@@ -22,7 +23,7 @@ from evaluation.permission_experiment import prepare
 from gateway.contracts import ToolContract, ToolResponse
 from gateway.executor import ToolExecutor
 from gateway.registry import RegisteredTool, ToolRegistry
-from runtime.clock import ClockUnsafe, RuntimeClock
+from runtime.clock import ClockUnsafe
 from runtime.database import DatabaseSettings, create_clock_database
 from runtime.models import (
     ActionRow,
@@ -32,29 +33,6 @@ from runtime.models import (
     TaskRow,
 )
 from runtime.service import PostgresRuntime
-
-
-class Timeline:
-    def __init__(self):
-        self.utc = datetime(2090, 1, 1, tzinfo=UTC)
-        self.tick = 0
-        self.fault = ""
-
-    def read(self, session):
-        if self.fault == "invalid":
-            return self.utc.replace(tzinfo=None)
-        if self.fault == "unavailable":
-            raise ConnectionError("simulated UTC outage")
-        if self.fault == "sql":
-            session.execute(text("select 1/0"))
-        return self.utc
-
-    def step(self, utc=1.0, mono=1.0):
-        self.utc += timedelta(seconds=utc)
-        self.tick += round(mono * 1e9)
-
-    def instance(self, sessions):
-        return RuntimeClock(sessions, wall=self.read, monotonic=lambda: self.tick)
 
 
 def records(sessions):
@@ -67,8 +45,55 @@ def records(sessions):
         ]
 
 
+def test_sandbox_sql_and_runtime_share_the_test_timeline(clock_database):
+    _, sessions = clock_database
+    clock = clock_for(sessions)
+    before = clock.utc_sample()
+    with sessions() as session:
+        observed = session.scalar(text("SELECT clock_timestamp()"))
+    after = clock.utc_sample()
+    assert before.source == after.source == "injected"
+    assert before.utc < observed < after.utc
+    assert after.health == "HEALTHY"
+
+
+def test_paused_wall_is_detected_and_recovers(clock_database):
+    _, sessions = clock_database
+    timeline = Timeline()
+    clock = timeline.instance(sessions)
+    assert clock.utc_sample().health == "HEALTHY"
+    timeline.pause()
+    timeline.step(mono=2)
+    fault = clock.utc_sample()
+    assert (fault.health, fault.reason, fault.epoch) == (
+        "UNTRUSTED",
+        "UTC_DISCONTINUITY",
+        1,
+    )
+    timeline.resume()
+    recovered = []
+    for _ in range(3):
+        timeline.step()
+        recovered.append(clock.utc_sample())
+    assert [sample.health for sample in recovered] == [
+        "DEGRADED",
+        "DEGRADED",
+        "HEALTHY",
+    ]
+    assert recovered[-1].reason == "STABLE_WINDOW"
+    journal = records(sessions)
+    assert [row["instance"] for row in journal] == [str(clock.instance)] * 5
+    assert [row["mono_start"] for row in journal] == [
+        0,
+        2_000_000_000,
+        3_000_000_000,
+        4_000_000_000,
+        5_000_000_000,
+    ]
+
+
 @pytest.fixture
-def isolated_clock_pools(clock_database):
+def isolated_clock_pools(clock_database, test_time):
     database_engine, _ = clock_database
     settings = DatabaseSettings(
         database_engine.url.render_as_string(hide_password=False),
@@ -96,7 +121,7 @@ def isolated_clock_pools(clock_database):
                     engine.connect()
             yield (
                 sessionmaker(business_engine, expire_on_commit=False),
-                RuntimeClock(clock_sessions),
+                test_time.instance(clock_sessions),
                 business_engine,
                 clock_engine,
             )
@@ -320,9 +345,9 @@ def test_journal_and_watermark_failure(clock_database, failed_table):
         )
 
 
-def test_concurrent_workers_and_restart(clock_database):
+def test_concurrent_workers_and_restart(clock_database, test_time):
     _, sessions = clock_database
-    clocks = [RuntimeClock(sessions) for _ in range(4)]
+    clocks = [test_time.instance(sessions) for _ in range(4)]
     with ThreadPoolExecutor(4) as pool:
         samples = list(pool.map(lambda i: clocks[i % 4].utc_sample(), range(20)))
     assert all(s.health == "HEALTHY" for s in samples)
