@@ -203,6 +203,59 @@ class ClosingEnvelope(Proposal):
     decision: Annotated[Complete | Yield, Field(discriminator="type")]
 
 
+class KeyClaim(Proposal):
+    content: ShortText
+    kind: Literal["OBSERVED", "INFERRED", "HYPOTHESIS"]
+    evidence_refs: Refs
+    uncertainty: ShortText
+
+
+class EvidenceResponse(Proposal):
+    evidence_id: UUID
+    disposition: Literal["USED", "IRRELEVANT", "EXPIRED", "SCOPE_MISMATCH", "UNKNOWN"]
+    reason: ShortText
+
+
+class ReviewFields(Proposal):
+    key_claims: list[KeyClaim] = Field(
+        default_factory=list,
+        max_length=4,
+        description="Submit the few claims that determine the decision, with sources and uncertainty.",
+    )
+    evidence_responses: list[EvidenceResponse] = Field(
+        default_factory=list, max_length=12
+    )
+    disposition: (
+        Literal["CONTINUE", "DIAGNOSIS_ONLY", "REPAIR_READY", "ESCALATE"] | None
+    ) = None
+    operation_scope: ShortText | None = None
+    mitigation: ShortText | None = None
+
+
+class ReviewedComplete(Complete, ReviewFields):
+    pass
+
+
+class ReviewedYield(Yield, ReviewFields):
+    pass
+
+
+class ReviewedEnvelope(Proposal):
+    decision: Annotated[
+        RequestContext
+        | SelectSkill
+        | CallTool
+        | UpdateLedger
+        | ReviewedComplete
+        | ReviewedYield,
+        Field(discriminator="type"),
+    ]
+
+
+class ReviewedClosing(Proposal):
+    decision: Annotated[ReviewedComplete | ReviewedYield, Field(discriminator="type")]
+
+
 class DecisionError(BaseModel):
     code: str
     message: str

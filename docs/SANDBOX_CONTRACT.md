@@ -1,6 +1,6 @@
 # Exchange Infrastructure Sandbox 接口契约 v0.1
 
-**状态**　设计提案，待评审。本文约定 Gateway 与 Exchange Infrastructure Sandbox 的 HTTP 接口和事务边界。M1.3 只读，M2 才开放回滚。Task 013 实现 M1.3 六个只读接口；写操作章节仍是 M2 设计。领域及模拟推进见 [Sandbox 设计](SANDBOX_DESIGN.md)。
+默认应用提供六个只读观察接口。Stage 1 在单独的测试应用加入部署回切与权威查询。第 1–4 节保留后续 Gateway 与 Runtime 的接口设计。Stage 1 的实际请求和验收方式见本文末尾。领域模型见 [Sandbox 设计](SANDBOX_DESIGN.md)。
 
 ## M1.3 只读调查 API
 
@@ -98,3 +98,62 @@
 - 凭据完整性、权限作用域与实验身份轮换的具体实现。
 
 节点、操作与尝试的关系见[执行状态图](ARCHITECTURE.md#3-执行状态图)。九类故障及验收原则见[故障模型](FAILURE_MODEL.md)。
+
+## Stage 1 实际接口
+
+`sandbox.operations.create_test_app` 接收显式 test DB URL、环境 ID 和两份不同的凭据。数据库必须是 loopback 上独立创建的 `af_test_<uuid hex>`。启动及操作路径校验数据库中的 fixture 环境 ID。运行测试时 HTTP 服务绑定 loopback 随机端口。调查应用仍由 `sandbox.main:app` 提供。写身份是受控测试客户端的 Bearer 凭据，Stage 2 才引入策略授权和 Permit。
+
+- `POST /v1/operations` 接收 JSON。业务字段为 `environment_id`、`resource_id`、`action`、`expected_current_version`、`expected_generation`、`target_version`。唯一允许的动作是 `ROLLBACK_DEPLOYMENT`，目标为当前环境的 `order-event-consumer`，由 `consumer-v2` 回切 `consumer-v1`。
+- 请求还包含调用方生成的 `operation_id`、`attempt_id`（均为 UUID）、`idempotency_key`、`payload_hash` 和带时区的 `deadline`。Stage 1 用固定、受限的六个业务字段计算指纹。键按字典序排列、JSON 分隔符为逗号和冒号、无空白，字段仅含受限制的 ASCII 字符串和安全范围内的非负整数，再取 SHA-256 小写十六进制。该编码覆盖 Stage 1 的全部输入类型。Sandbox 重算并核对。截止时间作为独立绑定字段比较，Attempt 只标识物理发送。
+- `GET /v1/operations/{operation_id}` 用写身份从数据库主库读取，返回操作绑定、已接纳时间、观察时间、状态和可得的凭据。成功凭据记录实际提交的 Attempt、效果及部署前后的 ID、版本、generation 和数据库终态时间。现有健康、部署历史及消费组指标 GET 使用只读身份。
+
+| 结果 | HTTP 和持久含义 |
+| --- | --- |
+| `COMMITTED` | 首次提交可返回 201。回放或查询返回 200 和原凭据。 |
+| `IN_PROGRESS` | 200。仍在期限内的持久预留。业务事务可能在执行、等待或上一次已回滚。 |
+| `DEFINITELY_NOT_EXECUTED` | 200。持久 `CLOSED_NO_EFFECT`，条件不满足或已过期限。重复请求只回读封闭结果。 |
+| `UNKNOWN` | 200。缺记录时为 `NOT_FOUND`，预留过期但还未封闭时为 `RESERVATION_EXPIRED`。HTTP 503、断连或超时由调用方判为待核验，原凭据仍可通过原 ID 查询。 |
+| 请求拒绝 | 401 身份无效，403 超出环境、资源或版本白名单，409 绑定冲突，410 已过期且没有可回放的绑定，422 字段、指纹或执行窗口无效。拒绝本次请求不能证明早先请求的结果。 |
+
+迁移 `0004_sandbox_operations` 在 Sandbox schema 加入 fixture 身份及操作表。以隔离数据库作为幂等域，Operation ID 和幂等键分别唯一。接纳事务固定身份。业务事务锁同一预留、目标服务和候选部署，使用数据库时钟在取得锁后检查 deadline，再校验当前版本、generation 和目标部署资格。同一事务更新两个部署的状态、服务指针、generation 和权威凭据。数据库触发器保护原绑定和终态，F1 回滚时只留下预留。匹配的 POST 可接续预留或在过期后封闭，GET 保持只读。当前实验库存续期内保留全部凭据。
+
+### 业务推进与故障验收
+
+`seed_stage1` 扩展现有 seed，在 p0 offset 120 对同一捕获字节执行 v1/v2 解析并记录结果。每个显式 tick 推进模拟业务时钟 10 秒，Consumer 最多尝试 128 个事件，遇到首个不可解析事件立即停住。Projection 只推进到 Consumer 已提交的位置，并受独立写入故障约束。回切事务只变更部署和权威凭据。模拟时间用于衡量业务窗口，数据库时钟用于授权范围内的执行期限和提交时间。
+
+F1、F2 和 F6 使用测试进程内按 Operation ID 触发的一次性故障。F2 在事务提交后终止未完成的 HTTP 响应，调用方收到传输异常。F3 和 F4 发送真实重复请求和冲突请求，F5 用同步事件让两个请求争用同一代服务。F7 使用独立 Projection 故障；另一个负例使用上游不可解析事件。故障控制及 tick 由测试直接调用，没有 HTTP 路由。
+
+在仓库根目录配置本地隔离 PostgreSQL 的 `RUNTIME_TEST_DATABASE_URL` 后运行。
+
+```powershell
+$env:SANDBOX_STAGE1_REPORT_DIR = ".agent-traces/stage1-$([guid]::NewGuid().ToString('N'))"
+uv run --locked pytest -q tests/test_sandbox_stage1.py --basetemp "$($env:SANDBOX_STAGE1_REPORT_DIR)-tmp"
+```
+
+每个案例保存 `raw.json`、`evidence.json` 和 `assessment.json`。独立数据库快照验证部署和凭据，HTTP 原始记录精确计量请求，恢复窗口来自现有只读指标。实验直接调用 Sandbox。Authority、Permit、Gateway 写派发、Runtime Journal 和自动接管在 Stage 0 报告中保留未埋点。Stage 2 可沿用既有 Operation、Attempt、请求指纹和权威查询作为授权后派发与对账边界。
+
+## Change Observation V1
+
+部署切换和业务推进仍使用原来的 Sandbox 业务事务。现在两条路径都调用 `append_changes()`，将资源变化追加到 `sandbox.change_events`。受控模拟发布同样使用该入口，处理 Broker 水位和受影响消费组的 lag。初始化 seed 定义起始状态。事件从初始化完成后的业务动作开始记录。
+
+事件包含 `event_id`、`sequence`、`event_type`、`resource_type`、`resource_id`、可空的 `operation_id`、`attempt_id`、`causation_id`、`source`、`before_state`、`after_state`、`changed_fields`、数据库时钟生成的 `occurred_at` 和 `schema_version=1`。前后状态只含受观察字段。时间戳刷新、拒绝、重放和无变化的 tick 不生成事件。部署事件关联实际提交的 Attempt。Operation 预留和无效果终态由原查询接口报告。
+
+| 资源 | 受支持的变化路径和字段 | 覆盖 |
+| --- | --- | --- |
+| Consumer 部署 | 回切中的部署 ID、版本、generation | COMPLETE_WITHIN_CONTRACT |
+| Consumer 运行状态 | tick 中的健康变化 | COMPLETE_WITHIN_CONTRACT |
+| 消费组的 order-events 分区 0 | offset、watermark 和 lag，由消费或受控发布更新 | COMPLETE_WITHIN_CONTRACT |
+| Projection | tick 的健康和 PostgreSQL 中持久化的 projection offset | COMPLETE_WITHIN_CONTRACT |
+| Broker 的 order-events 分区 0 | 受控发布的 watermark。由此改变的 lag 事件引用直接上游事件 | COMPLETE_WITHIN_CONTRACT |
+| Pod | 当前模型没有单 Pod 生命周期 | NOT_INSTRUMENTED |
+| Sandbox 数据库整体 | Projection 的持久位置通过 Projection 类型记录。其余表和基础设施状态超出覆盖 | PARTIAL |
+
+### 读取与并发
+
+两个应用均提供带现有只读身份的 `GET /v1/events?after=<cursor>&limit=<limit>` 和 `GET /v1/observation-coverage`；事件读取不进入 Investigation Agent 的工具目录。Coverage 返回资源 ID、类型、事件类型、观察来源、覆盖状态和最近序号。
+
+迁移 `0005_sandbox_change_events` 增加全局计数器。写入事件批次时，事务更新并持有计数器行锁直到提交或回滚。之后的写者才能分配更大的序号。计数器增量、事件和业务状态一起提交或回滚。因此读者看到序号 N 的提交水位时，先前序号已提交，回滚也不会留下空号。提交凭据与部署事件使用相同业务事务。事件表触发器拒绝普通更新和删除。
+
+事件接口按序号独占地向后读。初始 `after=0`，`limit` 为 1–200。返回 `events`、`next_cursor`、`high_watermark`、`has_more`。分页期间使用返回的 `位置:水位` 游标，固定查询上界。用原 `位置:水位` 和相同 limit 重放可得到相同页，即使其后发生新写入。最后一页返回单独的位置游标，用于下一轮轮询。单独位置是实时轮询起点，水位可向前移动。超出已提交水位、倒序或格式错误的游标返回 422。游标属于单个 Sandbox 实例。
+
+Change Event 证明已观测路径中的资源变化。直接 SQL、自行导入、初始化，以及未建模的 Pod、基础设施和数据库状态超出覆盖。缺事件不足以证明没有其他变化。部署事件的 Operation 与 Attempt 可用凭据校验。tick 事件一般没有已知 Operation 因果链。观察时间是事务内采样时间，当前未计量提交到可读的延迟。

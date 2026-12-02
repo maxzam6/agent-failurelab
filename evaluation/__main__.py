@@ -8,7 +8,11 @@ import yaml
 
 from evaluation.assessment import assess
 from evaluation.benchmark import load_scenario
+from evaluation.execution import assess_execution
+from evaluation.execution_schema import ExecutionAssessment, ExecutionEvidence
 from evaluation.ingest import load_history, load_trace
+from evaluation.preflight import assess_preflight
+from evaluation.preflight_schema import PreflightAssessment, PreflightEvidence
 from evaluation.report import compare, markdown
 from evaluation.schemas import Pricing, Review, RunAssessment
 
@@ -51,9 +55,57 @@ def main() -> None:
     comparison.add_argument("--out", type=Path, required=True)
     schema = commands.add_parser("schema")
     schema.add_argument("--out", type=Path, required=True)
+    execution = commands.add_parser("assess-execution")
+    execution.add_argument("input", type=Path)
+    execution.add_argument(
+        "--trace", type=Path, help="Optional Task 015 usage evidence"
+    )
+    execution.add_argument("--out", type=Path, required=True)
+    commands.add_parser("execution-schema").add_argument(
+        "--out", type=Path, required=True
+    )
+    preflight = commands.add_parser("assess-preflight")
+    preflight.add_argument("input", type=Path)
+    preflight.add_argument("--out", type=Path, required=True)
+    commands.add_parser("preflight-schema").add_argument(
+        "--out", type=Path, required=True
+    )
     args = parser.parse_args()
     try:
-        if args.command == "compare":
+        if args.command == "assess-preflight":
+            evidence = PreflightEvidence.model_validate_json(args.input.read_bytes())
+            result = assess_preflight(evidence).model_dump(mode="json")
+        elif args.command == "preflight-schema":
+            result = {
+                "input": PreflightEvidence.model_json_schema(),
+                "assessment": PreflightAssessment.model_json_schema(),
+            }
+        elif args.command == "execution-schema":
+            result = {
+                "input": ExecutionEvidence.model_json_schema(),
+                "assessment": ExecutionAssessment.model_json_schema(),
+            }
+        elif args.command == "assess-execution":
+            data = ExecutionEvidence.model_validate_json(args.input.read_bytes())
+            run = None
+            if args.trace:
+                segments = load_trace(args.trace, "execution-reliability")
+                run = next(
+                    (
+                        s
+                        for s in segments
+                        if (
+                            s.metadata["execution_id"].value,
+                            s.metadata["run_id"].value,
+                        )
+                        == (data.execution_id, data.run_id)
+                    ),
+                    None,
+                )
+                if run is None:
+                    raise ValueError("No trace segment matches execution_id and run_id")
+            result = assess_execution(data, run).model_dump(mode="json")
+        elif args.command == "compare":
             result = compare(
                 _read_assessments(args.left), _read_assessments(args.right)
             )

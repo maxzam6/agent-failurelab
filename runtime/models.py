@@ -5,10 +5,12 @@ from uuid import UUID
 
 from pydantic import JsonValue
 from sqlalchemy import (
+    BigInteger,
     CheckConstraint,
     DateTime,
     ForeignKey,
     ForeignKeyConstraint,
+    Identity,
     Index,
     Integer,
     Text,
@@ -22,6 +24,31 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 class Base(DeclarativeBase):
     pass
+
+
+class ClockStateRow(Base):
+    __tablename__ = "clock_state"
+    __table_args__ = (
+        CheckConstraint("id = 1"),
+        CheckConstraint("health IN ('HEALTHY','DEGRADED','UNTRUSTED')"),
+        CheckConstraint("epoch >= 0"),
+        {"schema": "runtime"},
+    )
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
+    watermark: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    health: Mapped[str] = mapped_column(Text)
+    epoch: Mapped[int] = mapped_column(BigInteger)
+    pending: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
+
+
+class ClockEventRow(Base):
+    __tablename__ = "clock_events"
+    __table_args__ = ({"schema": "runtime"},)
+    id: Mapped[UUID] = mapped_column(primary_key=True)
+    sequence: Mapped[int] = mapped_column(
+        BigInteger, Identity(always=True), unique=True
+    )
+    observation: Mapped[dict] = mapped_column(JSONB)
 
 
 def uid() -> PGUUID:
@@ -273,3 +300,28 @@ class ArtifactRow(Base):
     supersedes_artifact_id: Mapped[UUID | None] = mapped_column(
         ForeignKey("runtime.artifacts.artifact_id", ondelete="RESTRICT")
     )
+
+
+class PermissionStateRow(Base):
+    __tablename__ = "permission_states"
+    __table_args__ = ({"schema": "runtime"},)
+    task_id: Mapped[UUID] = mapped_column(
+        ForeignKey("runtime.tasks.task_id", ondelete="RESTRICT"), primary_key=True
+    )
+    state: Mapped[dict[str, JsonValue]] = mapped_column(JSONB)
+
+
+class PermissionEventRow(Base):
+    __tablename__ = "permission_events"
+    __table_args__ = (
+        UniqueConstraint("task_id", "sequence"),
+        {"schema": "runtime"},
+    )
+    event_id: Mapped[UUID] = mapped_column(uid(), primary_key=True)
+    task_id: Mapped[UUID] = mapped_column(
+        ForeignKey("runtime.tasks.task_id", ondelete="RESTRICT")
+    )
+    sequence: Mapped[int] = mapped_column(Integer)
+    kind: Mapped[str] = mapped_column(Text)
+    occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    data: Mapped[dict[str, JsonValue]] = mapped_column(JSONB)

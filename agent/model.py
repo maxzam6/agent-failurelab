@@ -4,7 +4,6 @@ import json
 import os
 from collections.abc import Callable
 from pathlib import Path
-from time import perf_counter
 from typing import Any
 
 from langchain_core.language_models import LanguageModelInput
@@ -12,10 +11,16 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langchain_core.messages.ai import UsageMetadata
 from langchain_openai import ChatOpenAI
 
-from agent.decisions import ClosingEnvelope, DecisionEnvelope
+from agent.decisions import (
+    ClosingEnvelope,
+    DecisionEnvelope,
+    ReviewedClosing,
+    ReviewedEnvelope,
+)
 from agent.model_context import model_context
 from agent.nodes.investigate import ModelDecision
 from agent.trace import artifact_ids, content_digest, current_trace
+from runtime.clock import elapsed, monotonic_now
 
 GUIDANCE_VERSION = "operational-2.1"
 
@@ -140,7 +145,10 @@ def _compact_schema(value: Any) -> Any:
 
 
 def _decision_tool(
-    envelope: type[DecisionEnvelope] | type[ClosingEnvelope],
+    envelope: type[DecisionEnvelope]
+    | type[ClosingEnvelope]
+    | type[ReviewedEnvelope]
+    | type[ReviewedClosing],
 ) -> dict[str, Any]:
     return {
         "type": "function",
@@ -153,13 +161,8 @@ def _decision_tool(
     }
 
 
-def openai_decider(
-    prompt: str, *, on_usage: Callable[[UsageMetadata | None], None] | None = None
-) -> ModelDecision:
-    guidance = (Path(__file__).with_name("prompts") / "operational.md").read_text(
-        encoding="utf-8"
-    )
-    client = DeepSeekChatOpenAI(
+def investigation_client() -> DeepSeekChatOpenAI:
+    return DeepSeekChatOpenAI(
         model=os.environ["OPENAI_MODEL"],
         base_url=os.getenv("OPENAI_BASE_URL") or "https://api.deepseek.com",
         max_retries=0,
@@ -167,14 +170,35 @@ def openai_decider(
         max_tokens=2200,
         extra_body={"thinking": {"type": "disabled"}},
     )
+
+
+def openai_decider(
+    prompt: str, *, on_usage: Callable[[UsageMetadata | None], None] | None = None
+) -> ModelDecision:
+    guidance = (Path(__file__).with_name("prompts") / "operational.md").read_text(
+        encoding="utf-8"
+    )
+    client = investigation_client()
     investigate = client.bind_tools(
-        [_decision_tool(DecisionEnvelope)],
+        [
+            _decision_tool(
+                ReviewedEnvelope
+                if os.getenv("REVIEWER_ENABLED") == "1"
+                else DecisionEnvelope
+            )
+        ],
         tool_choice="required",
         parallel_tool_calls=False,
         strict=False,
     )
     close = client.bind_tools(
-        [_decision_tool(ClosingEnvelope)],
+        [
+            _decision_tool(
+                ReviewedClosing
+                if os.getenv("REVIEWER_ENABLED") == "1"
+                else ClosingEnvelope
+            )
+        ],
         tool_choice="required",
         parallel_tool_calls=False,
         strict=False,
@@ -186,7 +210,7 @@ def openai_decider(
         if trace is not None:
             trace.raw_provider_calls = []
             trace.selected_proposal_id = None
-        started = perf_counter()
+        started = monotonic_now()
         messages = [
             SystemMessage(
                 content=prompt
@@ -210,7 +234,7 @@ def openai_decider(
                 trace.emit(
                     "model_request_failed",
                     error_type=type(exc).__name__,
-                    request_latency_ms=round((perf_counter() - started) * 1000),
+                    request_latency_ms=round(elapsed(started, monotonic_now()) * 1000),
                 )
             raise
         if on_usage is not None:
@@ -293,7 +317,7 @@ def openai_decider(
                 if candidates and candidates[0]["disposition"] == "accepted"
                 else "NONE",
                 usage=usage,
-                request_latency_ms=round((perf_counter() - started) * 1000),
+                request_latency_ms=round(elapsed(started, monotonic_now()) * 1000),
             )
         if (
             not isinstance(raw, AIMessage)

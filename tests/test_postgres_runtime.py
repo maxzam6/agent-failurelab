@@ -22,6 +22,7 @@ from agent.context_models import (
     NeedType,
 )
 from agent.context_service import ContextService
+from runtime.clock import ClockUnsafe
 from runtime.models import (
     Base,
     DependencyRow,
@@ -107,10 +108,10 @@ async def test_schema_and_migration(
             text("SELECT tablename FROM pg_tables WHERE schemaname='runtime'")
         ).all()
         assert set(tables) == {table.name for table in Base.metadata.tables.values()}
-        assert len(tables) == 8
+        assert len(tables) == 12
         assert (
             conn.scalar(text("SELECT version_num FROM alembic_version"))
-            == "0003_sandbox_observations"
+            == "0007_runtime_clock"
         )
     contract: ResultStore = runtime
     assert contract is runtime
@@ -754,8 +755,9 @@ async def test_database_rejects_completed_execution_without_end_reason(
 
 
 async def test_completion_handles_database_clock_rollback(
-    runtime: PostgresRuntime, monkeypatch: pytest.MonkeyPatch
+    clock_database: Database, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    runtime = PostgresRuntime(clock_database[1], actor_id="clock-test")
     task, plan, action = await setup_action(runtime)
     lease = await runtime.start_execution(task_id=task, action_node_id=action)
     (started,) = await runtime.list_result_blocks(
@@ -764,13 +766,19 @@ async def test_completion_handles_database_clock_rollback(
         action_node_id=action,
     )
     monkeypatch.setattr(
-        runtime, "_now", lambda session: started.started_at - timedelta(seconds=2)
+        runtime.clock, "wall", lambda session: started.started_at - timedelta(seconds=2)
     )
-    result = await runtime.finish_execution(
-        lease=lease,
-        completion=Completion(execution_status="SUCCEEDED", end_reason="COMPLETED"),
+    with pytest.raises(ClockUnsafe) as error:
+        await runtime.finish_execution(
+            lease=lease,
+            completion=Completion(execution_status="SUCCEEDED", end_reason="COMPLETED"),
+        )
+    assert error.value.sample.reason == "UTC_ROLLBACK"
+    (persisted,) = await runtime.list_result_blocks(
+        task_id=task, plan_version_id=plan, action_node_id=action
     )
-    assert result.completed_at == result.started_at
+    assert persisted.completed_at is None
+    assert persisted.execution_status == "RUNNING"
 
 
 async def add_test_edge(

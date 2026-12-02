@@ -62,3 +62,34 @@ def database() -> Iterator[tuple[Engine, sessionmaker[Session]]]:
         test_engine.dispose()
         engine.dispose()
     # 保留测试库便于审查；不删除任何已有数据或 Docker volume。
+
+
+@pytest.fixture
+def clock_database(database):
+    """Fresh watermark per injected timeline; clone the already migrated test template."""
+    engine, _ = database
+    engine.dispose()
+    url = os.environ["RUNTIME_TEST_DATABASE_URL"]
+    admin, _ = create_database(DatabaseSettings(url))
+    # Keep clones compatible with the isolated Sandbox app name guard.
+    name = "af_test_" + uuid4().hex
+    try:
+        with admin.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
+            template = engine.url.database
+            assert template and template.startswith("af_test_")
+            conn.exec_driver_sql(
+                sql.SQL("CREATE DATABASE {} TEMPLATE {}")
+                .format(sql.Identifier(name), sql.Identifier(template))
+                .as_string()
+            )
+        isolated, sessions = create_database(
+            DatabaseSettings(
+                admin.url.set(database=name).render_as_string(hide_password=False)
+            )
+        )
+        try:
+            yield isolated, sessions
+        finally:
+            isolated.dispose()
+    finally:
+        admin.dispose()

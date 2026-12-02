@@ -14,7 +14,9 @@ from sqlalchemy import (
     Table,
     Text,
     UniqueConstraint,
+    Uuid,
 )
+from sqlalchemy.dialects.postgresql import JSONB
 
 metadata = MetaData(schema="sandbox")
 service_fk = "sandbox.services.service_id"
@@ -122,4 +124,62 @@ consumer_offsets = Table(
     ),
     CheckConstraint("committed_offset >= 0", name="offsets_position_nonnegative"),
     Index("offsets_by_service", "service_id"),
+)
+
+sandbox_fixture = Table(
+    "stage1_fixture",
+    metadata,
+    Column("singleton", Integer, primary_key=True),
+    Column("environment_id", String(100), nullable=False),
+    Column("scenario", String(32), nullable=False),
+    Column("simulated_at", DateTime(timezone=True), nullable=False),
+    CheckConstraint("singleton = 1", name="stage1_one_fixture"),
+)
+
+operations = Table(
+    "operations",
+    metadata,
+    Column("operation_id", Uuid, primary_key=True),
+    Column("idempotency_key", String(100), nullable=False, unique=True),
+    Column("payload_hash", String(64), nullable=False),
+    Column("request", JSONB, nullable=False),
+    Column("deadline", DateTime(timezone=True), nullable=False),
+    Column("accepted_at", DateTime(timezone=True), nullable=False),
+    Column("state", String(24), nullable=False),
+    Column("receipt", JSONB),
+    CheckConstraint(
+        "(state = 'RESERVED' AND receipt IS NULL) OR "
+        "(state IN ('COMMITTED', 'CLOSED_NO_EFFECT') AND receipt IS NOT NULL)",
+        name="operation_valid_state",
+    ),
+)
+
+change_event_counter = Table(
+    "change_event_counter",
+    metadata,
+    Column("singleton", Integer, primary_key=True),
+    Column("last_sequence", BigInteger, nullable=False),
+    CheckConstraint(
+        "singleton = 1 AND last_sequence >= 0", name="change_event_counter_valid"
+    ),
+)
+
+change_events = Table(
+    "change_events",
+    metadata,
+    Column("sequence", BigInteger, primary_key=True, autoincrement=False),
+    Column("event_id", Uuid, nullable=False, unique=True),
+    Column("event_type", String(40), nullable=False),
+    Column("resource_type", String(40), nullable=False),
+    Column("resource_id", String(160), nullable=False),
+    Column("operation_id", Uuid, ForeignKey("sandbox.operations.operation_id")),
+    Column("attempt_id", Uuid),
+    Column("causation_id", Uuid, ForeignKey("sandbox.change_events.event_id")),
+    Column("source", String(40), nullable=False),
+    Column("before_state", JSONB, nullable=False),
+    Column("after_state", JSONB, nullable=False),
+    Column("changed_fields", JSONB, nullable=False),
+    Column("occurred_at", DateTime(timezone=True), nullable=False),
+    Column("schema_version", Integer, nullable=False),
+    Index("change_events_by_resource", "resource_type", "resource_id", "sequence"),
 )
