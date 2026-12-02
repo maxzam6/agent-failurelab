@@ -1,5 +1,6 @@
 """Deterministic clock faults with real PostgreSQL locking, persistence and permission decisions."""
 
+import asyncio
 import json
 import os
 from concurrent.futures import ThreadPoolExecutor
@@ -9,8 +10,11 @@ from uuid import uuid4
 
 import pytest
 from pydantic import BaseModel
-from sqlalchemy import event, select, text
+from sqlalchemy import create_engine, event, select, text
 from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import TimeoutError as sqlalchemy_timeout
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import QueuePool
 
 from evaluation.execution import assess_execution
 from evaluation.execution_schema import ExecutionEvidence
@@ -19,7 +23,15 @@ from gateway.contracts import ToolContract, ToolResponse
 from gateway.executor import ToolExecutor
 from gateway.registry import RegisteredTool, ToolRegistry
 from runtime.clock import ClockUnsafe, RuntimeClock
-from runtime.models import ActionRow, ClockEventRow, ClockStateRow, PermissionStateRow
+from runtime.database import DatabaseSettings, create_clock_database
+from runtime.models import (
+    ActionRow,
+    ClockEventRow,
+    ClockStateRow,
+    PermissionStateRow,
+    TaskRow,
+)
+from runtime.service import PostgresRuntime
 
 
 class Timeline:
@@ -53,6 +65,114 @@ def records(sessions):
                 select(ClockEventRow).order_by(ClockEventRow.sequence)
             )
         ]
+
+
+@pytest.fixture
+def isolated_clock_pools(clock_database):
+    database_engine, _ = clock_database
+    settings = DatabaseSettings(
+        database_engine.url.render_as_string(hide_password=False),
+        pool_timeout_seconds=1,
+    )
+    business_engine = create_engine(
+        settings.url, pool_size=1, max_overflow=0, pool_timeout=1
+    )
+    try:
+        clock_engine, clock_sessions = create_clock_database(settings)
+        try:
+            business_pool = business_engine.pool
+            clock_pool = clock_engine.pool
+            assert isinstance(business_pool, QueuePool)
+            assert isinstance(clock_pool, QueuePool)
+            assert business_pool is not clock_pool
+            assert business_pool.size() == clock_pool.size() == 1
+            for engine in (business_engine, clock_engine):
+                with (
+                    engine.connect(),
+                    pytest.raises(
+                        sqlalchemy_timeout, match="limit of size 1 overflow 0"
+                    ),
+                ):
+                    engine.connect()
+            yield (
+                sessionmaker(business_engine, expire_on_commit=False),
+                RuntimeClock(clock_sessions),
+                business_engine,
+                clock_engine,
+            )
+            assert business_pool.checkedout() == clock_pool.checkedout() == 0
+        finally:
+            clock_engine.dispose()
+    finally:
+        business_engine.dispose()
+
+
+@pytest.mark.anyio
+async def test_isolated_clock_pool_creates_plan_with_business_connection_checked_out(
+    isolated_clock_pools,
+):
+    sessions, clock, business_engine, clock_engine = isolated_clock_pools
+    runtime = PostgresRuntime(sessions, actor_id="clock-pool-test", clock=clock)
+    checkouts = []
+
+    @event.listens_for(clock_engine, "checkout")
+    def observe_business_checkout(*_):
+        checkouts.append(business_engine.pool.checkedout())
+
+    task = await runtime.create_task(objective="Verify the dedicated clock pool")
+    assert await runtime.create_plan(task_id=task)
+    assert checkouts == [0, 1]
+
+
+def test_isolated_clock_pool_commits_before_business_rollback(isolated_clock_pools):
+    sessions, clock, _, _ = isolated_clock_pools
+    task = uuid4()
+    with sessions() as session:
+        session.add(
+            TaskRow(task_id=task, objective="Roll back", requested_by="clock-pool-test")
+        )
+        session.flush()
+        sample = clock.utc_sample()
+        assert sample.health == "HEALTHY"
+        with clock.sessions() as clock_session:
+            assert clock_session.get_one(ClockEventRow, sample.id).observation == (
+                sample.record()
+            )
+            assert clock_session.get_one(ClockStateRow, 1).watermark == sample.utc
+        session.rollback()
+
+    with sessions() as session:
+        assert session.get(TaskRow, task) is None
+        assert session.get_one(ClockEventRow, sample.id).observation == sample.record()
+        assert session.get_one(ClockStateRow, 1).watermark == sample.utc
+
+
+@pytest.mark.anyio
+async def test_isolated_clock_pool_is_shared_by_concurrent_runtimes(
+    isolated_clock_pools,
+):
+    sessions, clock, _, _ = isolated_clock_pools
+    first = PostgresRuntime(sessions, actor_id="first", clock=clock)
+    second = PostgresRuntime(sessions, actor_id="second", clock=clock)
+    assert first.clock is second.clock is clock
+    tasks = await asyncio.gather(
+        first.create_task(objective="First task"),
+        second.create_task(objective="Second task"),
+    )
+    await asyncio.gather(
+        first.create_plan(task_id=tasks[0]), second.create_plan(task_id=tasks[1])
+    )
+    with sessions() as session:
+        events = session.scalars(
+            select(ClockEventRow).order_by(ClockEventRow.sequence)
+        ).all()
+        state = session.get_one(ClockStateRow, 1)
+        assert len(events) == 4
+        assert [row.sequence for row in events] == list(range(1, 5))
+        assert {row.observation["instance"] for row in events} == {str(clock.instance)}
+        assert {row.observation["health"] for row in events} == {"HEALTHY"}
+        assert state.health == "HEALTHY"
+        assert state.watermark.isoformat() == events[-1].observation["utc"]
 
 
 def export(sessions, case, *, faults=(), actions=None, complete=(), raw=None):

@@ -17,6 +17,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from runtime.authority import AuthorityDecision, OperationAuthority, untrusted_decision
 from runtime.clock import RuntimeClock
+from runtime.database import same_database
 from runtime.models import (
     ActionRow,
     ArtifactRow,
@@ -80,8 +81,8 @@ class PostgresRuntime:
             raise ValueError("worker cleanup timeout must be positive and finite")
         self._worker_cleanup_timeout = worker_cleanup_timeout_seconds
         self._workers: set[asyncio.Task[object]] = set()
-        if clock is not None and clock.sessions is not sessions:
-            raise ValueError("Runtime clock must use the Runtime session factory")
+        if clock is not None and not same_database(sessions, clock.sessions):
+            raise ValueError("Runtime clock must use the same PostgreSQL database")
         self.sessions = sessions
         self.clock = clock or RuntimeClock(sessions)
         self.actor_id = actor_id

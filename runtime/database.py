@@ -1,9 +1,11 @@
 """Runtime 数据库配置；无导入时连接，事务由调用者显式开启。"""
 
 import os
+from collections.abc import Generator
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 
-from sqlalchemy import Engine, create_engine
+from sqlalchemy import Connection, Engine, create_engine
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -32,6 +34,18 @@ class DatabaseSettings:
 
 
 def create_database(settings: DatabaseSettings) -> tuple[Engine, sessionmaker[Session]]:
+    return _create_database(settings)
+
+
+def create_clock_database(
+    settings: DatabaseSettings,
+) -> tuple[Engine, sessionmaker[Session]]:
+    return _create_database(settings, pool_size=1, max_overflow=0)
+
+
+def _create_database(
+    settings: DatabaseSettings, **pool_limits: int
+) -> tuple[Engine, sessionmaker[Session]]:
     if make_url(settings.url).drivername != "postgresql+psycopg":
         raise ValueError("Runtime requires postgresql+psycopg")
     if settings.lease_seconds <= 0:
@@ -57,5 +71,37 @@ def create_database(settings: DatabaseSettings) -> tuple[Engine, sessionmaker[Se
                 f"-c lock_timeout={settings.lock_timeout_ms}"
             ),
         },
+        **pool_limits,
     )
     return engine, sessionmaker(engine, expire_on_commit=False)
+
+
+@contextmanager
+def open_runtime_databases(
+    settings: DatabaseSettings,
+) -> Generator[tuple[Engine, sessionmaker[Session], sessionmaker[Session]]]:
+    """Own both pools for one application entry point."""
+    with ExitStack() as stack:
+        engine, sessions = create_database(settings)
+        stack.callback(engine.dispose)
+        clock_engine, clock_sessions = create_clock_database(settings)
+        stack.callback(clock_engine.dispose)
+        yield engine, sessions, clock_sessions
+
+
+def same_database(first: sessionmaker[Session], second: sessionmaker[Session]) -> bool:
+    """Compare configured PostgreSQL targets without opening connections."""
+    if first is second:
+        return True
+    targets = []
+    for factory in (first, second):
+        bind = factory.kw.get("bind")
+        if isinstance(bind, Connection):
+            bind = bind.engine
+        if not isinstance(bind, Engine) or bind.url.get_backend_name() != "postgresql":
+            return False
+        url = bind.url
+        targets.append(
+            (url.host, url.port or 5432, url.database or url.username, url.query)
+        )
+    return targets[0] == targets[1]

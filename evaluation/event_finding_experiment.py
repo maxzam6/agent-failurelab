@@ -27,8 +27,8 @@ from evaluation.preflight import assess_preflight
 from evaluation.preflight_capture_export import export_capture_evidence
 from evaluation.preflight_review_export import export_event_review_evidence
 from runtime.authority import AuthorityDecision
-from runtime.clock import elapsed, monotonic_now
-from runtime.database import DatabaseSettings, create_database
+from runtime.clock import RuntimeClock, elapsed, monotonic_now
+from runtime.database import DatabaseSettings, open_runtime_databases
 from runtime.investigation_finding import PROTOCOL, EvidenceBinding
 from runtime.models import ArtifactRow
 from runtime.permissions import _digest
@@ -38,9 +38,12 @@ from sandbox import preflight_finding_fixture as fixture
 from sandbox.preflight_review import review_preflight
 
 
-async def prepare_case(sessions, case: fixture.Case):
+async def prepare_case(
+    sessions, case: fixture.Case, *, clock: RuntimeClock | None = None
+):
     lab = await prepare(
         sessions,
+        clock=clock,
         seed_sandbox=True,
         autonomous=False,
         verify_dependency=fixture.verify_dependency,
@@ -344,10 +347,8 @@ async def run(case: fixture.Case, output: Path):
         or url.database != f"afl_b21_{case}_test"
     ):
         raise ValueError("A separate empty local database is required for each case")
-    engine, sessions = create_database(
-        DatabaseSettings(url.render_as_string(hide_password=False))
-    )
-    try:
+    settings = DatabaseSettings(url.render_as_string(hide_password=False))
+    with open_runtime_databases(settings) as (engine, sessions, clock_sessions):
         with engine.connect() as conn:
             identity = conn.execute(
                 text(
@@ -384,7 +385,9 @@ async def run(case: fixture.Case, output: Path):
                 "migration_head": identity[5],
             },
         )
-        lab, truth, initial, attempt, artifacts = await prepare_case(sessions, case)
+        lab, truth, initial, attempt, artifacts = await prepare_case(
+            sessions, case, clock=RuntimeClock(clock_sessions)
+        )
         _write(output, "ground-truth.json", truth)
         _write(
             output,
@@ -540,8 +543,6 @@ async def run(case: fixture.Case, output: Path):
             ),
         )
         print(f"{case}: {verdict.reason}, model_calls={trace.model_calls}")
-    finally:
-        engine.dispose()
 
 
 def main():

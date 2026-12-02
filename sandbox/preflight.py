@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from runtime.authority import AuthorityDecision, ResourceIdentity
 from runtime.clock import ClockUnsafe, RuntimeClock, Sample, postgres_utc
+from runtime.database import same_database
 from runtime.preflight_capture import (
     CaptureTime,
     ObservedOperation,
@@ -62,7 +63,7 @@ def capture_preflight(
     contract, target = decision.effect_contract, decision.target
     params, fingerprint = decision.normalized_parameters, decision.payload_hash
     if (
-        clock.sessions is not sessions
+        not same_database(sessions, clock.sessions)
         or not contract
         or not target
         or not params

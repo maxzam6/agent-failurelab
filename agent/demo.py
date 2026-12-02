@@ -19,7 +19,8 @@ from agent.orchestrator import DecisionOrchestrator
 from agent.skill_registry import SkillRegistry
 from gateway.executor import ToolExecutor
 from gateway.sandbox_tools import SANDBOX_PRODUCER, SANDBOX_READ, sandbox_registry
-from runtime.database import DatabaseSettings, create_database
+from runtime.clock import RuntimeClock
+from runtime.database import DatabaseSettings, open_runtime_databases
 from runtime.result_store import ActionDefinition
 from runtime.service import PostgresRuntime
 from sandbox.scenario import CONSUMER, DEMO_SERVICES, GROUP
@@ -41,19 +42,23 @@ async def main() -> int:
     settings = replace(
         DatabaseSettings.from_env(), url=os.environ["RUNTIME_DATABASE_URL"]
     )
-    engine, sessions = create_database(settings)
-    actor_id = "local-investigator-demo"
-    store = PostgresRuntime(
-        sessions, actor_id=actor_id, lease_seconds=settings.lease_seconds
-    )
-    tool_store = PostgresRuntime(
-        sessions,
-        actor_id=actor_id,
-        lease_seconds=settings.lease_seconds,
-        producer_id=SANDBOX_PRODUCER,
-        producer_kind="TOOL",
-    )
-    try:
+    with open_runtime_databases(settings) as (_, sessions, clock_sessions):
+        clock = RuntimeClock(clock_sessions)
+        actor_id = "local-investigator-demo"
+        store = PostgresRuntime(
+            sessions,
+            actor_id=actor_id,
+            lease_seconds=settings.lease_seconds,
+            clock=clock,
+        )
+        tool_store = PostgresRuntime(
+            sessions,
+            actor_id=actor_id,
+            clock=clock,
+            lease_seconds=settings.lease_seconds,
+            producer_id=SANDBOX_PRODUCER,
+            producer_kind="TOOL",
+        )
         task_id = await store.create_task(
             objective="Diagnose the consumer deployment regression and recommend recovery."
         )
@@ -125,8 +130,6 @@ async def main() -> int:
                 )
             )
             return 0 if result.code in {"COMPLETE", "YIELD"} else 1
-    finally:
-        engine.dispose()
 
 
 if __name__ == "__main__":

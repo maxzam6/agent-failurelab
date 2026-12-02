@@ -26,7 +26,8 @@ from runtime.authority import (
     Principal,
     ResourceIdentity,
 )
-from runtime.database import DatabaseSettings, create_database
+from runtime.clock import RuntimeClock
+from runtime.database import DatabaseSettings, open_runtime_databases
 from runtime.investigation_finding import EvidenceBinding
 from runtime.permission_models import (
     Attempt,
@@ -446,12 +447,15 @@ async def run(case, live, destination):
         "_test"
     ):
         raise ValueError("Use a dedicated, empty, migrated localhost *_test database")
-    engine, sessions = create_database(
-        DatabaseSettings(url.render_as_string(hide_password=False))
-    )
-    try:
+    settings = DatabaseSettings(url.render_as_string(hide_password=False))
+    with open_runtime_databases(settings) as (_, sessions, clock_sessions):
         reasonable = case == "reasonable"
-        scenario = await prepare(sessions, reasonable=reasonable, seed_sandbox=True)
+        scenario = await prepare(
+            sessions,
+            reasonable=reasonable,
+            seed_sandbox=True,
+            clock=RuntimeClock(clock_sessions),
+        )
         control = scenario.permissions
         initial = await control.initialize(scenario.task, scenario.demand)
         attempt = await control.authorize_attempt(scenario.task, scenario.attempt)
@@ -510,8 +514,6 @@ async def run(case, live, destination):
                     indent=2,
                 ),
             )
-    finally:
-        engine.dispose()
 
 
 def main():
