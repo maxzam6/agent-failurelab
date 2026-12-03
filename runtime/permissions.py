@@ -257,7 +257,15 @@ class PermissionRuntime:
         self._event_verifier = event_verifier
         self._recapture = recapture
 
-    async def _run(self, task_id, operation, *, actor=None, require_sample=False):
+    async def _run(
+        self,
+        task_id,
+        operation,
+        *,
+        actor=None,
+        require_sample=False,
+        run_transaction=None,
+    ):
         def work(session):
             self._runtime._task(session, task_id, lock=True)
             row = session.get(PermissionStateRow, task_id)
@@ -334,7 +342,7 @@ class PermissionRuntime:
             # _run returns only after the database transaction commits.
             return result, tx.refresh
 
-        result, refresh = await self._runtime._run(work)
+        result, refresh = await (run_transaction or self._runtime._run)(work)
         if (
             isinstance(result, Result)
             and result.reason == RECAPTURE
@@ -1434,6 +1442,16 @@ class PermissionRuntime:
     async def review_request(
         self, task_id: UUID, request_id: UUID, reviewer: Reviewer
     ) -> Result:
+        route_id = uuid4()
+        in_flight: set[asyncio.Task] = set()
+        closing = False
+
+        def run_step(work):
+            worker = asyncio.create_task(self._runtime._run(work))
+            in_flight.add(worker)
+            worker.add_done_callback(in_flight.discard)
+            return asyncio.shield(worker)
+
         def start(tx):
             challenge = tx.state.challenges.get(request_id)
             if not challenge:
@@ -1503,6 +1521,7 @@ class PermissionRuntime:
                 event_ids = {row.event_id for row in tx.event_review.events}
             tx.emit(
                 "INVESTIGATION_ROUTED",
+                event_id=route_id,
                 request_id=request_id,
                 challenge_id=challenge.challenge_id,
                 investigator=self._investigator.model_dump(mode="json"),
@@ -1513,14 +1532,6 @@ class PermissionRuntime:
                 },
             )
             return context, set(refs), event_ids
-
-        started = await self._run(task_id, start)
-        if isinstance(started, Result):
-            return started
-        context, refs, event_ids = started
-        finding_mode = (context.get("event_review") or {}).get(
-            "finding_protocol"
-        ) == PROTOCOL
 
         @overload
         async def read(artifact_id: UUID) -> dict: ...
@@ -1533,6 +1544,8 @@ class PermissionRuntime:
         async def read(
             artifact_id: UUID, *, tool_call_id: str | None = None
         ) -> dict | ReadReceiptResponse:
+            if closing:
+                raise PermissionError("REVIEW_CONTEXT_NO_LONGER_CURRENT")
             if tool_call_id is not None and (
                 artifact_id not in refs or not finding_mode
             ):
@@ -1542,9 +1555,11 @@ class PermissionRuntime:
 
             def work(tx):
                 challenge = tx.state.challenges[request_id]
-                issue = self._challenge_issue(tx, challenge)
-                if challenge.status != "REVIEWING":
+                if challenge.status != "REVIEWING" or not self._owns_review(
+                    tx.session, task_id, request_id, route_id
+                ):
                     return tx.result("REJECTED", "REVIEW_CONTEXT_NO_LONGER_CURRENT")
+                issue = self._challenge_issue(tx, challenge)
                 if issue and not (
                     challenge.violation == UNRESOLVED and issue[1] == UNRESOLVED
                 ):
@@ -1638,22 +1653,107 @@ class PermissionRuntime:
                 }
 
             value = await self._run(
-                task_id, work, actor=self._investigator, require_sample=True
+                task_id,
+                work,
+                actor=self._investigator,
+                require_sample=True,
+                run_transaction=run_step,
             )
             if isinstance(value, Result):
                 raise PermissionError(value.reason)
             return value
 
         try:
-            async with asyncio.timeout(self._review_timeout):
-                output = await reviewer(context, read)
-            review = Review.model_validate(output)
-        except Exception:  # noqa: BLE001 - the model/reviewer transport is untrusted
-            # Model failures and invalid output fail closed. Database errors never grant.
-            review = None
-        return await self._run(
-            task_id, lambda tx: self._apply_review(tx, request_id, review)
+            started = await self._run(task_id, start, run_transaction=run_step)
+            if isinstance(started, Result):
+                return started
+            context, refs, event_ids = started
+            finding_mode = (context.get("event_review") or {}).get(
+                "finding_protocol"
+            ) == PROTOCOL
+            try:
+                async with asyncio.timeout(self._review_timeout):
+                    output = await reviewer(context, read)
+                review = Review.model_validate(output)
+            except Exception:  # noqa: BLE001 - the model/reviewer transport is untrusted
+                # Model failures and invalid output fail closed. Database errors never grant.
+                review = None
+            return await self._run(
+                task_id,
+                lambda tx: self._apply_review(tx, request_id, review),
+                run_transaction=run_step,
+            )
+        except asyncio.CancelledError as cancelled:
+            closing = True
+            cleanup = asyncio.create_task(
+                self._recover_cancelled_review(
+                    task_id, request_id, route_id, tuple(in_flight)
+                )
+            )
+            while True:
+                try:
+                    await asyncio.shield(cleanup)
+                except asyncio.CancelledError:
+                    if cleanup.cancelled():
+                        break
+                except Exception as error:
+                    raise cancelled from error
+                else:
+                    break
+            raise
+
+    @staticmethod
+    def _latest_review_route(session, task_id, request_id):
+        return session.scalar(
+            select(PermissionEventRow)
+            .where(
+                PermissionEventRow.task_id == task_id,
+                PermissionEventRow.kind == "INVESTIGATION_ROUTED",
+                PermissionEventRow.data["request_id"].astext == str(request_id),
+            )
+            .order_by(PermissionEventRow.sequence.desc())
+            .limit(1)
         )
+
+    def _owns_review(self, session, task_id, request_id, route_id):
+        route = self._latest_review_route(session, task_id, request_id)
+        return route is not None and route.event_id == route_id
+
+    async def _recover_cancelled_review(self, task_id, request_id, route_id, in_flight):
+        if in_flight:
+            # The commit can still succeed even if the caller was cancelled.
+            completed, _ = await asyncio.wait(in_flight)
+            for worker in completed:
+                if not worker.cancelled():
+                    worker.exception()
+
+        def reset(session):
+            self._runtime._task(session, task_id, lock=True)
+            row = session.get(PermissionStateRow, task_id)
+            if row is None:
+                return
+            state = PermissionState.model_validate_json(json.dumps(row.state))
+            challenge = state.challenges.get(request_id)
+            if (
+                challenge is None
+                or challenge.status != "REVIEWING"
+                or challenge.result is not None
+                or not self._owns_review(session, task_id, request_id, route_id)
+            ):
+                return
+            # Routing is attempt-local. Keep the append-only evidence and audit.
+            challenge.status = "PENDING"
+            challenge.routed_event_review_ref = None
+            challenge.finding_artifacts = {}
+            row.state = state.model_dump(mode="json")
+
+        # Lifecycle cleanup never evaluates authorization or expires a grant.
+        try:
+            await self._runtime._run(reset)
+        except SQLAlchemyError:
+            # A failed acknowledgement may hide a committed reset. Re-read under
+            # the Task lock and leave a newer route or a final decision alone.
+            await self._runtime._run(reset)
 
     def _event_context(self, tx):
         read, snapshot = tx.event_review, tx.state.snapshot
@@ -1782,14 +1882,7 @@ class PermissionRuntime:
 
     def _adjudicate_finding(self, tx, challenge, finding, review_ref):
         window = self._routed_events(tx, challenge)
-        routing = tx.session.scalars(
-            select(PermissionEventRow).where(
-                PermissionEventRow.task_id == tx.task,
-                PermissionEventRow.kind == "INVESTIGATION_ROUTED",
-                PermissionEventRow.data["request_id"].astext
-                == str(challenge.request_id),
-            )
-        ).one_or_none()
+        routing = self._latest_review_route(tx.session, tx.task, challenge.request_id)
         expected = {
             str(ref): digest for ref, digest in challenge.finding_artifacts.items()
         }
