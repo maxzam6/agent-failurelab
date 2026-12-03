@@ -10,14 +10,16 @@ from uuid import UUID
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, JsonValue
 
 from runtime.authority import Principal
-from runtime.redaction import redact_v1
+from runtime.redaction import MASK, redact_v1, redact_v2
 
 RECEIPT_EVENT = "INVESTIGATION_READ_RECEIPT"
 SCHEMA_V1 = "read-receipt-v1"
 PROJECTION_V1 = "artifact-projection-v1"
+PROJECTION_V2 = "artifact-projection-v2"
+_REDACTORS = {PROJECTION_V1: redact_v1, PROJECTION_V2: redact_v2}
+PROJECTION_VERSIONS = tuple(_REDACTORS)
 SERIALIZATION_V1 = "sorted-json-utf8-v1"
 EXCERPT_LIMIT = 6000
-MASK = "[REDACTED]"
 ReceiptStatus = Literal["VALID", "INVALID", "UNVERIFIABLE"]
 ProjectionKind = Literal["FULL_DOCUMENT", "TEXT_EXCERPT"]
 ToolCallId = Annotated[str, Field(min_length=1, max_length=256, pattern=r"^\S+$")]
@@ -57,7 +59,9 @@ class ReadReceipt(ReceiptModel):
     artifact_id: UUID
     tool_call_id: ToolCallId
     source_digest: Digest
-    projection_version: Literal["artifact-projection-v1"] = PROJECTION_V1
+    projection_version: Literal["artifact-projection-v1", "artifact-projection-v2"] = (
+        PROJECTION_V1
+    )
     serialization_version: Literal["sorted-json-utf8-v1"] = SERIALIZATION_V1
     read_scope: ReadScope
     truncated: bool
@@ -124,25 +128,27 @@ def _configured_edits(value: str, secrets: tuple[str, ...]):
     return value, edits
 
 
-def _project_v1(
+def _project(
+    projection_version: str,
     artifact_id: UUID,
     source: str,
     content: JsonValue,
     kind: ProjectionKind,
     mask: Callable[[str], str],
 ) -> Projection:
+    redact = _REDACTORS[projection_version]
     # Canonical object order also fixes the traversal order for replaying masks.
     ordered = json.loads(serialize_v1(content))
     if kind == "FULL_DOCUMENT":
         raw = ordered["event_finding"]
         if not isinstance(raw, dict):
             raise ValueError("Missing finding evidence document")
-        document = redact_v1({**raw, "artifact_id": str(artifact_id)}, (), mask=mask)
+        document = redact({**raw, "artifact_id": str(artifact_id)}, (), mask=mask)
         return Projection(document, FullDocument(), False)
     # Run redaction on the entire source before cutting the excerpt, so a
     # credential or JSON string split at the boundary cannot leak its prefix.
-    safe = cast(JsonValue, redact_v1(ordered, (), mask=mask))
-    safe_source = redact_v1(source, (), mask=mask)
+    safe = cast(JsonValue, redact(ordered, (), mask=mask))
+    safe_source = redact(source, (), mask=mask)
     rendered = serialize_v1(safe)
     end = min(EXCERPT_LIMIT, len(rendered))
     scope = TextExcerpt(start=0, end=end)
@@ -194,7 +200,7 @@ def create_receipt(
         index += 1
         return fixed
 
-    projected = _project_v1(artifact_id, source, content, kind, mask)
+    projected = _project(PROJECTION_V2, artifact_id, source, content, kind, mask)
     response = _encode_response(receipt_id, projected)
     return (
         ReadReceipt(
@@ -205,6 +211,7 @@ def create_receipt(
             principal=principal,
             artifact_id=artifact_id,
             tool_call_id=tool_call_id,
+            projection_version=PROJECTION_V2,
             source_digest=source_digest(content),
             read_scope=projected.scope,
             truncated=projected.truncated,
@@ -232,8 +239,13 @@ def verify_projection(
         index += 1
         return value
 
-    projected = _project_v1(
-        receipt.artifact_id, source, content, receipt.read_scope.kind, mask
+    projected = _project(
+        receipt.projection_version,
+        receipt.artifact_id,
+        source,
+        content,
+        receipt.read_scope.kind,
+        mask,
     )
     if (
         remaining

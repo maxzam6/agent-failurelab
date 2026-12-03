@@ -53,7 +53,7 @@ from runtime.permission_models import (
 from runtime.preflight_capture import PreflightCapture
 from runtime.preflight_review import RECAPTURE, UNRESOLVED, EventReview
 from runtime.read_receipt import (
-    PROJECTION_V1,
+    PROJECTION_VERSIONS,
     RECEIPT_EVENT,
     SCHEMA_V1,
     SERIALIZATION_V1,
@@ -1401,7 +1401,7 @@ class PermissionRuntime:
                 return "INVALID"
             if (
                 data.get("schema_version") != SCHEMA_V1
-                or data.get("projection_version") != PROJECTION_V1
+                or data.get("projection_version") not in PROJECTION_VERSIONS
                 or data.get("serialization_version") != SERIALIZATION_V1
             ):
                 return "UNVERIFIABLE"

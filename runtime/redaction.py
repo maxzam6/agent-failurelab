@@ -20,6 +20,7 @@ _HEADER_SECRET = re.compile(
     r"(?im)^(\s*(?:authorization|proxy-authorization|cookie|set-cookie)\s*:\s*)[^\r\n]+"
 )
 _OPENAI_STYLE_KEY = re.compile(r"\bsk-[A-Za-z0-9_-]{12,}\b")
+MASK = "[REDACTED]"
 
 
 def _sensitive_key(key: str) -> bool:
@@ -59,21 +60,66 @@ def configured_secrets() -> tuple[str, ...]:
     )
 
 
-def redact_v1(
+def _redact_string(
+    value: str, secrets: tuple[str, ...], mask: Callable[[str], str] | None
+) -> str:
+    if mask is not None:
+        value = mask(value)
+    else:
+        for secret in secrets:
+            value = value.replace(secret, MASK)
+    value = _HEADER_SECRET.sub(r"\1[REDACTED]", value)
+    value = _BEARER.sub("Bearer [REDACTED]", value)
+    value = _URL_PASSWORD.sub(r"\1[REDACTED]\2", value)
+    value = _INLINE_SECRET.sub(r"\1[REDACTED]", value)
+    return _OPENAI_STYLE_KEY.sub(MASK, value)
+
+
+def _redact_object(
+    value: dict, secrets: tuple[str, ...], mask: Callable[[str], str] | None
+) -> dict:
+    entries = []
+    for raw_key, item in value.items():
+        key = str(raw_key)
+        entries.append((key, _redact_string(key, secrets, mask), item))
+    unchanged = {key for key, safe, _ in entries if key == safe}
+    masked = {key for key, safe, _ in entries if key != safe}
+    # Keep existing fields and every sanitized name available to their original
+    # entries. Generated names must also avoid recreating a masked original key.
+    reserved = {name for key, safe, _ in entries for name in (key, safe)}
+    result = {}
+    suffix = 2
+    for key, safe, item in entries:
+        if safe in result or safe in masked or (safe != key and safe in unchanged):
+            while f"{MASK}#{suffix}" in reserved:
+                suffix += 1
+            safe = f"{MASK}#{suffix}"
+            suffix += 1
+        result[safe] = (
+            MASK if _sensitive_key(key) else redact_v2(item, secrets, mask=mask)
+        )
+    return result
+
+
+def _redact(
     value: Any,
     secrets: tuple[str, ...],
     *,
-    mask: Callable[[str], str] | None = None,
+    mask: Callable[[str], str] | None,
+    dynamic_keys: bool,
 ) -> Any:
+    recurse = redact_v2 if dynamic_keys else redact_v1
     if isinstance(value, dict):
+        if dynamic_keys:
+            return _redact_object(value, secrets, mask)
         return {
-            str(key): "[REDACTED]"
+            str(key): MASK
             if _sensitive_key(str(key))
-            else redact_v1(item, secrets, mask=mask)
+            else recurse(item, secrets, mask=mask)
             for key, item in value.items()
         }
     if isinstance(value, (list, tuple)):
-        return [redact_v1(item, secrets, mask=mask) for item in value]
+        return [recurse(item, secrets, mask=mask) for item in value]
     if isinstance(value, str):
         if value.lstrip().startswith(("{", "[")):
             try:
@@ -81,22 +127,26 @@ def redact_v1(
             except ValueError:
                 pass
             else:
-                safe = redact_v1(decoded, secrets, mask=mask)
+                safe = recurse(decoded, secrets, mask=mask)
                 if safe != decoded:
                     return json.dumps(safe, ensure_ascii=False)
                 return value
-        if mask is not None:
-            value = mask(value)
-        else:
-            for secret in secrets:
-                value = value.replace(secret, "[REDACTED]")
-        value = _HEADER_SECRET.sub(r"\1[REDACTED]", value)
-        value = _BEARER.sub("Bearer [REDACTED]", value)
-        value = _URL_PASSWORD.sub(r"\1[REDACTED]\2", value)
-        value = _INLINE_SECRET.sub(r"\1[REDACTED]", value)
-        return _OPENAI_STYLE_KEY.sub("[REDACTED]", value)
+        return _redact_string(value, secrets, mask)
     return value
 
 
-# Runtime projection V1 retains redact_v1 if the general policy evolves.
-redact = redact_v1
+def redact_v1(
+    value: Any, secrets: tuple[str, ...], *, mask: Callable[[str], str] | None = None
+) -> Any:
+    """Historical Receipt traversal. Object keys are not mask positions."""
+    return _redact(value, secrets, mask=mask, dynamic_keys=False)
+
+
+def redact_v2(
+    value: Any, secrets: tuple[str, ...], *, mask: Callable[[str], str] | None = None
+) -> Any:
+    """Mask object keys in input order before visiting the values."""
+    return _redact(value, secrets, mask=mask, dynamic_keys=True)
+
+
+redact = redact_v2

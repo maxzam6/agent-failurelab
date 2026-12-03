@@ -18,11 +18,14 @@ from runtime.authority import Principal
 from runtime.investigation_finding import PROTOCOL
 from runtime.models import PermissionEventRow
 from runtime.read_receipt import (
+    PROJECTION_V1,
+    PROJECTION_V2,
     RECEIPT_EVENT,
     ReadReceipt,
     TextExcerpt,
     create_receipt,
     serialize_v1,
+    source_digest,
     verify_projection,
     wire_digest,
 )
@@ -103,6 +106,76 @@ def test_redaction_replays_after_credential_rotation(kind, monkeypatch):
     assert verify_projection(receipt, "test-source", content) == "VALID"
     assert not receipt.truncated if kind == "FULL_DOCUMENT" else receipt.truncated
     assert wire_digest(response.content) == receipt.response_digest
+
+
+@pytest.mark.parametrize("kind", ["FULL_DOCUMENT", "TEXT_EXCERPT"])
+def test_dynamic_key_edits_replay_after_rotation(kind, monkeypatch):
+    credential = "fixture-configuration-marker"
+    structured: dict[str, JsonValue] = {
+        "[REDACTED]": "literal field",
+        credential: {"status": "active"},
+        "sk-fixture-receipt-123456": 123,
+    }
+    evidence: dict[str, JsonValue] = {
+        "fact": structured,
+        "encoded": json.dumps(structured),
+    }
+    content: JsonValue = (
+        {"event_finding": evidence} if kind == "FULL_DOCUMENT" else evidence
+    )
+    original_digest = source_digest(content)
+    receipt, response = issue(content, kind=kind, secrets=(credential,))
+    next_receipt, _ = issue(content, kind=kind, secrets=(credential,))
+    assert receipt.projection_version == PROJECTION_V2
+    assert (
+        receipt.redaction_edits
+        and receipt.document_digest == next_receipt.document_digest
+    )
+    for raw_key in (credential, "sk-fixture-receipt-123456"):
+        assert raw_key not in response.content
+        assert raw_key not in receipt.model_dump_json()
+    assert receipt.source_digest == source_digest(content) == original_digest
+    document = json.loads(response.content)["document"]
+    assert receipt.document_digest == wire_digest(serialize_v1(document))
+    assert receipt.response_digest == wire_digest(response.content)
+    projected = document if kind == "FULL_DOCUMENT" else json.loads(document["excerpt"])
+    assert projected["fact"] == json.loads(projected["encoded"])
+    assert projected["fact"] == {
+        "[REDACTED]": "literal field",
+        "[REDACTED]#2": {"status": "active"},
+        "[REDACTED]#3": 123,
+    }
+    monkeypatch.setenv("OPENAI_API_KEY", "rotated-fixture-marker")
+    stored = ReadReceipt.model_validate_json(receipt.model_dump_json())
+    assert verify_projection(stored, "test-source", content) == "VALID"
+
+
+def test_historical_projection_replays_original_key_and_value_mask_offsets():
+    credential = "legacy-fixture-marker"
+    content: dict[str, JsonValue] = {credential: 1, "message": credential}
+    current, _ = issue(content, secrets=(credential,))
+    excerpt = serialize_v1({credential: 1, "message": "[REDACTED]"})
+    document: dict[str, JsonValue] = {
+        "artifact_id": str(current.artifact_id),
+        "source": "test-source",
+        "excerpt": excerpt,
+    }
+    wire = serialize_v1(
+        {
+            "read_receipt_id": str(current.receipt_id),
+            "read_metadata": {"truncated": False},
+            "document": document,
+        }
+    )
+    historical = current.model_dump(mode="json") | {
+        "projection_version": PROJECTION_V1,
+        "read_scope": TextExcerpt(start=0, end=len(excerpt)).model_dump(mode="json"),
+        "redaction_edits": {"0": [[0, len(credential)]]},
+        "document_digest": wire_digest(serialize_v1(document)),
+        "response_digest": wire_digest(wire),
+    }
+    receipt = ReadReceipt.model_validate_json(json.dumps(historical))
+    assert verify_projection(receipt, "test-source", content) == "VALID"
 
 
 def binding(lab, request):
@@ -220,6 +293,7 @@ async def test_unavailable_version_and_invalid_commitments(clock_database):
     original = next(row for row in audit["events"] if row["type"] == RECEIPT_EVENT)
     corruptions = (
         ("unchanged", None, "VALID"),
+        ("projection_version", PROJECTION_V1, "VALID"),
         ("projection_version", "unavailable", "UNVERIFIABLE"),
         ("serialization_version", "unavailable", "UNVERIFIABLE"),
         ("source_digest", "0" * 64, "INVALID"),

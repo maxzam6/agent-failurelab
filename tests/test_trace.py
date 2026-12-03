@@ -255,6 +255,46 @@ def test_trace_redacts_nested_and_inline_secrets(
     assert records(path)[0]["arguments"]["input_token_details"]["cache_read"] == 5
 
 
+def test_trace_redacts_dynamic_keys_in_objects_and_encoded_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    credential = "fixture-configured-trace"
+    dynamic = "sk-fixture-trace-123456"
+    monkeypatch.setenv("OPENAI_API_KEY", credential)
+    path = tmp_path / "dynamic-keys.trace.jsonl"
+    trace = ExecutionTrace(path, uuid4())
+    payload = {
+        "nested": [
+            {
+                credential: {"status": "active"},
+                dynamic: {"status": "closed"},
+                "api_key": "fixture-hidden-value",
+                "username": "max",
+            }
+        ]
+    }
+    trace.emit("sample", arguments=payload, raw_arguments=json.dumps(payload))
+    saved = path.read_text(encoding="utf-8")
+    assert all(
+        key not in saved for key in (credential, dynamic, "fixture-hidden-value")
+    )
+    [event] = records(path)
+    assert (
+        event["arguments"]
+        == json.loads(event["raw_arguments"])
+        == {
+            "nested": [
+                {
+                    "[REDACTED]": {"status": "active"},
+                    "[REDACTED]#2": {"status": "closed"},
+                    "api_key": "[REDACTED]",
+                    "username": "max",
+                }
+            ]
+        }
+    )
+
+
 class Input(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     service_id: str
