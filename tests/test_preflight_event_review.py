@@ -392,7 +392,16 @@ async def test_unknown_routes_scoped_evidence_and_never_grants(
     assert len(calls) == 1
     log, _ = await archive(lab, "review-" + answer.lower(), output=outcome)
     assert not log["grants"]
-    assert any(row["type"] == "INVESTIGATION_EVENT_READ" for row in log["events"])
+    index = next(
+        i
+        for i, row in enumerate(log["events"])
+        if row["type"] == "INVESTIGATION_EVENT_READ"
+    )
+    read = log["events"][index]
+    summary = log["events"][index + 1]
+    assert summary["type"] == "PREFLIGHT_EVENT_DECISION"
+    assert summary["event_review_ref"] == read["event_review_ref"]
+    assert summary["outcome"] == "EVIDENCE_READ"
     assert last_review(log)["complete"]
 
 

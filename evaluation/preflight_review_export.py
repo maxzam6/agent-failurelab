@@ -17,7 +17,12 @@ from evaluation.preflight_schema import (
     ResourceRule,
 )
 from runtime.models import ClockEventRow
+from runtime.permission_models import Outcome
 from runtime.preflight_review import RECAPTURE, EventReview
+
+_FINAL_OUTCOMES: frozenset[Outcome] = frozenset(
+    {"APPROVED", "REJECTED", "NEED_MORE_EVIDENCE", "HUMAN_ESCALATION"}
+)
 
 
 def export_event_review_evidence(
@@ -36,7 +41,7 @@ def export_event_review_evidence(
             row
             for row in reversed(events)
             if row["type"] == "PREFLIGHT_EVENT_DECISION"
-            and row.get("outcome") != "EVIDENCE_READ"
+            and row.get("outcome") in _FINAL_OUTCOMES
             and row.get("event_review_ref") in relevant
         ),
         None,
@@ -59,7 +64,7 @@ def export_event_review_evidence(
         generation=report.live_generation,
         event_cursor=report.upper_cursor,
         outcome="GRANTED" if decision["outcome"] == "APPROVED" else "BLOCKED",
-        reason=decision["reason"] or "INVESTIGATION_ROUTED",
+        reason=decision["reason"] or decision["outcome"],
         event_conclusion=(
             "NO_RELEVANT_CHANGES"
             if report.reason == "PREFLIGHT_EVENT_REVIEW_PASSED"

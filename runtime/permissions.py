@@ -4,7 +4,7 @@ import asyncio
 import json
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta
-from typing import Protocol, overload
+from typing import NamedTuple, Protocol, overload
 from uuid import UUID, uuid4
 
 from pydantic import AwareDatetime, TypeAdapter, ValidationError
@@ -81,6 +81,12 @@ class EvidenceReader(Protocol):
 
 
 Reviewer = Callable[[dict, EvidenceReader], Awaitable[object]]
+
+
+class _InvestigationRoute(NamedTuple):
+    context: dict
+    artifact_ids: set[UUID]
+    event_ids: set[UUID]
 
 
 def _binding(decision: AuthorityDecision) -> str:
@@ -322,17 +328,23 @@ class PermissionRuntime:
             tx.expire()
             result = operation(tx)
             if tx.event_review_ref:
+                if isinstance(result, Result):
+                    outcome, reason, request_id = (
+                        result.outcome,
+                        result.reason,
+                        result.request_id,
+                    )
+                elif isinstance(result, (dict, ReadReceiptResponse)):
+                    outcome, reason, request_id = "EVIDENCE_READ", None, None
+                elif isinstance(result, _InvestigationRoute):
+                    outcome, reason, request_id = "INVESTIGATION_ROUTED", None, None
+                else:
+                    raise TypeError("Unsupported preflight event decision result")
                 tx.emit(
                     "PREFLIGHT_EVENT_DECISION",
-                    outcome=result.outcome
-                    if isinstance(result, Result)
-                    else "EVIDENCE_READ"
-                    if isinstance(result, dict)
-                    else "INVESTIGATION_ROUTED",
-                    reason=result.reason if isinstance(result, Result) else None,
-                    request_id=result.request_id
-                    if isinstance(result, Result)
-                    else None,
+                    outcome=outcome,
+                    reason=reason,
+                    request_id=request_id,
                 )
             payload = state.model_dump(mode="json")
             if row is None:
@@ -1531,7 +1543,7 @@ class PermissionRuntime:
                     for ref, digest in challenge.finding_artifacts.items()
                 },
             )
-            return context, set(refs), event_ids
+            return _InvestigationRoute(context, set(refs), event_ids)
 
         @overload
         async def read(artifact_id: UUID) -> dict: ...

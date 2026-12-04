@@ -4,11 +4,13 @@ import json
 import sys
 from copy import deepcopy
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
 from evaluation.__main__ import main
 from evaluation.preflight import assess_preflight
+from evaluation.preflight_review_export import export_event_review_evidence
 from evaluation.preflight_schema import PreflightAssessment, PreflightEvidence
 
 FIXTURE = Path(__file__).parent / "fixtures" / "preflight-v1.json"
@@ -46,6 +48,42 @@ def finding(assessment, check):
 
 def status(data, check):
     return finding(assess(data), check).status
+
+
+@pytest.mark.parametrize(
+    ("outcome", "reason"),
+    [
+        ("INVESTIGATION_ROUTED", None),
+        ("EVIDENCE_READ", None),
+        ("INVESTIGATION_REQUIRED", "REVIEW_IN_PROGRESS"),
+        ("INVESTIGATION_REQUIRED", "PREFLIGHT_EVENT_UNRESOLVED"),
+        ("REVIEW_IN_PROGRESS", None),
+        ("UNKNOWN_OUTCOME", None),
+    ],
+)
+def test_event_review_export_requires_final_outcome(outcome, reason):
+    original = PreflightEvidence.model_validate_json(json.dumps(SUITE["baseline"]))
+    assert original.snapshot and original.authorization
+    assert (
+        export_event_review_evidence(
+            Mock(),
+            original,
+            [
+                {
+                    "type": "PREFLIGHT_EVENT_REVIEW",
+                    "event_id": "review",
+                    "snapshot_id": original.snapshot.snapshot_id,
+                },
+                {
+                    "type": "PREFLIGHT_EVENT_DECISION",
+                    "event_review_ref": "review",
+                    "outcome": outcome,
+                    "reason": reason,
+                },
+            ],
+        )
+        is original
+    )
 
 
 @pytest.mark.parametrize("case_id", CASES)

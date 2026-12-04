@@ -1,5 +1,6 @@
 """Read Receipt V1, including the real PostgreSQL commit boundary."""
 
+import asyncio
 import json
 from copy import deepcopy
 from dataclasses import replace
@@ -10,10 +11,12 @@ import pytest
 from langchain_core.messages import AIMessage, ToolMessage
 from pydantic import JsonValue
 from sqlalchemy import text
-from test_preflight_investigation_finding import finding, fresh_attempt, start
+from test_preflight_investigation_finding import finding, fresh_attempt, start, wrap
 
 from agent.permission_review import permission_reviewer
 from agent.trace import current_trace
+from evaluation.preflight_capture_export import export_capture_evidence
+from evaluation.preflight_review_export import export_event_review_evidence
 from runtime.authority import Principal
 from runtime.investigation_finding import PROTOCOL
 from runtime.models import PermissionEventRow
@@ -22,6 +25,7 @@ from runtime.read_receipt import (
     PROJECTION_V2,
     RECEIPT_EVENT,
     ReadReceipt,
+    ReadReceiptResponse,
     TextExcerpt,
     create_receipt,
     serialize_v1,
@@ -185,6 +189,111 @@ def binding(lab, request):
         "challenge_id": request.challenge_id,
         "principal": lab.investigator,
     }
+
+
+@pytest.mark.parametrize("cancel_review", [True, False], ids=["cancelled", "final"])
+async def test_receipt_event_classification_and_export(clock_database, cancel_review):
+    lab, truth, attempt, _ = await start(clock_database, "a")
+    ordinary, response = None, None
+
+    async def reviewer(context, read):
+        nonlocal ordinary, response
+        artifact_id = UUID(
+            context["event_review"]["finding_artifacts"][0]["artifact_id"]
+        )
+        ordinary = await read(artifact_id)
+        response = await read(artifact_id, tool_call_id="preflight-evidence")
+        if cancel_review:
+            raise asyncio.CancelledError
+        return wrap(context, await finding(context, read, truth["expected_finding"]))
+
+    final = None
+    if cancel_review:
+        with pytest.raises(asyncio.CancelledError):
+            await lab.permissions.review_request(lab.task, attempt.request_id, reviewer)
+    else:
+        final = await lab.permissions.review_request(
+            lab.task, attempt.request_id, reviewer
+        )
+        assert final.outcome == "NEED_MORE_EVIDENCE"
+
+    assert isinstance(ordinary, dict)
+    assert isinstance(response, ReadReceiptResponse)
+    events = (await lab.permissions.audit(lab.task))["events"]
+    (receipt_row,) = [row for row in events if row["type"] == RECEIPT_EVENT]
+    receipt = ReadReceipt.model_validate_json(json.dumps(receipt_row["receipt"]))
+    assert receipt.receipt_id == response.receipt_id
+    content = json.loads(response.content)
+    assert content["document"] == ordinary
+    assert content["read_receipt_id"] == str(receipt.receipt_id)
+    assert (
+        wire_digest(response.content)
+        == response.response_digest
+        == receipt.response_digest
+    )
+    assert wire_digest(serialize_v1(content["document"])) == receipt.document_digest
+    assert (
+        await lab.permissions.verify_read_receipt(
+            receipt.receipt_id, **binding(lab, attempt)
+        )
+        == "VALID"
+    )
+
+    # Each transaction's summary follows its specific audit event.
+    for event_type, outcome in (
+        ("INVESTIGATION_ROUTED", "INVESTIGATION_ROUTED"),
+        (RECEIPT_EVENT, "EVIDENCE_READ"),
+    ):
+        index = next(i for i, row in enumerate(events) if row["type"] == event_type)
+        summary = events[index + 1]
+        assert summary["type"] == "PREFLIGHT_EVENT_DECISION"
+        assert summary["outcome"] == outcome
+        assert summary["event_review_ref"] == events[index]["event_review_ref"]
+    reads = [
+        row
+        for row in events
+        if row["type"] == "PREFLIGHT_EVENT_DECISION"
+        and row["outcome"] == "EVIDENCE_READ"
+    ]
+    assert len(reads) == (2 if cancel_review else 4)
+
+    def check_export(session):
+        original = export_capture_evidence(
+            session,
+            "receipt-event-classification",
+            lab.published_snapshot,
+            lab.capture_artifact,
+            lab.repair.assess(lab.attempt.proposal),
+            lab.policy.snapshot_max_age,
+            events,
+        )
+        before = original.model_dump()
+        exported = export_event_review_evidence(session, original, events)
+        assert original.model_dump() == before
+        if final is None:
+            assert not any(row["type"] == "RUNTIME_AUTHORITY_DECIDED" for row in events)
+            assert exported is original
+            assert exported.authorization is None
+        else:
+            decision = events[-1]
+            assert decision["type"] == "PREFLIGHT_EVENT_DECISION"
+            assert decision["outcome"] == final.outcome
+            assert exported.authorization is not None
+            assert (
+                exported.authorization.ref == f"permission_event:{decision['event_id']}"
+            )
+            assert exported.authorization.outcome == "BLOCKED"
+            assert exported.authorization.reason == final.reason
+            late_read = reads[-1] | {
+                "event_id": str(uuid4()),
+                "sequence": decision["sequence"] + 1,
+            }
+            assert (
+                export_event_review_evidence(session, original, [*events, late_read])
+                == exported
+            )
+
+    await lab.runtime._run(check_export)
 
 
 async def test_receipts_are_committed_distinct_scoped_and_trace_independent(
