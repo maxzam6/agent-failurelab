@@ -72,11 +72,13 @@ def test_observation_projection_preserves_diagnostic_text_and_result_shape() -> 
     ],
 )
 @pytest.mark.parametrize("closing", [False, True])
+@pytest.mark.parametrize("repair_claims", [False, True])
 async def test_model_adapter_uses_structured_function_call(
     monkeypatch: pytest.MonkeyPatch,
     base_url: str | None,
     request_url: str,
     closing: bool,
+    repair_claims: bool,
 ) -> None:
     monkeypatch.setenv("OPENAI_MODEL", "deepseek-test-model")
     if base_url is None:
@@ -101,6 +103,15 @@ async def test_model_adapter_uses_structured_function_call(
         assert function["function"]["strict"] is False
         schema = function["function"]["parameters"]
         assert schema["additionalProperties"] is False
+        repair_properties = schema["$defs"]["RepairHandoff"]["properties"]
+        assert ("claims" in repair_properties) is repair_claims
+        assert ("RepairClaim" in schema["$defs"]) is repair_claims
+        if repair_claims:
+            system_prompt = body["messages"][0]["content"]
+            assert "BROKER_SCHEMA_VALID" in system_prompt
+            assert "V1_ACCEPTS_V2_REJECTS" in system_prompt
+            assert "The scoped Broker record satisfies the common Broker schema." in system_prompt
+            assert "Consumer v1 accepts and v2 rejects the scoped Broker record." in system_prompt
         assert len(schema["properties"]["decision"]["oneOf"]) == (2 if closing else 6)
         working = json.loads(body["messages"][1]["content"])
         assert working["ledger"]["items"] == [
@@ -170,7 +181,9 @@ async def test_model_adapter_uses_structured_function_call(
             lambda **kwargs: adapter(http_async_client=client, **kwargs),
         )
         usage = []
-        decide = model.openai_decider("Read only.", on_usage=usage.append)
+        decide = model.openai_decider(
+            "Read only.", on_usage=usage.append, repair_claims=repair_claims
+        )
         raw = await decide(
             {
                 "closing": {"allowed": ["COMPLETE", "YIELD"]} if closing else None,
@@ -394,3 +407,19 @@ async def test_output_at_token_limit_uses_provider_finish_reason(
         assert result == TruncatedModelOutput(finish_reason)
         assert response["adapter_result"] == "TRUNCATED"
         assert response["selected_proposal_id"] is None
+
+
+async def test_real_model_demo_enables_repair_claims(monkeypatch: pytest.MonkeyPatch) -> None:
+    from agent import demo
+
+    received: dict[str, object] = {}
+    expected = object()
+
+    def fake_decider(prompt: str, *, repair_claims: bool = False) -> object:
+        received["prompt"] = prompt
+        received["repair_claims"] = repair_claims
+        return expected
+
+    monkeypatch.setattr(demo, "openai_decider", fake_decider)
+    assert demo._investigation_model("Read only.") is expected
+    assert received == {"prompt": "Read only.", "repair_claims": True}

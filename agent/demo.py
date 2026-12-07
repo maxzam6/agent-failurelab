@@ -15,6 +15,7 @@ from agent.context_models import ContextScope
 from agent.context_service import ContextService
 from agent.graph import run_agent
 from agent.model import openai_decider
+from agent.nodes.investigate import ModelDecision
 from agent.orchestrator import DecisionOrchestrator
 from agent.skill_registry import SkillRegistry
 from gateway.executor import ToolExecutor
@@ -24,6 +25,11 @@ from runtime.database import DatabaseSettings, open_runtime_databases
 from runtime.result_store import ActionDefinition
 from runtime.service import PostgresRuntime
 from sandbox.scenario import CONSUMER, DEMO_SERVICES, GROUP
+
+
+def _investigation_model(prompt: str) -> ModelDecision:
+    """Build the real-model demo with the full Repair Claim contract enabled."""
+    return openai_decider(prompt, repair_claims=True)
 
 
 async def main() -> int:
@@ -37,7 +43,7 @@ async def main() -> int:
         .joinpath("investigator.md")
         .read_text(encoding="utf-8")
     )
-    model = openai_decider(prompt)
+    model = _investigation_model(prompt)
     skills = SkillRegistry.local()
     settings = replace(
         DatabaseSettings.from_env(), url=os.environ["RUNTIME_DATABASE_URL"]
