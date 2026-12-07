@@ -18,11 +18,31 @@ from agent.decisions import (
     ReviewedEnvelope,
 )
 from agent.model_context import model_context
-from agent.nodes.investigate import ModelDecision
+from agent.nodes.investigate import (
+    MODEL_OUTPUT_TRUNCATED,
+    ModelDecision,
+    TruncatedModelOutput,
+)
 from agent.trace import artifact_ids, content_digest, current_trace
 from runtime.clock import elapsed, monotonic_now
 
 GUIDANCE_VERSION = "operational-2.1"
+
+COMPACT_REPAIR_REPORT = (
+    "\nKeep the report and each Finding concise. Cite persisted Artifact IDs without "
+    "repeating evidence or the same explanation in the report, Ledger and repair handoff. "
+    "If a multi-item Ledger patch and a report would be long together, submit UPDATE_LEDGER "
+    "first while it is available, then report against the resulting revision."
+)
+TRUNCATION_RECOVERY = (
+    "\nThe previous response reached the output limit. Nothing from that response was "
+    "applied. Use the current Ledger and stored evidence. Submit one smaller, complete "
+    "decision with short factual text and the required evidence and Claim references. "
+    "When UPDATE_LEDGER is available, submit only the necessary Ledger changes in that "
+    "decision before writing the final report. Do not repeat completed reads or patches. "
+    "When only closure is allowed, submit a compact allowed closure and include any "
+    "required Ledger correction."
+)
 
 
 class DeepSeekChatOpenAI(ChatOpenAI):
@@ -149,14 +169,22 @@ def _decision_tool(
     | type[ClosingEnvelope]
     | type[ReviewedEnvelope]
     | type[ReviewedClosing],
+    *,
+    repair_claims: bool = False,
 ) -> dict[str, Any]:
+    parameters = envelope.model_json_schema()
+    if not repair_claims:
+        # Preserve the historical provider schema for previously configured callers.
+        definitions = parameters["$defs"]
+        definitions["RepairHandoff"]["properties"].pop("claims", None)
+        definitions.pop("RepairClaim", None)
     return {
         "type": "function",
         "function": {
             "name": DecisionEnvelope.__name__,
             "description": "Propose exactly one decision using current evidence.",
             "strict": False,
-            "parameters": _compact_schema(envelope.model_json_schema()),
+            "parameters": _compact_schema(parameters),
         },
     }
 
@@ -173,7 +201,10 @@ def investigation_client() -> DeepSeekChatOpenAI:
 
 
 def openai_decider(
-    prompt: str, *, on_usage: Callable[[UsageMetadata | None], None] | None = None
+    prompt: str,
+    *,
+    on_usage: Callable[[UsageMetadata | None], None] | None = None,
+    repair_claims: bool = False,
 ) -> ModelDecision:
     guidance = (Path(__file__).with_name("prompts") / "operational.md").read_text(
         encoding="utf-8"
@@ -184,7 +215,8 @@ def openai_decider(
             _decision_tool(
                 ReviewedEnvelope
                 if os.getenv("REVIEWER_ENABLED") == "1"
-                else DecisionEnvelope
+                else DecisionEnvelope,
+                repair_claims=repair_claims,
             )
         ],
         tool_choice="required",
@@ -196,7 +228,8 @@ def openai_decider(
             _decision_tool(
                 ReviewedClosing
                 if os.getenv("REVIEWER_ENABLED") == "1"
-                else ClosingEnvelope
+                else ClosingEnvelope,
+                repair_claims=repair_claims,
             )
         ],
         tool_choice="required",
@@ -206,6 +239,11 @@ def openai_decider(
 
     async def decide(context: dict[str, object]) -> object:
         bound = close if context.get("closing") else investigate
+        feedback = context.get("schema_feedback")
+        retrying_truncation = (
+            isinstance(feedback, dict)
+            and feedback.get("code") == MODEL_OUTPUT_TRUNCATED
+        )
         trace = current_trace()
         if trace is not None:
             trace.raw_provider_calls = []
@@ -218,6 +256,8 @@ def openai_decider(
                 + guidance
                 + "\n每轮只有第一个 DecisionEnvelope 提案会被处理，其余提案全部丢弃。"
                 "必须等实际执行结果和最新 Ledger 返回后，再选择下一个行动。"
+                + (COMPACT_REPAIR_REPORT if repair_claims else "")
+                + (TRUNCATION_RECOVERY if retrying_truncation else "")
             ),
             HumanMessage(
                 content=json.dumps(
@@ -239,6 +279,12 @@ def openai_decider(
             raise
         if on_usage is not None:
             on_usage(raw.usage_metadata if isinstance(raw, AIMessage) else None)
+        finish_reason = (
+            raw.response_metadata.get("finish_reason")
+            if isinstance(raw, AIMessage)
+            else None
+        )
+        truncated = finish_reason in ("length", "max_tokens")
         if trace is not None:
             usage = raw.usage_metadata if isinstance(raw, AIMessage) else None
             if usage:
@@ -248,6 +294,9 @@ def openai_decider(
                 trace.total_cached_tokens += details.get("cache_read", 0)
             original = trace.raw_provider_calls
             invalid = bool(isinstance(raw, AIMessage) and raw.invalid_tool_calls)
+            rejection = MODEL_OUTPUT_TRUNCATED if truncated else None
+            if invalid and rejection is None:
+                rejection = "INVALID_TOOL_CALL_IN_RESPONSE"
             parsed = raw.tool_calls if isinstance(raw, AIMessage) else []
             candidates = []
             for order, call in enumerate(original):
@@ -283,7 +332,7 @@ def openai_decider(
                         if isinstance(decision, dict)
                         else None,
                         "disposition": "rejected"
-                        if invalid
+                        if rejection
                         else "accepted"
                         if order == 0
                         and function.get("name") == DecisionEnvelope.__name__
@@ -291,8 +340,8 @@ def openai_decider(
                         else "discarded"
                         if order
                         else "rejected",
-                        "reason": "INVALID_TOOL_CALL_IN_RESPONSE"
-                        if invalid
+                        "reason": rejection
+                        if rejection
                         else "LATER_PROPOSAL"
                         if order
                         else "FUNCTION_NAME_MISMATCH"
@@ -310,15 +359,20 @@ def openai_decider(
                 invalid_tool_calls=raw.invalid_tool_calls
                 if isinstance(raw, AIMessage)
                 else [],
+                finish_reason=finish_reason,
                 selected_proposal_id=candidates[0]["proposal_id"]
                 if candidates and candidates[0]["disposition"] == "accepted"
                 else None,
-                adapter_result="FIRST"
+                adapter_result="TRUNCATED"
+                if truncated
+                else "FIRST"
                 if candidates and candidates[0]["disposition"] == "accepted"
                 else "NONE",
                 usage=usage,
                 request_latency_ms=round(elapsed(started, monotonic_now()) * 1000),
             )
+        if truncated:
+            return TruncatedModelOutput(str(finish_reason))
         if (
             not isinstance(raw, AIMessage)
             or raw.invalid_tool_calls

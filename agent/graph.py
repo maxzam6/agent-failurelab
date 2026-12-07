@@ -21,7 +21,12 @@ from agent.decisions import (
     UpdateLedger,
     Yield,
 )
-from agent.nodes.investigate import ModelDecision, investigate
+from agent.nodes.investigate import (
+    MODEL_OUTPUT_TRUNCATED,
+    ModelDecision,
+    TruncatedModelOutput,
+    investigate,
+)
 from agent.nodes.router import route_next
 from agent.orchestrator import DecisionOrchestrator, failure
 from agent.state import AgentState
@@ -232,6 +237,7 @@ class _Loop:
         except (ValidationError, ValueError, TypeError, RecursionError) as exc:
             self.validated = None
             self.invalid += 1
+            raw = self.raw
             rules = []
             if isinstance(exc, ValidationError):
                 rules = [
@@ -246,13 +252,17 @@ class _Loop:
                     )[:8]
                 ]
             self.feedback = {
-                "code": "REQUEST_INVALID",
+                "code": MODEL_OUTPUT_TRUNCATED
+                if isinstance(raw, TruncatedModelOutput)
+                else "REQUEST_INVALID",
                 "stage": "decision_validation",
                 "write_state": "NOT_ATTEMPTED",
                 "next_action": "CORRECT",
                 "rules": rules,
                 "remaining_corrections": MAX_REQUEST_GENERATIONS - self.invalid,
             }
+            if isinstance(raw, TruncatedModelOutput):
+                self.feedback["finish_reason"] = raw.finish_reason
             if self.invalid >= MAX_REQUEST_GENERATIONS:
                 self.stop = "SCHEMA_BUDGET_EXHAUSTED"
             if self.agent.trace is not None:

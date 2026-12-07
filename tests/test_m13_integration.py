@@ -15,12 +15,15 @@ from sqlalchemy import Engine
 from sqlalchemy.exc import IntegrityError, InterfaceError, OperationalError
 from sqlalchemy.orm import Session, sessionmaker
 
+from agent import model as model_adapter
 from agent.budget import ExecutionBudget, ExecutionLimits
 from agent.context_cache import ExecutionContextCache
 from agent.context_models import ContextScope
 from agent.context_service import ContextService
 from agent.decisions import DecisionEnvelope, DecisionResult
 from agent.graph import run_agent
+from agent.model_context import model_context
+from agent.nodes.investigate import MODEL_OUTPUT_TRUNCATED
 from agent.orchestrator import ArtifactIntegrityConflict, DecisionOrchestrator
 from agent.skill_registry import SkillRegistry
 from agent.trace import ExecutionTrace
@@ -159,6 +162,171 @@ def logs() -> dict[str, object]:
 def last_ref(result: object) -> str:
     assert isinstance(result, dict)
     return str(result["artifact_ref"])
+
+
+@pytest.mark.parametrize("recover", [True, False])
+async def test_truncated_report_retries_without_replaying_committed_steps(
+    investigation, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, recover: bool
+) -> None:
+    agent, store, _ = investigation
+    agent.trace = ExecutionTrace(
+        tmp_path / "truncation.jsonl", agent.lease.execution_id
+    )
+    monkeypatch.setenv("OPENAI_MODEL", "deepseek-test")
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    refs = []
+    calls = 0
+
+    def response(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        body = json.loads(request.content)
+        working = json.loads(body["messages"][1]["content"])
+        finish_reason = "tool_calls"
+        assert body["max_tokens"] == 2200
+        [function] = body["tools"]
+        assert "RepairClaim" in function["function"]["parameters"]["$defs"]
+        assert (
+            "Keep the report and each Finding concise" in body["messages"][0]["content"]
+        )
+        if calls == 1:
+            choice = tool("get_deployment_history", service_id=CONSUMER)
+        elif calls == 2:
+            refs.append(last_ref(working["last_result"]["output"]))
+            choice = logs()
+        elif calls == 3:
+            refs.append(last_ref(working["last_result"]["output"]))
+            choice = proposal(
+                "UPDATE_LEDGER",
+                base_revision=0,
+                operations=[
+                    {
+                        "type": "ADD",
+                        "question": "Does deployment timing corroborate the parse errors?",
+                        "status": "PARTIAL",
+                        "finding": "Deployment and errors were observed.",
+                        "artifact_refs": refs,
+                    }
+                ],
+            )
+        else:
+            if calls >= 5 and (not recover or calls == 5):
+                feedback = working["schema_feedback"]
+                assert feedback["code"] == MODEL_OUTPUT_TRUNCATED
+                assert feedback["finish_reason"] == "length"
+                assert feedback["remaining_corrections"] == 7 - calls
+                assert (
+                    "Nothing from that response was applied"
+                    in body["messages"][0]["content"]
+                )
+                assert (
+                    "Do not repeat completed reads or patches"
+                    in body["messages"][0]["content"]
+                )
+                assert working["ledger"]["revision"] == 1
+                assert working["ledger"]["items"][0]["artifact_refs"] == refs
+            if calls == 4 or not recover:
+                finish_reason = "length"
+                choice = None
+            elif calls == 5:
+                [item] = working["ledger"]["items"]
+                choice = proposal(
+                    "UPDATE_LEDGER",
+                    base_revision=1,
+                    operations=[
+                        {
+                            "type": "UPDATE",
+                            "item_id": item["item_id"],
+                            "changes": {
+                                "status": "RESOLVED",
+                                "finding": "The parse errors followed the deployment.",
+                            },
+                        }
+                    ],
+                )
+            else:
+                assert calls == 6 and working["ledger"]["revision"] == 2
+                assert "schema_feedback" not in working
+                choice = proposal(
+                    "COMPLETE",
+                    conclusion="The deployment and subsequent parse errors correlate.",
+                    evidence_refs=refs,
+                    unresolved_items=["Causality is unconfirmed."],
+                )
+        arguments = (
+            '{"decision":{"type":"COMPLETE","ledger_patch":{"base_revision":1,"operations":['
+            if choice is None
+            else json.dumps(choice)
+        )
+        return httpx.Response(
+            200,
+            json={
+                "id": f"proposal-{calls}",
+                "model": "deepseek-test",
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": finish_reason,
+                        "message": {
+                            "role": "assistant",
+                            "tool_calls": [
+                                {
+                                    "id": f"call-{calls}",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "DecisionEnvelope",
+                                        "arguments": arguments,
+                                    },
+                                }
+                            ],
+                        },
+                    }
+                ],
+            },
+        )
+
+    adapter = model_adapter.DeepSeekChatOpenAI
+    async with httpx.AsyncClient(transport=httpx.MockTransport(response)) as client:
+        monkeypatch.setattr(
+            model_adapter,
+            "DeepSeekChatOpenAI",
+            lambda **kwargs: adapter(http_async_client=client, **kwargs),
+        )
+        result = await run_agent(
+            agent,
+            model_adapter.openai_decider("Read only.", repair_claims=True),
+            renewal_interval_seconds=8,
+        )
+    assert result.code == ("COMPLETE" if recover else "SCHEMA_BUDGET_EXHAUSTED")
+    assert calls == agent.budget.llm_turns == 6
+    assert agent.budget.tool_calls == 2
+    ledger = await agent.read_ledger()
+    assert ledger.revision == (2 if recover else 1)
+    assert len(ledger.items) == 1
+    assert [str(ref) for ref in ledger.items[0].artifact_refs] == refs
+    artifacts = await store.list_artifacts(
+        task_id=agent.scope.task_id,
+        action_node_id=agent.scope.action_node_id,
+        execution_id=agent.lease.execution_id,
+    )
+    assert sum(row.artifact_type == "CONCLUSION" for row in artifacts) == int(recover)
+    assert sum(row.artifact_type == "OBSERVATION" for row in artifacts) == 2
+    rows = [
+        json.loads(line)
+        for line in agent.trace.path.read_text(encoding="utf-8").splitlines()
+    ]
+    rejected = [
+        row["turn"]
+        for row in rows
+        if row["event"] == "decision_validation" and not row["accepted"]
+    ]
+    assert rejected == ([4] if recover else [4, 5, 6])
+    assert not any(
+        row["turn"] in rejected
+        and row["event"]
+        in {"gateway_execution", "ledger_patch_committed", "final_diagnosis"}
+        for row in rows
+    )
 
 
 @pytest.mark.parametrize("trace_enabled", [False, True])
@@ -1871,6 +2039,262 @@ async def test_progress_and_evidence_backed_scope_expansion(
     expired_scope = await dispatch(agent, outside)
     assert expired_scope.error and expired_scope.error.code == denied.error.code
     assert agent.budget.tool_calls == 4
+
+
+def broker_log_arguments(*, empty_window: bool = False) -> dict[str, object]:
+    start = TEST_UTC - timedelta(minutes=20)
+    return {
+        "service_id": BROKER,
+        "start": start.isoformat(),
+        "end": (start if empty_window else TEST_UTC).isoformat(),
+        "level": "ERROR",
+    }
+
+
+async def test_broker_observation_reaches_model_and_ledger(
+    investigation, database
+) -> None:
+    agent, store, _ = investigation
+    with database[1].begin() as session:
+        session.execute(
+            service_logs.insert().values(
+                log_id="broker-check",
+                service_id=BROKER,
+                occurred_at=TEST_UTC - timedelta(minutes=16),
+                level="ERROR",
+                error_code="EVENT_SCHEMA_REJECTED",
+                message="Producer omitted order_id. Both v1 and v2 reject offset 120.",
+            )
+        )
+    question = "Did an upstream schema error predate the v2 deployment?"
+    refs: list[str] = []
+    item_id = broker_ref = ""
+    finding = ""
+    turn = 0
+    arguments = broker_log_arguments()
+
+    async def model(context):
+        nonlocal turn, item_id, broker_ref, finding
+        turn += 1
+        visible = json.loads(json.dumps(model_context(context)))
+        last = visible["last_result"]
+        ledger = visible["ledger"]
+        if turn == 1:
+            return tool("get_deployment_history", service_id=CONSUMER)
+        if turn == 2:
+            refs.append(last_ref(last["output"]))
+            return logs()
+        if turn == 3:
+            refs.append(last_ref(last["output"]))
+            scope = visible["investigation_progress"]["scope"]
+            assert scope["broker_log_check"]["tool_name"] == "query_service_logs"
+            return proposal(
+                "UPDATE_LEDGER",
+                base_revision=ledger["revision"],
+                operations=[
+                    {
+                        "type": "ADD",
+                        "question": question,
+                        "status": "OPEN",
+                        "priority": "CORE",
+                        "finding": "Test an upstream alternative to a v2 regression.",
+                        "artifact_refs": refs,
+                    }
+                ],
+            )
+        if turn == 4:
+            [item] = ledger["items"]
+            item_id = item["item_id"]
+            assert visible["investigation_progress"]["scope"]["expansion_item_ids"] == [
+                item_id
+            ]
+            return proposal(
+                "CALL_TOOL", tool_name="query_service_logs", arguments=arguments
+            )
+        if turn == 5:
+            assert last["error"]["code"] == "INVESTIGATION_SCOPE_EXPANSION_REQUIRED"
+            assert last["output"]["eligible_item_ids"] == [item_id]
+            assert "expansion.item_id" in last["output"]["correction"]
+            assert agent.budget.tool_calls == 2
+            return proposal(
+                "CALL_TOOL",
+                tool_name="query_service_logs",
+                arguments=arguments,
+                expansion={
+                    "item_id": last["output"]["eligible_item_ids"][0],
+                    "trigger": "CHANGES_RECOMMENDATION",
+                    "reason": "An earlier upstream rejection would weaken a v2-only diagnosis.",
+                },
+            )
+        if turn == 6:
+            assert last["status"] == "SUCCEEDED"
+            broker_ref = last_ref(last["output"])
+            [row] = last["output"]["observation"]["items"]
+            assert row["error_code"] == "EVENT_SCHEMA_REJECTED"
+            assert "Both v1 and v2" in row["message"]
+            assert any(
+                broker_ref in entry["artifact_refs"]
+                for entry in visible["context_index"]
+            )
+            broker = visible["investigation_progress"]["scope"]["broker_log_check"]
+            assert broker["checks"] == [
+                {"item_id": item_id, "artifact_refs": [broker_ref], "linked": False}
+            ]
+            assert broker["observations"][0]["rows"][0]["log_id"] == "broker-check"
+            finding = (
+                f"Broker audit {broker_ref} reports both decoders rejected offset 120."
+            )
+            changes = {"status": "RESOLVED", "finding": finding}
+        elif turn == 7:
+            assert last["error"]["code"] == "BROKER_EVIDENCE_LINK_REQUIRED"
+            assert last["output"]["required_artifact_refs"] == [broker_ref]
+            assert ledger["revision"] == 1
+            changes = {
+                "status": "RESOLVED",
+                "finding": finding,
+                "artifact_refs": [*refs, broker_ref],
+            }
+        elif turn == 8:
+            assert ledger["revision"] == 2
+            assert visible["investigation_progress"]["scope"]["broker_log_check"][
+                "checks"
+            ][0]["linked"]
+            changes = {"finding": "Only v2 rejected the event."}
+        elif turn == 9:
+            assert last["error"]["code"] == "BROKER_EVIDENCE_LINK_REQUIRED"
+            changes = {"artifact_refs": refs}
+        else:
+            assert turn in {10, 11}
+            assert last["error"]["code"] == "BROKER_EVIDENCE_LINK_REQUIRED"
+            assert ledger["revision"] == 2
+            return proposal(
+                "COMPLETE",
+                conclusion="The Broker audit weakens a v2-only explanation.",
+                evidence_refs=[*refs, broker_ref] if turn == 11 else refs,
+                unresolved_items=["No independent replay of the original bytes."],
+            )
+        return proposal(
+            "UPDATE_LEDGER",
+            base_revision=ledger["revision"],
+            operations=[{"type": "UPDATE", "item_id": item_id, "changes": changes}],
+        )
+
+    result = await run_agent(agent, model, renewal_interval_seconds=8)
+    assert result.code == "COMPLETE" and turn == 11 and agent.budget.tool_calls == 3
+    ledger = await agent.read_ledger()
+    [item] = ledger.items
+    assert item.finding == finding and str(item.artifact_refs[-1]) == broker_ref
+    artifacts = await store.list_artifacts(
+        task_id=agent.scope.task_id, action_node_id=agent.scope.action_node_id
+    )
+    by_id = {str(artifact.artifact_id): artifact for artifact in artifacts}
+    observed = by_id[broker_ref]
+    assert (
+        observed.artifact_type == "OBSERVATION"
+        and observed.producer_id == SANDBOX_PRODUCER
+    )
+    assert (
+        isinstance(observed.content, dict) and observed.content["service_id"] == BROKER
+    )
+    [invocation_ref] = observed.references
+    invocation = by_id[str(invocation_ref)]
+    assert isinstance(invocation.content, dict)
+    assert invocation.content["scope_expansion"]["item_id"] == item_id
+    [report] = (
+        artifact for artifact in artifacts if artifact.artifact_type == "CONCLUSION"
+    )
+    assert observed.artifact_id in report.references
+
+
+@pytest.mark.parametrize("broker_result", ["empty", "unrelated", "failed"])
+async def test_inconclusive_broker_check_keeps_gap_open(
+    investigation, database, broker_result
+) -> None:
+    agent, _, _ = investigation
+    if broker_result == "unrelated":
+        with database[1].begin() as session:
+            session.execute(
+                service_logs.insert().values(
+                    log_id="broker-other",
+                    service_id=BROKER,
+                    occurred_at=TEST_UTC - timedelta(minutes=16),
+                    level="ERROR",
+                    error_code="UNRELATED",
+                    message="Unrelated Broker observation.",
+                )
+            )
+    history = await dispatch(agent, tool("get_deployment_history", service_id=CONSUMER))
+    consumer_logs = await dispatch(agent, logs())
+    refs = [last_ref(history.output), last_ref(consumer_logs.output)]
+    question = "Did an upstream schema error predate the v2 deployment?"
+    recorded = await dispatch(
+        agent,
+        proposal(
+            "UPDATE_LEDGER",
+            base_revision=0,
+            operations=[
+                {
+                    "type": "ADD",
+                    "question": question,
+                    "status": "OPEN",
+                    "finding": "Upstream schema evidence is pending.",
+                    "artifact_refs": refs,
+                }
+            ],
+        ),
+    )
+    assert recorded.status == "SUCCEEDED"
+    [gap] = (await agent.read_ledger()).items
+    broker = await dispatch(
+        agent,
+        proposal(
+            "CALL_TOOL",
+            tool_name="query_service_logs",
+            arguments=broker_log_arguments(empty_window=broker_result == "failed"),
+            expansion={
+                "item_id": str(gap.item_id),
+                "trigger": "CHANGES_RECOMMENDATION",
+                "reason": "A pre-deployment schema rejection would change the diagnosis.",
+            },
+        ),
+    )
+    if broker_result == "failed":
+        assert broker.error is not None
+    else:
+        assert broker.status == "SUCCEEDED"
+        refs.append(last_ref(broker.output))
+    rejected = await dispatch(
+        agent,
+        proposal(
+            "UPDATE_LEDGER",
+            base_revision=1,
+            operations=[
+                {
+                    "type": "UPDATE",
+                    "item_id": str(gap.item_id),
+                    "changes": {
+                        "status": "RESOLVED",
+                        "finding": "The Broker confirmed the cause.",
+                        "artifact_refs": refs,
+                    },
+                }
+            ],
+        ),
+    )
+    assert rejected.error and rejected.error.code == "BROKER_EVIDENCE_MISSING"
+    assert (await agent.read_ledger()).items == [gap]
+    report = await dispatch(
+        agent,
+        proposal(
+            "COMPLETE",
+            conclusion="Consumer parse errors correlate with deployment. Upstream cause is unknown.",
+            evidence_refs=refs,
+            unresolved_items=[question],
+            unresolved_item_ids=[str(gap.item_id)],
+        ),
+    )
+    assert report.status == "SUCCEEDED"
+    assert (await agent.read_ledger()).items == [gap]
 
 
 async def test_log_reuse_requires_full_coverage_and_complete_page(

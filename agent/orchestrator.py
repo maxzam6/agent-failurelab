@@ -53,7 +53,14 @@ from agent.skill_registry import Skill, SkillRegistry
 from agent.state import AgentState
 from agent.trace import ExecutionTrace, content_digest, trace_event
 from gateway.executor import ToolExecutor
-from gateway.sandbox_tools import LogsInput, ServicePage, metrics_query_key
+from gateway.sandbox_tools import (
+    SANDBOX_PRODUCER,
+    LogsInput,
+    ServicePage,
+    metrics_query_key,
+)
+from runtime.preflight_capture import PreflightCapture
+from runtime.repair_claims import REQUIRED_PREDICATES
 from runtime.result_store import (
     ActionLedger,
     ActionWriterConflict,
@@ -72,6 +79,16 @@ from runtime.result_store import (
 from runtime.result_store import (
     ReferenceError as RuntimeReferenceError,
 )
+from sandbox.authority import ROLLBACK
+from sandbox.broker_provenance import (
+    BROKER_ANALYSES,
+    BROKER_PARSER_SOURCE,
+    BROKER_RECORD_TOOL,
+    BROKER_SCHEMA_SOURCE,
+    analyze_broker_record,
+    read_broker_record,
+)
+from sandbox.scenario import BROKER, CONSUMER
 
 WRITE_TRANSPORT_ERRORS = (TimeoutError, ConnectionError, DBAPIError)
 CORE_EVIDENCE_SOURCES = (
@@ -83,6 +100,7 @@ METRICS_TOOL = "get_consumer_group_metrics"
 LOGS_TOOL = "query_service_logs"
 HEALTH_TOOL = "get_service_health"
 DEPLOYMENTS_TOOL = "get_deployment_history"
+BROKER_SCHEMA_REJECTION = "EVENT_SCHEMA_REJECTED"
 
 
 def _write_ack_unknown(error: BaseException) -> bool:
@@ -129,6 +147,21 @@ def _unresolved_ledger_item(item: LedgerItem) -> bool:
     # deciding whether evidence answers a question or leaves a partial gap.
     label = item.status.partition(":")[0].strip().upper()
     return label in {"GAP", "OPEN", "PENDING", "UNRESOLVED", "PARTIAL"}
+
+
+def _matching_log_rows(
+    content: JsonValue, service: str, error_code: str
+) -> list[dict[str, JsonValue]]:
+    if not isinstance(content, dict) or content.get("service_id") != service:
+        return []
+    rows = content.get("items")
+    if not isinstance(rows, list):
+        return []
+    return [
+        row
+        for row in rows
+        if isinstance(row, dict) and row.get("error_code") == error_code
+    ]
 
 
 class ArtifactIntegrityConflict(Exception):
@@ -263,6 +296,7 @@ class DecisionOrchestrator:
         self._observations: list[Artifact] = []
         self._log_queries: dict[UUID, LogsInput] = {}
         self._approved_expansions: dict[str, ScopeExpansion] = {}
+        self._broker_checks: dict[UUID, set[UUID]] = {}
         self._metrics_cache_refs: dict[str, UUID] = {}
         self._health_cache_refs: dict[str, UUID] = {}
         self._deployment_cache_refs: dict[str, UUID] = {}
@@ -296,6 +330,11 @@ class DecisionOrchestrator:
             if self._completion_policy == "CORRELATION"
             else self._report_evidence_ready(self._observations)
         )
+        broker_evidence: list[JsonValue] = [
+            {"artifact_ref": str(ref), "source": source}
+            for ref, source in self._observation_refs.items()
+            if source in BROKER_ANALYSES | {BROKER_RECORD_TOOL}
+        ]
         return {
             "evidence_floor": "CORRELATION_READY" if match else "NOT_YET_MET",
             "match": match,
@@ -319,18 +358,8 @@ class DecisionOrchestrator:
                 if isinstance(hit := self.cache.get(ref), CacheHit)
                 and isinstance(hit.content, dict)
             ],
-            "scope": {
-                "initial_service_id": self._service_id,
-                "previously_expanded_services": [
-                    service for service in sorted(self._approved_expansions)
-                ],
-                "expansion_item_ids": [
-                    str(item.item_id)
-                    for item in ledger.items
-                    if _unresolved_ledger_item(item)
-                    and any(ref in self._observation_refs for ref in item.artifact_refs)
-                ],
-            },
+            "scope": self._investigation_scope(ledger),
+            **({"broker_evidence_refs": broker_evidence} if broker_evidence else {}),
             "log_coverage": self._log_coverage(),
             "unresolved_item_ids": [
                 str(item.item_id)
@@ -703,6 +732,79 @@ class DecisionOrchestrator:
             isinstance(service, str) and service != self._service_id
         ) or self._wide_log_query(decision)
 
+    def _expansion_item_ids(self, ledger: ActionLedger) -> list[JsonValue]:
+        return [
+            str(item.item_id)
+            for item in ledger.items
+            if _unresolved_ledger_item(item)
+            and any(
+                ref in self._observation_refs
+                and self._observation_refs[ref] not in BROKER_ANALYSES
+                for ref in item.artifact_refs
+            )
+        ]
+
+    def _investigation_scope(self, ledger: ActionLedger) -> dict[str, JsonValue]:
+        scope: dict[str, JsonValue] = {
+            "initial_service_id": self._service_id,
+            "previously_expanded_services": [
+                service for service in sorted(self._approved_expansions)
+            ],
+            "expansion_item_ids": self._expansion_item_ids(ledger),
+        }
+        if self._broker_checks or any(
+            artifact.source == LOGS_TOOL
+            and _matching_log_rows(artifact.content, CONSUMER, "EVENT_PARSE_ERROR")
+            for artifact in self._observations
+        ):
+            scope["broker_log_check"] = self._broker_log_progress(ledger)
+        return scope
+
+    def _broker_log_progress(self, ledger: ActionLedger) -> dict[str, JsonValue]:
+        linked = {item.item_id: set(item.artifact_refs) for item in ledger.items}
+        refs = set().union(*self._broker_checks.values())
+        return {
+            "tool_name": LOGS_TOOL,
+            "service_id": BROKER,
+            "error_code": BROKER_SCHEMA_REJECTION,
+            "next_action": (
+                "If an upstream format error could change the diagnosis, query Broker "
+                "logs with start and end covering the relevant parse error, using level "
+                "ERROR and no deployment_id or error_code argument. Choose a current "
+                "expansion_item_id supported by an observation or first record an open "
+                "gap with that observation. Explain why the result could change the "
+                "recommendation. Keep an empty or failed check unresolved. If a match "
+                "is available, cite its Artifact ID in that item's artifact_refs and "
+                "in the handoff. Explain how it affects the hypothesis."
+            ),
+            "checks": [
+                {
+                    "item_id": str(item_id),
+                    "artifact_refs": [str(ref) for ref in sorted(evidence)],
+                    "linked": bool(evidence and evidence <= linked.get(item_id, set())),
+                }
+                for item_id, evidence in self._broker_checks.items()
+            ],
+            "observations": [
+                {
+                    "artifact_ref": str(artifact.artifact_id),
+                    "rows": [
+                        {
+                            "log_id": row.get("log_id"),
+                            "occurred_at": row.get("occurred_at"),
+                            "error_code": BROKER_SCHEMA_REJECTION,
+                            **log_message_preview(row.get("message")),
+                        }
+                        for row in _matching_log_rows(
+                            artifact.content, BROKER, BROKER_SCHEMA_REJECTION
+                        )[:3]
+                    ],
+                }
+                for artifact in self._observations
+                if artifact.artifact_id in refs
+            ],
+        }
+
     @staticmethod
     def _wide_log_query(decision: CallTool) -> bool:
         if decision.tool_name == "query_service_logs":
@@ -745,6 +847,7 @@ class DecisionOrchestrator:
                     for row in evidence
                 ):
                     return expansion
+        eligible = self._expansion_item_ids(ledger)
         raise DecisionRejected(
             "INVESTIGATION_SCOPE_EXPANSION_REQUIRED",
             "Link an open or partial Ledger item backed by a tool observation from "
@@ -754,12 +857,22 @@ class DecisionOrchestrator:
                 "field": "expansion",
                 "service_id": decision.arguments.get("service_id"),
                 "supplied_item_id": str(expansion.item_id) if expansion else None,
-                "eligible_item_ids": [
-                    str(item.item_id)
-                    for item in ledger.items
-                    if _unresolved_ledger_item(item)
-                    and any(ref in self._observation_refs for ref in item.artifact_refs)
-                ],
+                "eligible_item_ids": eligible,
+                **(
+                    {
+                        "correction": (
+                            "Resubmit with expansion.item_id from eligible_item_ids, "
+                            "trigger CHANGES_RECOMMENDATION or CONTRADICTORY_EVIDENCE, "
+                            "and a reason explaining what the Broker evidence would change. "
+                            "Do not repeat the unchanged request."
+                            if eligible
+                            else "First record an open Ledger item with a current tool "
+                            "observation in artifact_refs, then use its ID for expansion."
+                        )
+                    }
+                    if service == BROKER
+                    else {}
+                ),
             },
         )
 
@@ -879,6 +992,11 @@ class DecisionOrchestrator:
             if decision.expansion is None:
                 invocation_content["scope_expansion_reused"] = True
         service = decision.arguments.get("service_id")
+        broker_refs = (
+            self._broker_checks.setdefault(expansion.item_id, set())
+            if service == BROKER and decision.tool_name == LOGS_TOOL and expansion
+            else None
+        )
         health_key = (
             service
             if decision.tool_name == HEALTH_TOOL
@@ -963,6 +1081,17 @@ class DecisionOrchestrator:
             if decision.refresh_reason is not None:
                 invocation_content["refresh_reason"] = decision.refresh_reason
             elif logs_query is not None and (reused := self._reuse_logs(logs_query)):
+                if (
+                    broker_refs is not None
+                    and isinstance(reused.output, dict)
+                    and isinstance(ref := reused.output.get("artifact_ref"), str)
+                    and _matching_log_rows(
+                        reused.output.get("observation"),
+                        BROKER,
+                        BROKER_SCHEMA_REJECTION,
+                    )
+                ):
+                    broker_refs.add(UUID(ref))
                 trace_event(
                     "tool_cache",
                     tool_name=decision.tool_name,
@@ -1057,6 +1186,16 @@ class DecisionOrchestrator:
             or outcome.producer_id is None
         ):
             raise InvalidTransition("Unexpected read-only tool response binding.")
+        record = None
+        if decision.tool_name == BROKER_RECORD_TOOL:
+            record = read_broker_record(response.payload)
+            if record is None or outcome.producer_id != SANDBOX_PRODUCER:
+                return failure(
+                    decision.type,
+                    "REJECTED",
+                    "BROKER_RECORD_UNVERIFIED",
+                    "The trusted Broker tool did not supply a verifiable original record.",
+                )
         artifact = await self._append(
             "OBSERVATION",
             decision.tool_name,
@@ -1095,6 +1234,30 @@ class DecisionOrchestrator:
             },
         )
         self._observation_refs[artifact.artifact_id] = artifact.source
+        analysis_refs: list[JsonValue] = []
+        if record is not None:
+            analyses = analyze_broker_record(
+                record,
+                task_id=self.scope.task_id,
+                execution_id=self.lease.execution_id,
+                source_artifact_id=artifact.artifact_id,
+            )
+            for source, analysis in zip(
+                (BROKER_SCHEMA_SOURCE, BROKER_PARSER_SOURCE), analyses, strict=True
+            ):
+                content = analysis.model_dump(mode="json")
+                evidence = await self._append(
+                    "EVIDENCE",
+                    source,
+                    content,
+                    refs=(artifact.artifact_id,),
+                    producer=outcome.producer_id,
+                    artifact_id=uuid5(artifact.artifact_id, source),
+                )
+                self._observation_refs[evidence.artifact_id] = source
+                analysis_refs.append(
+                    {"artifact_ref": str(evidence.artifact_id), **content}
+                )
         service = decision.arguments.get("service_id")
         if (
             expansion is not None
@@ -1104,6 +1267,10 @@ class DecisionOrchestrator:
         ):
             self._approved_expansions[service] = expansion
         self._observations.append(artifact)
+        if broker_refs is not None and _matching_log_rows(
+            artifact.content, BROKER, BROKER_SCHEMA_REJECTION
+        ):
+            broker_refs.add(artifact.artifact_id)
         if metrics_key is not None:
             self._metrics_summary = summarize_consumer_metrics(artifact)
         data = response.payload if isinstance(response.payload, dict) else {}
@@ -1120,6 +1287,8 @@ class DecisionOrchestrator:
             artifact_refs=(artifact.artifact_id,),
         )
         result: dict[str, JsonValue] = {"artifact_ref": str(artifact.artifact_id)}
+        if analysis_refs:
+            result["analysis_artifacts"] = analysis_refs
         try:
             index = self.cache.put(response.payload, metadata)
             if self.trace is not None:
@@ -1170,6 +1339,7 @@ class DecisionOrchestrator:
         *,
         locations: dict[UUID, list[JsonValue]] | None = None,
         ledger_ids: set[UUID] | None = None,
+        valid_only: bool = False,
     ) -> list[Artifact]:
         if not refs:
             return []
@@ -1177,12 +1347,13 @@ class DecisionOrchestrator:
             task_id=self.scope.task_id,
             action_node_id=self.scope.action_node_id,
             artifact_ids=tuple(set(refs)),
+            valid_only=valid_only,
         )
         missing = set(refs) - {row.artifact_id for row in rows}
         if missing:
             raise DecisionRejected(
                 "EVIDENCE_REFERENCE_INVALID",
-                "Use an Artifact ID from an authorized observation in this action.",
+                "Use an available Artifact ID from this action. Replace revoked or superseded evidence.",
                 output={
                     "invalid_refs": [
                         {
@@ -1284,6 +1455,10 @@ class DecisionOrchestrator:
                 else operation.changes.model_dump(exclude_unset=True)
             )
             new = LedgerItem.model_validate({**old.model_dump(), **changes})
+            if new.finding != old.finding and self._broker_checks.get(new.item_id):
+                self._check_broker_findings(
+                    {new.item_id: new}, {new.item_id}, provided_refs
+                )
             items[new.item_id] = new
             refs.extend(new.artifact_refs)
         if list(items.values()) == ledger.items:
@@ -1302,6 +1477,7 @@ class DecisionOrchestrator:
                 "Keep the item OPEN when no evidence answers it yet.",
             )
         await self._artifacts(refs, locations=locations, ledger_ids=set(previous))
+        self._check_broker_findings(items, touched)
         missing_structured_refs = [
             {"item_id": str(item.item_id), "artifact_id": str(ref)}
             for item in items.values()
@@ -1334,6 +1510,46 @@ class DecisionOrchestrator:
             items=list(items.values()),
             artifact_refs=list(dict.fromkeys(refs)),
         )
+
+    def _check_broker_findings(
+        self,
+        items: Mapping[UUID, LedgerItem],
+        item_ids: set[UUID],
+        report_refs: list[UUID] | None = None,
+    ) -> None:
+        for item_id in item_ids & self._broker_checks.keys():
+            item = items[item_id]
+            evidence = self._broker_checks[item_id]
+            if not evidence:
+                if _unresolved_ledger_item(item):
+                    continue
+                raise DecisionRejected(
+                    "BROKER_EVIDENCE_MISSING",
+                    "Keep this Broker check open or partial until a relevant log is read.",
+                    output={"item_id": str(item_id)},
+                )
+            if (
+                item.status.strip().upper() == "OBSOLETE"
+                or not evidence.issubset(item.artifact_refs)
+                or report_refs is not None
+                and not evidence.issubset(report_refs)
+            ):
+                raise DecisionRejected(
+                    "BROKER_EVIDENCE_LINK_REQUIRED",
+                    "Explicitly retain the Broker observation when revising this Finding, "
+                    "and cite it when submitting the report.",
+                    output={
+                        "item_id": str(item_id),
+                        "required_artifact_refs": [
+                            str(ref) for ref in sorted(evidence)
+                        ],
+                    },
+                )
+
+    def _check_broker_handoff(self, ledger: ActionLedger, refs: list[UUID]) -> None:
+        if self._broker_checks:
+            items = {item.item_id: item for item in ledger.items}
+            self._check_broker_findings(items, set(items), refs)
 
     async def _save_ledger_update(self, update: LedgerUpdate) -> ActionLedger:
         try:
@@ -1370,7 +1586,12 @@ class DecisionOrchestrator:
         )
 
     def _repair_handoff(
-        self, decision: Complete | Yield, ledger: ActionLedger, refs: list[UUID]
+        self,
+        decision: Complete | Yield,
+        ledger: ActionLedger,
+        refs: list[UUID],
+        *,
+        capture_refs: frozenset[UUID] = frozenset(),
     ) -> dict[str, JsonValue]:
         if decision.repair is None:
             return {}
@@ -1379,20 +1600,159 @@ class DecisionOrchestrator:
             for item in ledger.items
             if item.finding.strip() and item.status.strip().upper() != "OBSOLETE"
         }
-        return {
-            "repair_readiness": assess_repair(
-                decision.repair,
-                findings=findings,
-                observations={str(ref) for ref in self._observation_refs},
-                report_refs={str(ref) for ref in refs},
+        checked = assess_repair(
+            decision.repair,
+            findings=findings,
+            observations={
+                str(ref) for ref in self._observation_refs.keys() | capture_refs
+            },
+            report_refs={str(ref) for ref in refs},
+        )
+        return {"repair_readiness": checked}
+
+    async def _check_complete_evidence(
+        self, decision: Complete, ledger: ActionLedger
+    ) -> frozenset[UUID]:
+        active = {
+            item.item_id: item
+            for item in ledger.items
+            if item.status.strip().upper() != "OBSOLETE"
+        }
+        locations: dict[UUID, list[JsonValue]] = {}
+        for item in active.values():
+            for ref in item.artifact_refs:
+                locations.setdefault(ref, []).append(
+                    f"ledger[{item.item_id}].artifact_refs"
+                )
+        handoff = decision.repair
+        if handoff is not None:
+            for ref in handoff.evidence_refs:
+                locations.setdefault(ref, []).append("repair.evidence_refs")
+            for precondition in handoff.preconditions:
+                for ref in precondition.evidence_refs:
+                    locations.setdefault(ref, []).append(
+                        "repair.preconditions.evidence_refs"
+                    )
+        rows = {
+            row.artifact_id: row
+            for row in await self._artifacts(
+                list(locations), locations=locations, valid_only=True
             )
         }
+        if handoff is None:
+            return frozenset()
+        selected = set(handoff.finding_refs)
+        evidence = set(handoff.evidence_refs)
+        report_refs = set(decision.evidence_refs)
+        findings = {
+            item_id: set(item.artifact_refs)
+            for item_id, item in active.items()
+            if item.finding.strip()
+        }
+        if selected - findings.keys():
+            raise DecisionRejected(
+                "HANDOFF_FINDING_INVALID",
+                "Use current Ledger Finding IDs in repair.finding_refs.",
+                output={
+                    "finding_ids": [
+                        str(ref) for ref in sorted(selected - findings.keys())
+                    ]
+                },
+            )
+        rollback = handoff.action_type == ROLLBACK and handoff.target == CONSUMER
+        claim_ids = {claim.claim_id for claim in handoff.claims}
+        bad_claims: list[JsonValue] = [
+            str(claim.claim_id)
+            for claim in handoff.claims
+            if claim.finding_id not in active
+        ]
+        if len(claim_ids) != len(handoff.claims) or bad_claims:
+            raise DecisionRejected(
+                "HANDOFF_CLAIM_LINK_INVALID",
+                "Use unique Claim IDs and bind each Claim to a current Ledger Finding.",
+                output={"invalid_claim_ids": bad_claims},
+            )
+        if not rollback:
+            return frozenset()
+        scoped = {
+            ref
+            for ref, row in rows.items()
+            if row.execution_id == self.lease.execution_id
+            and row.artifact_type in {"OBSERVATION", "EVIDENCE"}
+        }
+        shared = evidence & report_refs & scoped
+        # A draft can disclose gaps. Validate any references it actually supplies.
+        ready = handoff.readiness in {"READY", "HUMAN_APPROVAL_REQUIRED"}
+        precondition_refs = {
+            ref for check in handoff.preconditions for ref in check.evidence_refs
+        }
+        broken = (evidence | precondition_refs) - scoped
+        unlinked_findings: list[JsonValue] = []
+        if ready:
+            missing = set(REQUIRED_PREDICATES) - {
+                claim.predicate
+                for claim in handoff.claims
+                if claim.finding_id in selected
+                and shared.intersection(findings[claim.finding_id])
+            }
+            if missing:
+                raise DecisionRejected(
+                    "HANDOFF_REQUIRED_CLAIMS_MISSING",
+                    "Bind the required Claims to selected Findings with shared Report "
+                    "and Handoff evidence, or declare the repair NOT_READY.",
+                    output={"missing_predicates": [*sorted(missing)]},
+                )
+            linked = set().union(*(findings[ref] for ref in selected))
+            broken |= (evidence - shared) | (evidence - linked) | (linked - scoped)
+            broken |= precondition_refs - evidence
+            unlinked_findings = [
+                str(ref)
+                for ref in sorted(selected)
+                if not shared.intersection(findings[ref])
+            ]
+        if broken or unlinked_findings:
+            raise DecisionRejected(
+                "HANDOFF_EVIDENCE_LINK_INVALID",
+                "Use the same current Execution Artifact IDs in the selected Findings, "
+                "Report and Handoff for evidence required by rollback Prepare.",
+                output={
+                    "artifact_ids": [str(ref) for ref in sorted(broken)],
+                    "finding_ids": unlinked_findings,
+                },
+            )
+        captures = set()
+        for ref in shared:
+            row = rows[ref]
+            if (
+                row.producer_kind not in {"RUNTIME", "TOOL", "EXTERNAL_SYSTEM"}
+                or not isinstance(row.content, dict)
+                or "preflight_capture" not in row.content
+            ):
+                continue
+            try:
+                capture = PreflightCapture.model_validate(
+                    row.content["preflight_capture"]
+                )
+            except ValidationError:
+                continue
+            if (
+                capture.task_id == self.scope.task_id
+                and capture.target.resource_id == handoff.target
+            ):
+                captures.add(ref)
+        if ready and not captures:
+            raise DecisionRejected(
+                "HANDOFF_BASELINE_CAPTURE_REQUIRED",
+                "Cite the persisted baseline Capture in the Report, repair.evidence_refs "
+                "and a selected Ledger Finding about rollback preconditions.",
+            )
+        return frozenset(captures)
 
     async def _complete(self, decision: Complete) -> DecisionResult:
         # Confirm ownership against the database before evaluating evidence; final writes recheck fencing.
         if not await self.renew_lease():
             raise ActionWriterConflict("Execution is stopping.")
-        evidence = await self._artifacts(decision.evidence_refs)
+        evidence = await self._artifacts(decision.evidence_refs, valid_only=True)
         if self._completion_policy == "CORRELATION" and not verify_consumer_regression(
             evidence, self._service_id, self._tool_stores.keys()
         ):
@@ -1425,10 +1785,14 @@ class DecisionOrchestrator:
                 ledger = ledger.model_copy(
                     update={"revision": ledger.revision + 1, "items": update.items}
                 )
+            self._check_broker_handoff(ledger, decision.evidence_refs)
+            captures = await self._check_complete_evidence(decision, ledger)
             content = self._diagnosis_content(decision, ledger)
             if isinstance(content, DecisionResult):
                 return content
-            repair = self._repair_handoff(decision, ledger, decision.evidence_refs)
+            repair = self._repair_handoff(
+                decision, ledger, decision.evidence_refs, capture_refs=captures
+            )
             content.update(repair)
             if self._completion_policy == "EVIDENCE_REPORT":
                 if not content["unresolved_items"]:
@@ -1616,10 +1980,14 @@ class DecisionOrchestrator:
         refs = decision.evidence_refs or list(self._observation_refs)
         await self._artifacts(refs)
         try:
+            update = None
             if decision.ledger_patch is not None:
                 update = await self._prepare_ledger_update(
                     decision.ledger_patch, ledger
                 )
+                ledger = ledger.model_copy(update={"items": update.items})
+            self._check_broker_handoff(ledger, refs)
+            if update is not None:
                 ledger = await self._save_ledger_update(update)
         except LedgerRevisionConflict:
             return self._conflict(await self.read_ledger(), decision.type)

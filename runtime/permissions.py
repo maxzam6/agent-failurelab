@@ -8,7 +8,7 @@ from typing import Protocol, overload
 from uuid import UUID, uuid4
 
 from pydantic import AwareDatetime, TypeAdapter, ValidationError
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import NoResultFound, SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -265,7 +265,14 @@ class PermissionRuntime:
                 PermissionState.model_validate_json(json.dumps(row.state))
                 if row
                 else PermissionState(
-                    investigator=self._investigator, repair=self._repair.principal
+                    investigator=self._investigator,
+                    repair=self._repair.principal,
+                    sequence=session.scalar(
+                        select(func.max(PermissionEventRow.sequence)).where(
+                            PermissionEventRow.task_id == task_id
+                        )
+                    )
+                    or 0,
                 )
             )
             if (

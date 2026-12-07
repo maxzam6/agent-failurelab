@@ -31,6 +31,11 @@ TICK_SECONDS = 10
 BATCH_SIZE = 128
 CAPTURED = b'{"event_id":"event-120","quantity":2}'
 MALFORMED = b'{"event_id":"event-120","quantity":'
+SAMPLE_OFFSET = 120
+
+
+def sample_payload(scenario: Scenario) -> bytes:
+    return MALFORMED if scenario == "upstream_event" else CAPTURED
 
 
 def progress(offset: int, watermark: int) -> dict[str, int]:
@@ -63,7 +68,7 @@ def seed_stage1(session: Session, environment_id: str, scenario: Scenario) -> No
             simulated_at=now,
         )
     )
-    sample = MALFORMED if scenario == "upstream_event" else CAPTURED
+    sample = sample_payload(scenario)
     comparison = {version: parses(version, sample) for version in ("v1", "v2")}
     session.execute(
         insert(service_logs).values(
@@ -114,12 +119,10 @@ def tick(session: Session) -> None:
     original = offset
     for position in range(offset, min(offset + BATCH_SIZE, water)):
         payload = (
-            CAPTURED
-            if position == 120
+            sample_payload(fixture["scenario"])
+            if position == SAMPLE_OFFSET
             else b'{"event_id":"normal","quantity":1,"qty":1}'
         )
-        if position == 120 and fixture["scenario"] == "upstream_event":
-            payload = MALFORMED
         if not parses(version, payload):
             break
         offset = position + 1

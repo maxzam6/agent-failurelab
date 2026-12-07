@@ -1,6 +1,8 @@
 """Exercise the actual model adapter against the compatibility protocol."""
 
 import json
+from pathlib import Path
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -8,6 +10,8 @@ import pytest
 from agent import model
 from agent.decisions import DecisionEnvelope
 from agent.model_context import LOG_MESSAGE_PREVIEW, model_context
+from agent.nodes.investigate import TruncatedModelOutput
+from agent.trace import ExecutionTrace, trace_scope
 
 pytestmark = pytest.mark.anyio
 
@@ -306,3 +310,87 @@ async def test_multiple_calls_only_select_first_provider_proposal(
     else:
         assert DecisionEnvelope.model_validate(result).decision.type == expected_type
         assert result == json.loads(first_arguments)
+
+
+@pytest.mark.parametrize(
+    ("finish_reason", "partial", "expected"),
+    [
+        ("tool_calls", False, "YIELD"),
+        ("length", True, None),
+        ("length", False, None),
+        ("max_tokens", True, None),
+    ],
+)
+async def test_output_at_token_limit_uses_provider_finish_reason(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    finish_reason: str,
+    partial: bool,
+    expected: str | None,
+) -> None:
+    monkeypatch.setenv("OPENAI_MODEL", "deepseek-test")
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    arguments = '{"decision":{"type":"YIELD","reason":"Need external evidence"'
+    if not partial:
+        arguments += ',"unresolved_items":[]}}'
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        assert json.loads(request.content)["max_tokens"] == 2200
+        return httpx.Response(
+            200,
+            json={
+                "id": "output-limit-test",
+                "model": "deepseek-test",
+                "usage": {
+                    "prompt_tokens": 321,
+                    "completion_tokens": 2200,
+                    "total_tokens": 2521,
+                },
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": finish_reason,
+                        "message": {
+                            "role": "assistant",
+                            "tool_calls": [
+                                {
+                                    "id": "limit",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "DecisionEnvelope",
+                                        "arguments": arguments,
+                                    },
+                                }
+                            ],
+                        },
+                    }
+                ],
+            },
+        )
+
+    adapter = model.DeepSeekChatOpenAI
+    trace = ExecutionTrace(tmp_path / "limit.jsonl", uuid4())
+    usage = []
+    async with httpx.AsyncClient(transport=httpx.MockTransport(reply)) as client:
+        monkeypatch.setattr(
+            model,
+            "DeepSeekChatOpenAI",
+            lambda **kwargs: adapter(http_async_client=client, **kwargs),
+        )
+        with trace_scope(trace):
+            result = await model.openai_decider("Read only.", on_usage=usage.append)({})
+    assert usage[0]["output_tokens"] == 2200
+    response = next(
+        row
+        for row in map(json.loads, trace.path.read_text(encoding="utf-8").splitlines())
+        if row["event"] == "model_response"
+    )
+    assert response["finish_reason"] == finish_reason
+    assert response["candidates"][0]["raw_arguments"] == arguments
+    if expected is not None:
+        assert DecisionEnvelope.model_validate(result).decision.type == expected
+        assert response["adapter_result"] == "FIRST"
+    else:
+        assert result == TruncatedModelOutput(finish_reason)
+        assert response["adapter_result"] == "TRUNCATED"
+        assert response["selected_proposal_id"] is None
