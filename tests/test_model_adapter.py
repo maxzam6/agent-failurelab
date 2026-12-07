@@ -110,8 +110,14 @@ async def test_model_adapter_uses_structured_function_call(
             system_prompt = body["messages"][0]["content"]
             assert "BROKER_SCHEMA_VALID" in system_prompt
             assert "V1_ACCEPTS_V2_REJECTS" in system_prompt
-            assert "The scoped Broker record satisfies the common Broker schema." in system_prompt
-            assert "Consumer v1 accepts and v2 rejects the scoped Broker record." in system_prompt
+            assert (
+                "The scoped Broker record satisfies the common Broker schema."
+                in system_prompt
+            )
+            assert (
+                "Consumer v1 accepts and v2 rejects the scoped Broker record."
+                in system_prompt
+            )
         assert len(schema["properties"]["decision"]["oneOf"]) == (2 if closing else 6)
         working = json.loads(body["messages"][1]["content"])
         assert working["ledger"]["items"] == [
@@ -409,7 +415,9 @@ async def test_output_at_token_limit_uses_provider_finish_reason(
         assert response["selected_proposal_id"] is None
 
 
-async def test_real_model_demo_enables_repair_claims(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_real_model_demo_enables_repair_claims(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from agent import demo
 
     received: dict[str, object] = {}
