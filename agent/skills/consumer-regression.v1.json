@@ -1,0 +1,11 @@
+{
+  "name": "consumer-regression",
+  "version": "1",
+  "description": "Investigate stalled exchange event processing after a deployment.",
+  "goal": "Explain the consumer or downstream regression with independent observations.",
+  "inputs": ["Affected service and consumer group", "Current Ledger"],
+  "method": ["Correlate deployment and parser error timing", "Compare consumer progress and downstream health", "Record alternative explanations and gaps as needed"],
+  "tools": ["list_active_alerts", "get_service_health", "query_service_logs", "get_deployment_history", "get_consumer_group_metrics", "get_service_dependencies"],
+  "outputs": ["Evidence-linked diagnosis", "Recovery recommendation and remaining uncertainties"],
+  "completion": ["Cite both deployment history and consumer parser logs", "Keep recovery and rollback unconfirmed"]
+}

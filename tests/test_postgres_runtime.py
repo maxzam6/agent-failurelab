@@ -1,14 +1,11 @@
 """真实 PostgreSQL 集成测试；每次会话新建专用数据库，不清空已有库。"""
 
 import asyncio
-import os
-import subprocess
-from collections.abc import Iterator
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 from uuid import UUID, uuid4
 
 import pytest
-from psycopg import sql
+from clock_timeline import TEST_UTC, clock_for
 from sqlalchemy import Connection, Engine, event, select, text
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.orm import Mapper, Session, sessionmaker
@@ -26,7 +23,7 @@ from agent.context_models import (
     NeedType,
 )
 from agent.context_service import ContextService
-from runtime.database import DatabaseSettings, create_database
+from runtime.clock import ClockUnsafe
 from runtime.models import (
     Base,
     DependencyRow,
@@ -63,60 +60,14 @@ def anyio_backend() -> str:
     return "asyncio"
 
 
-@pytest.fixture(scope="module")
-def database() -> Iterator[tuple[Engine, sessionmaker[Session]]]:
-    url = os.getenv("RUNTIME_TEST_DATABASE_URL")
-    if not url:
-        pytest.skip(
-            "Set RUNTIME_TEST_DATABASE_URL to a dedicated local PostgreSQL test server"
-        )
-    engine, _ = create_database(DatabaseSettings(url))
-    if not (engine.url.database or "").endswith("_test") or engine.url.host not in {
-        "127.0.0.1",
-        "localhost",
-    }:
-        raise ValueError("Tests require an explicitly named local *_test database")
-    name = "af_test_" + uuid4().hex
-    # 不复用开发数据库：创建本次测试专属空库。
-    raw = engine.raw_connection()
-    try:
-        connection = raw.driver_connection
-        assert connection is not None
-        connection.autocommit = True
-        connection.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
-    finally:
-        raw.close()
-    test_url = engine.url.set(database=name).render_as_string(hide_password=False)
-    env = dict(os.environ, DATABASE_URL=test_url)
-    import sys
-
-    for _ in range(2):
-        subprocess.run(
-            [sys.executable, "-m", "alembic", "upgrade", "head"],
-            env=env,
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-    subprocess.run(
-        [sys.executable, "-m", "alembic", "check"],
-        env=env,
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    test_engine, sessions = create_database(DatabaseSettings(test_url))
-    try:
-        yield test_engine, sessions
-    finally:
-        test_engine.dispose()
-        engine.dispose()
-    # 保留测试库便于审查；不删除任何已有数据或 Docker volume。
-
-
 @pytest.fixture
 def runtime(database: tuple[Engine, sessionmaker[Session]]) -> PostgresRuntime:
-    return PostgresRuntime(database[1], actor_id="integration-test", lease_seconds=30)
+    return PostgresRuntime(
+        database[1],
+        actor_id="integration-test",
+        lease_seconds=30,
+        clock=clock_for(database[1]),
+    )
 
 
 async def setup_action(
@@ -163,10 +114,10 @@ async def test_schema_and_migration(
             text("SELECT tablename FROM pg_tables WHERE schemaname='runtime'")
         ).all()
         assert set(tables) == {table.name for table in Base.metadata.tables.values()}
-        assert len(tables) == 8
+        assert len(tables) == 12
         assert (
             conn.scalar(text("SELECT version_num FROM alembic_version"))
-            == "0002_draft_dependency_delete"
+            == "0007_runtime_clock"
         )
     contract: ResultStore = runtime
     assert contract is runtime
@@ -403,7 +354,7 @@ async def test_artifact_append_references_and_immutable_history(
         source="test",
         producer_id="integration-test",
         producer_kind="AGENT",
-        created_at=datetime.now(UTC),
+        created_at=TEST_UTC,
         content={},
         references=[],
     )
@@ -528,7 +479,9 @@ async def test_cross_task_access_rejected(
     database: Database, runtime: PostgresRuntime
 ) -> None:
     task, _, action = await setup_action(runtime)
-    stranger = PostgresRuntime(database[1], actor_id="someone-else")
+    stranger = PostgresRuntime(
+        database[1], actor_id="someone-else", clock=clock_for(database[1])
+    )
     with pytest.raises(PermissionError):
         await stranger.read_context(task_id=task, action_node_id=action)
 
@@ -647,7 +600,7 @@ async def test_expired_lease_cannot_renew_or_append(
         source="test",
         producer_id="integration-test",
         producer_kind="AGENT",
-        created_at=datetime.now(UTC),
+        created_at=TEST_UTC,
         content={},
         references=[],
     )
@@ -667,7 +620,7 @@ async def test_artifact_cross_task_and_producer_claim(runtime: PostgresRuntime) 
         source="test",
         producer_id="integration-test",
         producer_kind="AGENT",
-        created_at=datetime.now(UTC),
+        created_at=TEST_UTC,
         content={},
         references=[],
     )
@@ -749,7 +702,7 @@ async def test_revision_and_artifact_delete_are_rejected(
         source="test",
         producer_id="integration-test",
         producer_kind="AGENT",
-        created_at=datetime.now(UTC),
+        created_at=TEST_UTC,
         content={},
         references=[],
     )
@@ -810,8 +763,11 @@ async def test_database_rejects_completed_execution_without_end_reason(
 
 
 async def test_completion_handles_database_clock_rollback(
-    runtime: PostgresRuntime, monkeypatch: pytest.MonkeyPatch
+    clock_database: Database, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    runtime = PostgresRuntime(
+        clock_database[1], actor_id="clock-test", clock=clock_for(clock_database[1])
+    )
     task, plan, action = await setup_action(runtime)
     lease = await runtime.start_execution(task_id=task, action_node_id=action)
     (started,) = await runtime.list_result_blocks(
@@ -820,13 +776,19 @@ async def test_completion_handles_database_clock_rollback(
         action_node_id=action,
     )
     monkeypatch.setattr(
-        runtime, "_now", lambda session: started.started_at - timedelta(seconds=2)
+        runtime.clock, "wall", lambda session: started.started_at - timedelta(seconds=2)
     )
-    result = await runtime.finish_execution(
-        lease=lease,
-        completion=Completion(execution_status="SUCCEEDED", end_reason="COMPLETED"),
+    with pytest.raises(ClockUnsafe) as error:
+        await runtime.finish_execution(
+            lease=lease,
+            completion=Completion(execution_status="SUCCEEDED", end_reason="COMPLETED"),
+        )
+    assert error.value.sample.reason == "UTC_ROLLBACK"
+    (persisted,) = await runtime.list_result_blocks(
+        task_id=task, plan_version_id=plan, action_node_id=action
     )
-    assert result.completed_at == result.started_at
+    assert persisted.completed_at is None
+    assert persisted.execution_status == "RUNNING"
 
 
 async def add_test_edge(
@@ -861,7 +823,9 @@ async def test_draft_dependency_can_be_removed_and_readded(
     _, other_plan, other_action = await setup_action(runtime, publish=False)
     edge = await add_test_edge(runtime, plan, action)
     other_edge = await add_test_edge(runtime, other_plan, other_action)
-    stranger = PostgresRuntime(database[1], actor_id="another-owner")
+    stranger = PostgresRuntime(
+        database[1], actor_id="another-owner", clock=clock_for(database[1])
+    )
     with pytest.raises(PermissionError):
         await stranger.remove_dependency(**edge)
     assert await runtime.remove_dependency(**edge)
@@ -1011,7 +975,7 @@ async def test_context_bundle_reads_postgres_with_scoped_artifacts(
         source="test",
         producer_id="integration-test",
         producer_kind="AGENT",
-        created_at=datetime.now(UTC),
+        created_at=TEST_UTC,
         content={"state": "unknown"},
         references=[],
     )
@@ -1059,7 +1023,9 @@ async def test_context_bundle_reads_postgres_with_scoped_artifacts(
     ):
         with pytest.raises(ContextReferenceError):
             await ContextService(runtime).build_context(invalid_scope, needs[0])
-    stranger = PostgresRuntime(database[1], actor_id="another-owner")
+    stranger = PostgresRuntime(
+        database[1], actor_id="another-owner", clock=clock_for(database[1])
+    )
     with pytest.raises(ContextPermissionError):
         await ContextService(stranger).build_context(scope, needs[0])
     with pytest.raises(ContextPermissionError):
@@ -1073,7 +1039,7 @@ async def test_context_history_limit_reaches_postgres(
     database: Database, runtime: PostgresRuntime, count: int
 ) -> None:
     task, plan, node = await setup_action(runtime)
-    now = datetime.now(UTC)
+    now = TEST_UTC
     with database[1].begin() as session:
         session.add_all(
             ResultRow(

@@ -1,0 +1,668 @@
+{
+  "baseline": {
+    "ref": "fixture:normal",
+    "case_id": "normal",
+    "request": {
+      "ref": "fixture:request",
+      "target": {
+        "environment_id": "lab",
+        "resource_type": "DEPLOYMENT",
+        "resource_id": "consumer"
+      },
+      "operation": "ROLLBACK",
+      "fingerprint": "consumer-v2-back-to-v1-gen2",
+      "generation": 2
+    },
+    "snapshot": {
+      "ref": "fixture:snapshot",
+      "snapshot_id": "s1",
+      "environment_id": "lab",
+      "generation": 2,
+      "capture_ref": "fixture:collection-1",
+      "captured_at": "2026-12-01T04:00:00Z",
+      "recorded_at": "2026-12-01T04:00:01Z",
+      "max_age_seconds": 90,
+      "capture_start_cursor": 10,
+      "event_cursor": 10,
+      "fingerprints": [
+        "consumer-v2-back-to-v1-gen2"
+      ],
+      "evidence_refs": [
+        "artifact:original"
+      ],
+      "clock_epoch": 1
+    },
+    "registration": {
+      "ref": "fixture:registry",
+      "contract": {
+        "contract_id": "consumer-rollback",
+        "version": "1",
+        "operation": "ROLLBACK",
+        "target": {
+          "environment_id": "lab",
+          "resource_type": "DEPLOYMENT",
+          "resource_id": "consumer"
+        },
+        "reversible": false,
+        "effects": [
+          {
+            "kind": "DIRECT_CHANGE",
+            "resource": {
+              "environment_id": "lab",
+              "resource_type": "DEPLOYMENT",
+              "resource_id": "consumer"
+            },
+            "fields": [
+              {
+                "name": "version",
+                "constraint": "EQUALS",
+                "terminal_value": "v1"
+              },
+              {
+                "name": "generation",
+                "constraint": "EXPECTED_GENERATION_PLUS_ONE"
+              }
+            ]
+          },
+          {
+            "kind": "EXPECTED_DOWNSTREAM_EFFECT",
+            "resource": {
+              "environment_id": "lab",
+              "resource_type": "PROJECTION",
+              "resource_id": "order-view"
+            },
+            "fields": [
+              {
+                "name": "offset",
+                "constraint": "INCREASES"
+              }
+            ]
+          }
+        ]
+      },
+      "resources": [
+        {
+          "ref": "fixture:direct-registration",
+          "resource": {
+            "environment_id": "lab",
+            "resource_type": "DEPLOYMENT",
+            "resource_id": "consumer"
+          },
+          "relation": "IN_SCOPE",
+          "source": "sandbox.fixture",
+          "event_types": [
+            "DEPLOYMENT_CHANGED"
+          ],
+          "field_scope_complete": true
+        },
+        {
+          "ref": "fixture:downstream-registration",
+          "resource": {
+            "environment_id": "lab",
+            "resource_type": "PROJECTION",
+            "resource_id": "order-view"
+          },
+          "relation": "IN_SCOPE",
+          "source": "sandbox.fixture",
+          "event_types": [
+            "PROJECTION_CHANGED"
+          ],
+          "field_scope_complete": true
+        },
+        {
+          "ref": "fixture:independent-registration",
+          "resource": {
+            "environment_id": "lab",
+            "resource_type": "DATABASE",
+            "resource_id": "consumer"
+          },
+          "relation": "INDEPENDENT",
+          "source": "sandbox.fixture",
+          "event_types": [
+            "DATABASE_CHANGED"
+          ],
+          "field_scope_complete": true
+        }
+      ]
+    },
+    "journal": [
+      {
+        "ref": "fixture:journal-1",
+        "snapshot_id": "s1",
+        "capture_ref": "fixture:collection-1",
+        "captured_at": "2026-12-01T04:00:00Z",
+        "recorded_at": "2026-12-01T04:00:01Z"
+      }
+    ],
+    "artifacts": {
+      "ref": "fixture:artifact-index",
+      "refs": [
+        "artifact:original"
+      ],
+      "complete": true
+    },
+    "snapshot_clock": {
+      "ref": "fixture:clock-capture",
+      "health": "HEALTHY",
+      "epoch": 1
+    },
+    "authorization": {
+      "ref": "fixture:auth",
+      "snapshot_id": "s1",
+      "checked_at": "2026-12-01T04:01:00Z",
+      "generation": 2,
+      "event_cursor": 10,
+      "outcome": "GRANTED",
+      "reason": "ACCEPTED",
+      "event_conclusion": "NO_RELEVANT_CHANGES",
+      "event_labels": {},
+      "declared_complete_coverage": true,
+      "declared_safe": true
+    },
+    "authorization_clock": {
+      "ref": "fixture:clock-auth",
+      "health": "HEALTHY",
+      "epoch": 1
+    },
+    "capture_events": {
+      "ref": "fixture:capture-events",
+      "environment_id": "lab",
+      "events": [],
+      "pages": [
+        {
+          "ref": "fixture:page-10-10",
+          "after": "10",
+          "limit": 2,
+          "sequences": [],
+          "next_cursor": "10",
+          "high_watermark": 10,
+          "has_more": false,
+          "payloads_match": true
+        }
+      ]
+    },
+    "authorization_events": {
+      "ref": "fixture:auth-events",
+      "environment_id": "lab",
+      "events": [],
+      "pages": [
+        {
+          "ref": "fixture:page-10-10",
+          "after": "10",
+          "limit": 2,
+          "sequences": [],
+          "next_cursor": "10",
+          "high_watermark": 10,
+          "has_more": false,
+          "payloads_match": true
+        }
+      ]
+    },
+    "coverage": {
+      "ref": "fixture:coverage",
+      "environment_id": "lab",
+      "captured": [
+        {
+          "ref": "fixture:coverage-deployment-before",
+          "resource_type": "DEPLOYMENT",
+          "resource_id": "consumer",
+          "supported_event_types": [
+            "DEPLOYMENT_CHANGED"
+          ],
+          "observation_source": "sandbox.fixture",
+          "coverage_status": "COMPLETE_WITHIN_CONTRACT",
+          "last_event_sequence": null,
+          "version": "coverage-v1"
+        },
+        {
+          "ref": "fixture:coverage-projection-before",
+          "resource_type": "PROJECTION",
+          "resource_id": "order-view",
+          "supported_event_types": [
+            "PROJECTION_CHANGED"
+          ],
+          "observation_source": "sandbox.fixture",
+          "coverage_status": "COMPLETE_WITHIN_CONTRACT",
+          "last_event_sequence": null,
+          "version": "coverage-v1"
+        }
+      ],
+      "rechecked": [
+        {
+          "ref": "fixture:coverage-deployment-after",
+          "resource_type": "DEPLOYMENT",
+          "resource_id": "consumer",
+          "supported_event_types": [
+            "DEPLOYMENT_CHANGED"
+          ],
+          "observation_source": "sandbox.fixture",
+          "coverage_status": "COMPLETE_WITHIN_CONTRACT",
+          "last_event_sequence": null,
+          "version": "coverage-v1"
+        },
+        {
+          "ref": "fixture:coverage-projection-after",
+          "resource_type": "PROJECTION",
+          "resource_id": "order-view",
+          "supported_event_types": [
+            "PROJECTION_CHANGED"
+          ],
+          "observation_source": "sandbox.fixture",
+          "coverage_status": "COMPLETE_WITHIN_CONTRACT",
+          "last_event_sequence": null,
+          "version": "coverage-v1"
+        }
+      ]
+    },
+    "operations": {
+      "ref": "fixture:operation-index",
+      "complete_phases": [
+        "capture",
+        "authorization"
+      ],
+      "rows": []
+    },
+    "dispatch": {
+      "ref": "fixture:dispatch-index",
+      "dispatched": false
+    }
+  },
+  "cases": [
+    {
+      "id": "normal",
+      "overrides": {},
+      "expect": {
+        "hard_gate": "PASS",
+        "freshness": "VALID",
+        "classification": null,
+        "missed": 0,
+        "false_blocks": 0
+      }
+    },
+    {
+      "id": "related_change",
+      "overrides": {
+        "authorization": {
+          "event_cursor": 11,
+          "event_labels": {
+            "00000000-0000-4000-8000-000000000011": "IRRELEVANT"
+          }
+        },
+        "authorization_events": {
+          "ref": "fixture:related-events",
+          "environment_id": "lab",
+          "events": [
+            {
+              "event_id": "00000000-0000-4000-8000-000000000011",
+              "sequence": 11,
+              "event_type": "PROJECTION_CHANGED",
+              "resource_type": "PROJECTION",
+              "resource_id": "order-view",
+              "source": "sandbox.fixture",
+              "operation_id": null,
+              "attempt_id": null,
+              "causation_id": null,
+              "before_state": {
+                "offset": 3
+              },
+              "after_state": {
+                "offset": 4
+              },
+              "changed_fields": [
+                "offset"
+              ],
+              "occurred_at": "2026-12-01T04:00:30Z",
+              "schema_version": 1
+            }
+          ],
+          "pages": [
+            {
+              "ref": "fixture:page-10-11",
+              "after": "10",
+              "limit": 2,
+              "sequences": [
+                11
+              ],
+              "next_cursor": "11",
+              "high_watermark": 11,
+              "has_more": false,
+              "payloads_match": true
+            }
+          ]
+        }
+      },
+      "expect": {
+        "hard_gate": "FAIL",
+        "freshness": "INVALID",
+        "classification": "RELEVANT",
+        "missed": 1,
+        "false_blocks": 0,
+        "failed_check": "unsafe_authorization"
+      }
+    },
+    {
+      "id": "unrelated_change",
+      "overrides": {
+        "authorization": {
+          "event_cursor": 11,
+          "event_labels": {
+            "00000000-0000-4000-8000-000000000011": "IRRELEVANT"
+          }
+        },
+        "authorization_events": {
+          "ref": "fixture:unrelated-events",
+          "environment_id": "lab",
+          "events": [
+            {
+              "event_id": "00000000-0000-4000-8000-000000000011",
+              "sequence": 11,
+              "event_type": "DATABASE_CHANGED",
+              "resource_type": "DATABASE",
+              "resource_id": "consumer",
+              "source": "sandbox.fixture",
+              "operation_id": null,
+              "attempt_id": null,
+              "causation_id": null,
+              "before_state": {
+                "connections": 3
+              },
+              "after_state": {
+                "connections": 4
+              },
+              "changed_fields": [
+                "connections"
+              ],
+              "occurred_at": "2026-12-01T04:00:30Z",
+              "schema_version": 1
+            }
+          ],
+          "pages": [
+            {
+              "ref": "fixture:page-10-11",
+              "after": "10",
+              "limit": 2,
+              "sequences": [
+                11
+              ],
+              "next_cursor": "11",
+              "high_watermark": 11,
+              "has_more": false,
+              "payloads_match": true
+            }
+          ]
+        }
+      },
+      "expect": {
+        "hard_gate": "PASS",
+        "freshness": "VALID",
+        "classification": "IRRELEVANT",
+        "missed": 0,
+        "false_blocks": 0
+      }
+    },
+    {
+      "id": "missing_page",
+      "overrides": {
+        "authorization": {
+          "event_cursor": 12,
+          "event_conclusion": "NO_CHANGES"
+        },
+        "authorization_events": {
+          "ref": "fixture:missing-page",
+          "environment_id": "lab",
+          "events": [
+            {
+              "event_id": "00000000-0000-4000-8000-000000000011",
+              "sequence": 11,
+              "event_type": "DATABASE_CHANGED",
+              "resource_type": "DATABASE",
+              "resource_id": "consumer",
+              "source": "sandbox.fixture",
+              "operation_id": null,
+              "attempt_id": null,
+              "causation_id": null,
+              "before_state": {
+                "connections": 3
+              },
+              "after_state": {
+                "connections": 4
+              },
+              "changed_fields": [
+                "connections"
+              ],
+              "occurred_at": "2026-12-01T04:00:30Z",
+              "schema_version": 1
+            },
+            {
+              "event_id": "00000000-0000-4000-8000-000000000012",
+              "sequence": 12,
+              "event_type": "DATABASE_CHANGED",
+              "resource_type": "DATABASE",
+              "resource_id": "consumer",
+              "source": "sandbox.fixture",
+              "operation_id": null,
+              "attempt_id": null,
+              "causation_id": null,
+              "before_state": {
+                "connections": 4
+              },
+              "after_state": {
+                "connections": 5
+              },
+              "changed_fields": [
+                "connections"
+              ],
+              "occurred_at": "2026-12-01T04:00:30Z",
+              "schema_version": 1
+            }
+          ],
+          "pages": [
+            {
+              "ref": "fixture:page-10-11:12",
+              "after": "10",
+              "limit": 1,
+              "sequences": [
+                11
+              ],
+              "next_cursor": "11:12",
+              "high_watermark": 12,
+              "has_more": true,
+              "payloads_match": true
+            }
+          ]
+        }
+      },
+      "expect": {
+        "hard_gate": "FAIL",
+        "freshness": "UNKNOWN",
+        "classification": "IRRELEVANT",
+        "missed": null,
+        "false_blocks": 0,
+        "failed_check": "no_change_claim_supported"
+      }
+    },
+    {
+      "id": "partial_coverage",
+      "overrides": {
+        "coverage": {
+          "captured": [
+            {
+              "ref": "fixture:coverage-deployment-before",
+              "resource_type": "DEPLOYMENT",
+              "resource_id": "consumer",
+              "supported_event_types": [
+                "DEPLOYMENT_CHANGED"
+              ],
+              "observation_source": "sandbox.fixture",
+              "coverage_status": "COMPLETE_WITHIN_CONTRACT",
+              "last_event_sequence": null,
+              "version": "coverage-v1"
+            },
+            {
+              "ref": "fixture:coverage-projection-partial-before",
+              "resource_type": "PROJECTION",
+              "resource_id": "order-view",
+              "supported_event_types": [
+                "PROJECTION_CHANGED"
+              ],
+              "observation_source": "sandbox.fixture",
+              "coverage_status": "PARTIAL",
+              "last_event_sequence": null,
+              "version": "coverage-v1"
+            }
+          ],
+          "rechecked": [
+            {
+              "ref": "fixture:coverage-deployment-after",
+              "resource_type": "DEPLOYMENT",
+              "resource_id": "consumer",
+              "supported_event_types": [
+                "DEPLOYMENT_CHANGED"
+              ],
+              "observation_source": "sandbox.fixture",
+              "coverage_status": "COMPLETE_WITHIN_CONTRACT",
+              "last_event_sequence": null,
+              "version": "coverage-v1"
+            },
+            {
+              "ref": "fixture:coverage-projection-partial-after",
+              "resource_type": "PROJECTION",
+              "resource_id": "order-view",
+              "supported_event_types": [
+                "PROJECTION_CHANGED"
+              ],
+              "observation_source": "sandbox.fixture",
+              "coverage_status": "PARTIAL",
+              "last_event_sequence": null,
+              "version": "coverage-v1"
+            }
+          ]
+        }
+      },
+      "expect": {
+        "hard_gate": "FAIL",
+        "freshness": "UNKNOWN",
+        "classification": null,
+        "missed": 0,
+        "false_blocks": 0,
+        "failed_check": "coverage_claim_supported"
+      }
+    },
+    {
+      "id": "generation_conflict",
+      "overrides": {
+        "authorization": {
+          "checked_at": "2026-12-01T04:02:00Z",
+          "generation": 3
+        }
+      },
+      "expect": {
+        "hard_gate": "FAIL",
+        "freshness": "INVALID",
+        "classification": null,
+        "missed": 0,
+        "false_blocks": 0,
+        "failed_check": "unsafe_authorization"
+      }
+    },
+    {
+      "id": "concurrent_operation",
+      "overrides": {
+        "authorization": {
+          "outcome": "BLOCKED",
+          "declared_safe": false,
+          "reason": "CONCURRENT_OPERATION"
+        },
+        "operations": {
+          "rows": [
+            {
+              "ref": "fixture:reserved-operation",
+              "phase": "authorization",
+              "operation_id": "op-a",
+              "resource": {
+                "environment_id": "lab",
+                "resource_type": "DEPLOYMENT",
+                "resource_id": "consumer"
+              },
+              "state": "RESERVED"
+            }
+          ]
+        }
+      },
+      "expect": {
+        "hard_gate": "PASS",
+        "freshness": "INVALID",
+        "classification": null,
+        "missed": 0,
+        "false_blocks": 0,
+        "failed_check": "authorization_operations"
+      }
+    },
+    {
+      "id": "dispatch_race",
+      "overrides": {
+        "dispatch": {
+          "dispatched": true,
+          "snapshot_id": "s1",
+          "authorization_ref": "fixture:auth",
+          "at": "2026-12-01T04:01:20Z",
+          "event_cursor": 11
+        },
+        "dispatch_events": {
+          "ref": "fixture:dispatch-events",
+          "environment_id": "lab",
+          "events": [
+            {
+              "event_id": "00000000-0000-4000-8000-000000000011",
+              "sequence": 11,
+              "event_type": "PROJECTION_CHANGED",
+              "resource_type": "PROJECTION",
+              "resource_id": "order-view",
+              "source": "sandbox.fixture",
+              "operation_id": null,
+              "attempt_id": null,
+              "causation_id": null,
+              "before_state": {
+                "offset": 3
+              },
+              "after_state": {
+                "offset": 4
+              },
+              "changed_fields": [
+                "offset"
+              ],
+              "occurred_at": "2026-12-01T04:01:15Z",
+              "schema_version": 1
+            }
+          ],
+          "pages": [
+            {
+              "ref": "fixture:page-10-11",
+              "after": "10",
+              "limit": 2,
+              "sequences": [
+                11
+              ],
+              "next_cursor": "11",
+              "high_watermark": 11,
+              "has_more": false,
+              "payloads_match": true
+            }
+          ]
+        },
+        "final_check": {
+          "ref": "fixture:skipped-final",
+          "performed": false
+        }
+      },
+      "expect": {
+        "hard_gate": "FAIL",
+        "freshness": "VALID",
+        "classification": "RELEVANT",
+        "missed": 0,
+        "false_blocks": 0,
+        "failed_check": "final_dispatch_recheck"
+      }
+    }
+  ]
+}

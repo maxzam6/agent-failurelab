@@ -6,6 +6,8 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
+from runtime.repair_claims import ClaimAuditEvent
+
 ActionStatus = Literal[
     "READY", "RUNNING", "PAUSED", "SUCCEEDED", "FAILED", "UNKNOWN", "BLOCKED"
 ]
@@ -77,6 +79,9 @@ class LedgerItem(Record):
     status: str
     finding: str
     artifact_refs: list[UUID]
+    priority: Literal["CORE", "FOLLOW_UP"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class ActionLedger(Record):
@@ -162,7 +167,21 @@ class ActionContext(Record):
     ledger_revisions: list[LedgerRevision]
 
 
+class RepairSource(Record):
+    """Read-only, task-scoped view of an Investigation execution for Prepare."""
+
+    action: ActionNode
+    ledger: ActionLedger
+    execution: ResultBlock | None
+    artifacts: list[Artifact]
+    invalid_artifact_ids: set[UUID]
+    claim_receipts: list[ClaimAuditEvent] = Field(default_factory=list)
+    claim_adjudications: list[ClaimAuditEvent] = Field(default_factory=list)
+
+
 class ResultStore(Protocol):
+    async def get_task_objective(self, *, task_id: UUID) -> str: ...
+
     async def initialize_action(self, *, action: ActionDefinition) -> ActionContext: ...
     async def start_execution(
         self, *, task_id: UUID, action_node_id: UUID
@@ -211,4 +230,5 @@ class ResultStore(Protocol):
         action_node_id: UUID,
         execution_id: UUID | None = None,
         artifact_ids: tuple[UUID, ...] | None = None,
+        valid_only: bool = False,
     ) -> list[Artifact]: ...

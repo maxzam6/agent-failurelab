@@ -20,3 +20,6 @@ postgres_data/
 *.sqlite
 *.sqlite3
 *.dump
+.agent-traces/
+.pytest_tmp/
+*.trace.jsonl

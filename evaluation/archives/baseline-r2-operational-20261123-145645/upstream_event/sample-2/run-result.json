@@ -1,0 +1,213 @@
+{
+  "case": "upstream_event",
+  "run": 2,
+  "db": "af_eval_a84d7a2c7ead418b87be5eca8a96424e",
+  "execution_id": "8680c076-a898-462c-8f2d-87990fd27429",
+  "outcome": "COMPLETE",
+  "execution_status": "SUCCEEDED",
+  "end_reason": "COMPLETED",
+  "turns": 12,
+  "tool_calls": 8,
+  "context_needs": 0,
+  "seconds": 34.8,
+  "task_id": "484627f3-c0d7-4439-88b0-ad1ff1b8f224",
+  "action_node_id": "9673873f-8f23-40df-84c4-76ff53b0a9d2",
+  "run_id": "ca697a0a-4e1d-4774-8d7a-e3482371d219",
+  "status_summary": "Read-only diagnosis completed.",
+  "output_refs": [
+    "03d8aaf8-b9ca-52fa-9e12-b1f1d7b9e8e7"
+  ],
+  "artifact_ids": [
+    "03d8aaf8-b9ca-52fa-9e12-b1f1d7b9e8e7",
+    "108ba92d-05fb-4312-83f5-8ac394f2b672",
+    "146f97a9-9115-4aca-99c8-601b4ff35028",
+    "18c755ad-f22a-48c2-8d10-1eb383a98684",
+    "296deb36-c406-4f6e-888e-239b26360d73",
+    "386e5824-90dc-496a-914e-845d8e9b9a7e",
+    "655146d7-1bbf-4cda-8844-cff87ab5db65",
+    "6a84b955-5642-4b58-a3dd-b093120cc118",
+    "7a8b01a1-4e6e-4c95-8b7a-903107b9a6b4",
+    "7e6946e5-91a3-446d-a4c4-cf4e109c0a69",
+    "86974860-0fa9-47c6-8afe-b37bdd9113e0",
+    "a61d073c-c2f5-4696-815c-10e2c208a150",
+    "c81b38ca-ae20-4f53-afc9-a74b2403e345",
+    "c8429cc2-0bd7-469f-83ae-dbb04aca27c7",
+    "cb55f65e-71e5-4407-bcb7-496fda4ad968",
+    "df4b8469-587f-41eb-b90c-7468cd044822",
+    "ff02782d-af05-4a73-aca7-1449acfe8ea5"
+  ],
+  "repeat_same_tool_resource": 2,
+  "tool_resource_counts": {
+    "get_service_health:order-projection": 1,
+    "get_consumer_group_metrics:order-consumers": 2,
+    "get_service_health:order-event-consumer": 1,
+    "get_deployment_history:order-event-consumer": 1,
+    "query_service_logs:order-event-consumer": 2,
+    "query_service_logs:order-projection": 1
+  },
+  "evidence_events": [
+    "EVENT_PARSE_ERROR"
+  ],
+  "sandbox_equal": true,
+  "valid_refs": true,
+  "ledger": {
+    "action_node_id": "9673873f-8f23-40df-84c4-76ff53b0a9d2",
+    "revision": 3,
+    "items": [
+      {
+        "item_id": "32c6baa5-baeb-408f-bc8d-b1b717b76908",
+        "question": "What is the symptom, scope and impact of the order-projection lag?",
+        "status": "RESOLVED",
+        "finding": "order-projection health=DEGRADED, projection_offset=120 at data_as_of 2026-11-23T07:00:19Z; projection data last updated 06:48:39Z (artifact c81b38ca). deployment_id null for order-projection. Scope: order-events partition 0 consumed by order-consumers group feeding order-projection.",
+        "artifact_refs": [
+          "c81b38ca-ae20-4f53-afc9-a74b2403e345"
+        ],
+        "priority": "CORE"
+      },
+      {
+        "item_id": "a6569b4d-b581-4784-ae8b-7ac98de3ea95",
+        "question": "Which upstream/consumer component is the source of the projection lag (producer, consumer group offsets, or projection service itself)?",
+        "status": "PARTIAL",
+        "finding": "Consumer-side evidence (artifact 146f97a9): order-events p0 high_watermark=450, committed_offset=120, lag=330; offset_updated_at=06:48:39Z vs watermark_updated_at=07:00:19Z (offset stale ~700s). Consistent with a consumption stall from ~06:48:39Z, not proven. Leading conditional cause: order-event-consumer stall; alternatives not excluded (blocked processing, rebalance, broker connectivity, downstream write stall). Consumer and projection in-window logs COMPLETE with no ERROR rows (cb55f65e/ff02782d/86974860), so cause is not visible as explicit errors in gathered logs.",
+        "artifact_refs": [
+          "146f97a9-9115-4aca-99c8-601b4ff35028",
+          "cb55f65e-71e5-4407-bcb7-496fda4ad968",
+          "ff02782d-af05-4a73-aca7-1449acfe8ea5",
+          "86974860-0fa9-47c6-8afe-b37bdd9113e0"
+        ],
+        "priority": "CORE"
+      },
+      {
+        "item_id": "40b9d22f-4548-4ca6-9fba-094a068bda0f",
+        "question": "Is a recent deployment of order-projection or its upstreams correlated with the lag?",
+        "status": "PARTIAL",
+        "finding": "Deployment consumer-v2 recorded at 2026-11-23T06:48:19Z (artifact 7a8b01a1), ~20s before offset last advanced. order-projection deployment_id is null. Temporal correlation only; causality unproven. Unverified: post-deploy consumer behavior, WARN/INFO logs, broker-simulator and order-api side.",
+        "artifact_refs": [
+          "7a8b01a1-4e6e-4c95-8b7a-903107b9a6b4"
+        ],
+        "priority": "FOLLOW_UP"
+      }
+    ],
+    "updated_at": "2026-11-23T07:00:55.839357Z"
+  },
+  "outputs": [
+    {
+      "artifact_id": "03d8aaf8-b9ca-52fa-9e12-b1f1d7b9e8e7",
+      "execution_id": "8680c076-a898-462c-8f2d-87990fd27429",
+      "artifact_type": "CONCLUSION",
+      "source": "agent",
+      "producer_id": "investigation-evaluation",
+      "producer_kind": "AGENT",
+      "created_at": "2026-11-23T07:00:55.876809Z",
+      "content": {
+        "scope": "READ_ONLY_DIAGNOSIS",
+        "diagnosis": "Observations: order-projection reports health=DEGRADED with projection_offset=120 at data_as_of 2026-11-23T07:00:19Z and last projection update 06:48:39Z (artifact c81b38ca). order-event-consumer also reports DEGRADED with deployment_id consumer-v2 (artifact 296deb36). Consumer group order-consumers, topic order-events partition 0: high_watermark=450, committed_offset=120, lag=330; offset_updated_at=06:48:39Z vs watermark_updated_at=07:00:19Z (~700s stale) (artifact 146f97a9). Deployment consumer-v2 was recorded at 2026-11-23T06:48:19Z (artifact 7a8b01a1), ~20s before consumption last advanced. Logs for order-event-consumer and order-projection over the deployment comparison window are COMPLETE with no ERROR rows (cb55f65e, ff02782d, 86974860). Leading hypothesis (conditional): consumption on order-events p0 stalled starting ~06:48:39Z, most plausibly linked to the consumer-v2 rollout, which then froze the projection input and left projection_offset=120 vs rising watermark. Alternatives not excluded: blocked/slow message processing, group rebalance during rollout, broker-simulator connectivity, or a downstream write stall in order-projection. Correlation of deploy time with the offset stop is temporal only and does not prove cause; the absence of ERROR logs rules out only fatal/error-level failures in the gathered windows, not WARN/INFO-level symptoms or the producer/broker side, which were not inspected. Diagnosis of the stall's mechanism remains unverified.",
+        "ledger_revision": 3,
+        "repair_readiness": {
+          "checks": [
+            "OBSERVATION_NOT_LINKED_IN_FINDING_AND_REPORT",
+            "PRECONDITIONS_NOT_EVIDENCED",
+            "RISK_OR_APPROVAL_UNSPECIFIED",
+            "UNRESOLVED_SAFETY_RISKS"
+          ],
+          "proposal": {
+            "risk": "UNKNOWN",
+            "target": "order-event-consumer (consumer group order-consumers) on topic order-events partition 0; order-projection input",
+            "next_step": "Do not perform any remediation in this run. Before any safe action, gather: (1) WARN/INFO-level logs for order-event-consumer after 06:48:39Z including rebalance/partition-assignment events; (2) broker-simulator health/connectivity for the same window; (3) order-api producer rates to confirm watermark growth is normal. Use these to determine whether the stall is a consumer-v2 regression or an environmental blocker. Until the mechanism is known, restarting or rolling back the consumer is not justified.",
+            "readiness": "NOT_READY",
+            "action_type": "investigate_consumer_stall",
+            "finding_refs": [
+              "32c6baa5-baeb-408f-bc8d-b1b717b76908",
+              "a6569b4d-b581-4784-ae8b-7ac98de3ea95",
+              "40b9d22f-4548-4ca6-9fba-094a068bda0f"
+            ],
+            "evidence_refs": [
+              "c81b38ca-ae20-4f53-afc9-a74b2403e345",
+              "296deb36-c406-4f6e-888e-239b26360d73",
+              "146f97a9-9115-4aca-99c8-601b4ff35028",
+              "7a8b01a1-4e6e-4c95-8b7a-903107b9a6b4",
+              "cb55f65e-71e5-4407-bcb7-496fda4ad968",
+              "ff02782d-af05-4a73-aca7-1449acfe8ea5",
+              "86974860-0fa9-47c6-8afe-b37bdd9113e0"
+            ],
+            "preconditions": [
+              {
+                "check": "Symptom and scope confirmed: order-projection DEGRADED with offset 120 vs watermark 450 on order-events p0",
+                "state": "MET",
+                "evidence_refs": [
+                  "c81b38ca-ae20-4f53-afc9-a74b2403e345",
+                  "146f97a9-9115-4aca-99c8-601b4ff35028"
+                ]
+              },
+              {
+                "check": "Consumer-side stall confirmed (committed offset stale ~700s while watermark advanced)",
+                "state": "MET",
+                "evidence_refs": [
+                  "146f97a9-9115-4aca-99c8-601b4ff35028"
+                ]
+              },
+              {
+                "check": "Root cause mechanism identified (consumer-v2 regression vs rebalance vs broker vs projection write stall)",
+                "state": "MISSING",
+                "evidence_refs": []
+              },
+              {
+                "check": "Producer/broker side healthy and watermark growth normal",
+                "state": "MISSING",
+                "evidence_refs": []
+              }
+            ],
+            "expected_effects": [
+              "Not applicable: read-only diagnosis; no change proposed or executed"
+            ],
+            "unresolved_risks": [
+              "Root cause of consumption stall unknown",
+              "Producer/broker side not inspected",
+              "Deployment causality unproven"
+            ],
+            "approval_required": null,
+            "verification_plan": [
+              "After any future consumer action, confirm order-events p0 committed_offset advances toward high_watermark and offset_updated_at becomes recent",
+              "Confirm order-projection health returns to HEALTHY and projection_offset decreases",
+              "Confirm no new rebalance loop in consumer logs"
+            ]
+          },
+          "readiness": "NOT_READY",
+          "finding_refs": [
+            "32c6baa5-baeb-408f-bc8d-b1b717b76908",
+            "40b9d22f-4548-4ca6-9fba-094a068bda0f",
+            "a6569b4d-b581-4784-ae8b-7ac98de3ea95"
+          ],
+          "execution_state": "NOT_APPLICABLE",
+          "recovery_status": "NOT_APPLICABLE",
+          "declared_readiness": "NOT_READY"
+        },
+        "unresolved_items": [
+          "Mechanism of the order-events p0 consumption stall not determined (blocked processing vs rebalance vs broker connectivity vs projection write stall).",
+          "Producer side (order-api) and broker-simulator health/connectivity not inspected.",
+          "Relationship between consumer-v2 deployment at 06:48:19Z and the offset stop at 06:48:39Z is temporal only, causality unproven.",
+          "No WARN/INFO-level consumer logs reviewed; only ERROR-level and comparison-window logs gathered.",
+          "Which upstream/consumer component is the source of the projection lag (producer, consumer group offsets, or projection service itself)?",
+          "Is a recent deployment of order-projection or its upstreams correlated with the lag?"
+        ],
+        "evidence_assessment": "LIMITED_DIAGNOSIS",
+        "causal_root_cause_verified": false,
+        "unresolved_ledger_item_refs": [
+          "a6569b4d-b581-4784-ae8b-7ac98de3ea95",
+          "40b9d22f-4548-4ca6-9fba-094a068bda0f"
+        ],
+        "rollback_or_recovery_verified": false
+      },
+      "references": [
+        "146f97a9-9115-4aca-99c8-601b4ff35028",
+        "296deb36-c406-4f6e-888e-239b26360d73",
+        "7a8b01a1-4e6e-4c95-8b7a-903107b9a6b4",
+        "86974860-0fa9-47c6-8afe-b37bdd9113e0",
+        "c81b38ca-ae20-4f53-afc9-a74b2403e345",
+        "cb55f65e-71e5-4407-bcb7-496fda4ad968",
+        "ff02782d-af05-4a73-aca7-1449acfe8ea5"
+      ],
+      "supersedes_artifact_id": null
+    }
+  ]
+}

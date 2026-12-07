@@ -7,6 +7,8 @@ from uuid import UUID
 from langchain_core.messages import BaseMessage, ToolMessage
 from langgraph.graph.message import Messages, add_messages
 
+from agent.context_cache import CacheIndexEntry
+
 
 def replace_refs(
     _previous: tuple[UUID, ...], current: tuple[UUID, ...]
@@ -44,3 +46,4 @@ class AgentState:
     artifact_refs: Annotated[tuple[UUID, ...], replace_refs] = ()
     messages: Annotated[list[BaseMessage], merge_messages] = field(default_factory=list)
     current_focus: str | None = None
+    context_index: tuple[CacheIndexEntry, ...] = ()

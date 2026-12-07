@@ -2,7 +2,7 @@
 
 **Reliable Autonomous Agent for Exchange Infrastructure**
 
-本文记录 v0.1 的项目定位和已确定的架构边界。M0 已具备 FastAPI 健康检查和 Docker Compose 中的 PostgreSQL 17。`agent`、`gateway` 保留脚手架；`runtime` 已实现 PostgreSQL 八表、迁移、Repository、OCC、幂等、租约与执行事务；`fault_injector`、`evaluation` 仍是预留包。旧 Migration 已归档；正式 Alembic 迁移使用独立版本文件，不加载历史草案。当前分支已实现并验证 M1.2 Context Service 及 Task 011.1 修复。M1.3 的 Ledger 驱动循环、AgentDecision 和 Skill Registry 尚待实现。统一编排恢复、外部事件通知、Task PAUSE 与 Pause Snapshot 均已确定逻辑设计，尚无运行实现。下文的设计图与 M2 及后续协议描述目标行为。
+本文记录 v0.1 的项目定位和已确定的架构边界。M0 已具备 FastAPI 健康检查和 Docker Compose 中的 PostgreSQL 17。`agent`、`gateway` 已实现 M1.3 只读调查链路；`runtime` 已实现 PostgreSQL 八表、迁移、Repository、OCC、幂等、租约与执行事务；`fault_injector`、`evaluation` 仍是预留包。旧 Migration 已归档；正式 Alembic 迁移使用独立版本文件，不加载历史草案。当前分支已实现并验证 M1.2 Context Service 及 Task 011.1 修复。M1.3 的 Ledger 驱动循环、AgentDecision、Skill Registry 和执行内有界缓存已实现，真实模型由独立演示入口配置。统一编排恢复、外部事件通知、Task PAUSE 与 Pause Snapshot 均已确定逻辑设计，尚无运行实现。下文的设计图与 M2 及后续协议描述目标行为。
 
 ## 1. 项目目标与范围
 
@@ -16,7 +16,7 @@ v0.1 将 Agent、Runtime 和 Gateway 放在同一 Python 应用进程内，保�
 flowchart LR
     U["任务发起方或人工处理者"] --> A
     subgraph App["Agent 应用"]
-        A["Agent Loop · M1.3 待实现"] -->|"SELECT_SKILL"| S["Skill Registry · 待实现"]
+        A["Agent Loop · M1.3"] -->|"SELECT_SKILL"| S["Skill Registry"]
         C["Agent State · 当次工作上下文"] -->|"提供当前上下文"| A
         C <-->|"保存与恢复编排进度"| K["LangGraph Checkpoint · 集成待实现"]
         A -->|"REQUEST_CONTEXT"| X["Context Service"]
@@ -48,7 +48,7 @@ flowchart LR
 | 组件 | 职责与权限边界 |
 | --- | --- |
 | Agent | 通过 LLM Agent Loop 理解任务和故障，分析证据、提出与修正假设，动态选用 Tool 和 Skill，调整调查计划并决定提出继续、恢复或升级。 |
-| Python Orchestrator | 承载循环和路由，校验结构并构造可信调用范围。M1.3 待实现。 |
+| Python Orchestrator | 承载循环和路由，校验结构并构造可信调用范围。M1.3 已实现。 |
 | Context Service | 按信息需求与可信 Scope 读取 Runtime，组织临时 ContextBundle。M1.2 已实现。 |
 | Checkpoint | 保存 LangGraph 编排进度，恢复时重读权威记录。集成待实现。 |
 | Runtime | 管理 ActionNode 生命周期，初始化并持久化唯一 Ledger、校验 Revision，创建 Execution / ResultBlock 并持久化 Artifact 和行动快照。维护状态迁移、版本、Checkpoint 协调、权限与预算、Operation、Attempt、Outbox、恢复状态和审计。 |
@@ -84,7 +84,7 @@ flowchart LR
     S -->|"按需读取"| X
     R -->|"执行历史"| X
     A -->|"指定证据"| X
-    X -->|"临时上下文"| G["Agent Loop · 待实现"]
+    X -->|"临时上下文"| G["Agent Loop"]
     C["Agent State · 标识与引用"] --> G
 ```
 
@@ -177,7 +177,7 @@ Runtime 按时间、版本、撤销事件与明确规则执行确定性校验，
 
 ### Skill Registry 与 Tool Registry
 
-设计已确定，Skill Registry 尚待实现。它独立于 Gateway 的 Tool Registry，首版读取仓库内版本化定义，不新增 Skill 表或服务。每份 Skill 包含适用场景、目标、输入、推荐方法、可用工具、预期输出及完成条件。Agent 通过 `SELECT_SKILL` 选用，可按 Ledger 跳过、调整或重排建议步骤。Skill 可引用 Tool，工具调用仍由 `CALL_TOOL` 经 Gateway 授权和执行。Skill 不拥有独立权限。下表为候选定义，工具亦待接入。
+M1.3 已实现本地 Skill Registry。它独立于 Gateway 的 Tool Registry，首版读取仓库内版本化定义，不新增 Skill 表或服务。每份 Skill 包含适用场景、目标、输入、推荐方法、可用工具、预期输出及完成条件。Agent 通过 `SELECT_SKILL` 选用，可按 Ledger 跳过、调整或重排建议步骤。Skill 可引用 Tool，工具调用仍由 `CALL_TOOL` 经 Gateway 授权和执行。Skill 不拥有独立权限。下表为后续候选定义，已交付的首个本地 Skill 为 Consumer Deployment Regression 调查。
 
 | Skill | 目的、适用条件与输入 | 工具、权限与执行说明 | 预期输出及完成标准 |
 | --- | --- | --- | --- |
@@ -192,7 +192,7 @@ Skill 的步骤供 Agent 按调查需要选用，完成条件描述本次调查�
 
 ### Ledger 驱动的 Agent Loop
 
-**设计已确定，实现待完成（M1.3）。** 下一步主要依据当前 ActionNode 的 Ledger，由 LLM 自主决定。Python Orchestrator 负责循环、路由和结构校验，Runtime 负责权限、范围、依赖、预算、状态、并发和幂等约束。被治理规则拒绝时，原因回到同一个循环供 LLM 判断。被拒绝的提案仍计入决策步数，实际工具调用单独计数。达到次数、时间或 Token 等预算上限时停止或升级。Runtime 不选择调查方向、不推理业务语义、不合并 Ledger 含义。详见 [ADR-0002](adr/0002-constrained-agent-investigation.md)。
+**M1.3 已实现只读诊断循环。** 下一步主要依据当前 ActionNode 的 Ledger，由 LLM 自主决定。Python Orchestrator 负责循环、路由和结构校验，Runtime 负责权限、范围、依赖、预算、状态、并发和幂等约束。被治理规则拒绝时，原因回到同一个循环供 LLM 判断。被拒绝的提案仍计入决策步数，实际工具调用单独计数。达到次数、时间或 Token 等预算上限时停止或升级。Runtime 不选择调查方向、不推理业务语义、不合并 Ledger 含义。详见 [ADR-0002](adr/0002-constrained-agent-investigation.md)。
 
 每轮先获取当前 PlanGraph、ActionNode、Ledger 及相关 Result 与 Artifact，将必要记录交给 LLM。模型分析待调查项、现有证据和信息缺口，提出结构化决策。Orchestrator 校验结构、构造可信范围并路由，Runtime 校验执行约束，再通过 Context Service、Gateway 或 Runtime 进行相应操作。Runtime 持久化观察、证据和判断及适用的 Ledger 更新，下一轮读取新的工作状态。Skill 给出可调整的方法，调查没有固定步骤顺序。
 
@@ -212,7 +212,7 @@ flowchart TD
 
 ### AgentDecision 与 Ledger Patch
 
-以下六种决策都是 LLM 的结构化提案。**AgentDecision 接口待实现**。后续评审的编排 `ActionContext` 和 `GovernanceResult` 字段尚未冻结。现有 Runtime 同名 `ActionContext` 是内部读模型，不代表编排契约已冻结。
+以下六种决策都是 LLM 的结构化提案。**AgentDecision 接口已实现**。后续评审的编排 `ActionContext` 和 `GovernanceResult` 字段尚未冻结。现有 Runtime 同名 `ActionContext` 是内部读模型，不代表编排契约已冻结。
 
 | Decision | 意图 |
 | --- | --- |
@@ -223,11 +223,11 @@ flowchart TD
 | `COMPLETE` | 提出当前 ActionNode 已满足完成条件。 |
 | `YIELD` | 主动让出当前执行权。 |
 
-`UPDATE_LEDGER` 携带基线版本（`base_revision` / `expected_revision`）、稳定 `update_id`、修改项和 Artifact 引用。LLM 提交 Patch / Diff，可信编排层将在已核验基线上应用补丁，构造现有 Runtime `LedgerUpdate` 所需的完整候选 `items`。Runtime 继续执行 OCC、请求幂等、引用校验和 Revision 追加。版本冲突后重新读取最新 Ledger 与所需 Diff，由 LLM 决定如何合并。Patch 载荷及其基线到存储接口的转换待实现。现有 Runtime 接口与表结构保持现状。
+`UPDATE_LEDGER` 携带基线版本（`base_revision` / `expected_revision`）、稳定 `update_id`、修改项和 Artifact 引用。LLM 提交 Patch / Diff，可信编排层在已核验基线上应用补丁，构造现有 Runtime `LedgerUpdate` 所需的完整候选 `items`。Runtime 继续执行 OCC、请求幂等、引用校验和 Revision 追加。版本冲突后重新读取最新 Ledger 与所需 Diff，由 LLM 决定如何合并。M1.3 Patch 支持 ADD、UPDATE 和 MARK_OBSOLETE。现有 Runtime 接口与表结构保持现状。
 
 ### 完成状态与证据
 
-以下是完成判定的语义区分，**待接入 M1.3 验收**，不新增数据库状态枚举。LLM 可提出 COMPLETE，Runtime 基于执行状态、证据引用及约束验收是否结束当前行动。当前 `accept_result()` 只负责受租约保护的落账，尚未实现这些验收规则。
+以下是完成判定的语义区分，**操作确认留待 M2 验收**，不新增数据库状态枚举。LLM 可提出 COMPLETE，Runtime 基于执行状态、证据引用及约束验收是否结束当前行动。当前 `accept_result()` 只负责受租约保护的落账，尚未实现这些验收规则。
 
 | 判定 | 所需依据 |
 | --- | --- |
@@ -278,9 +278,9 @@ Task 达到一致性边界后生成不可变 Pause Snapshot 清单，记录 Task
 | --- | --- |
 | Runtime 计划 | `tasks`、`plan_versions`、`action_nodes`、`action_node_dependencies` 保存计划版本和 DAG。 |
 | Runtime 行动工作状态 | 每个 ActionNode 唯一 ActionLedger，保存完整当前快照；LedgerRevision 追加 Diff、身份、时间与引用。 |
-| Runtime 执行与调查 | Result 直接关联 ActionNode，按 `execution_id` 归集执行与调查 Artifact。M1 用追加 Artifact 记录观察与判断；M1.3 完整预算治理待实现，M2 Attempt 与派发审计待实现。 |
+| Runtime 执行与调查 | Result 直接关联 ActionNode，按 `execution_id` 归集执行与调查 Artifact。M1 用追加 Artifact 记录观察与判断；M1.3 已限制模型轮数、实际工具派发、上下文需求与执行时间，M2 Attempt 与派发审计待实现。 |
 | Runtime 派发（M2，未实现） | `operations` 保存业务意图及当前已知结果，`outbox_messages` 保存可恢复的派发进度。 |
-| Sandbox（未实现） | 独立 `sandbox` schema 保存服务、部署、告警、日志和消息进度。M2 的 Sandbox `operations` 保存权威绑定与终态，独立于 Runtime 派发记录。 [领域模型](SANDBOX_DESIGN.md#2-逻辑实体与数据关系) |
+| Sandbox（M1.3 只读已实现） | 独立 `sandbox` schema 保存服务、部署、告警、日志和消息进度。M2 的 Sandbox `operations` 保存权威绑定与终态，独立于 Runtime 派发记录。 [领域模型](SANDBOX_DESIGN.md#2-逻辑实体与数据关系) |
 
 Runtime 与 Sandbox 的目标边界是各自的 schema、数据库角色和事务；当前仅实现 runtime schema，服务角色部署仍待后续接入。Skill 继续使用仓库中的版本化定义。目标逻辑关系与旧 Migration 草案的差异见 [Schema 设计](SCHEMA_DESIGN.md)。
 
@@ -293,7 +293,7 @@ v0.1 采用 LangGraph 作为 Agent 编排基础，从 M1 开始实现。编排�
 | LangGraph | 编排 Agent 节点执行、LLM 调用、Tool Calling、条件路由和调查循环。根据 Agent 对新证据的判断继续调查或调整计划。提供 Checkpoint 和 Interrupt / Resume。恢复时节点可能重跑，外部调用仍经过 Gateway。 [LangGraph Graph API](https://docs.langchain.com/oss/python/langgraph/graph-api) · [持久化](https://docs.langchain.com/oss/python/langgraph/persistence) · [Interrupts](https://docs.langchain.com/oss/python/langgraph/interrupts) |
 | 项目自有逻辑 | Agent 的调查与决策逻辑、证据组织与验证、Result 持久化、Tool Contract 和调用约束、Operation、幂等、Outbox、`UNKNOWN` 对账与安全恢复。 |
 
-Agent State 保存 task_id、plan_version_id、active_action_node_id、execution_id、observed_ledger_revision、result_refs、artifact_refs、messages、current_focus。引用窗口每类保留最多 50 项并整体替换，消息 reducer 使用 LangGraph 的 add_messages 合并消息 ID，再保留最近 32 条。State 保留会话消息与工作焦点，Ledger、执行、Artifact、ContextBundle 和租约凭据留在各自的读取或执行边界。PostgreSQL 保存权威数据；Checkpoint 恢复后，编排层按当前授权重新读取 Runtime。已观察 revision 仅用于比较，不授予写权限。
+Agent State 保存 task_id、plan_version_id、active_action_node_id、execution_id、observed_ledger_revision、result_refs、artifact_refs、messages、current_focus。引用窗口每类保留最多 50 项并整体替换，消息 reducer 使用 LangGraph 的 add_messages 合并消息 ID，再保留最近 32 条。State 保留会话消息与工作焦点，Ledger、执行、Artifact、ContextBundle 和租约凭据留在各自的读取或执行边界。PostgreSQL 保存权威数据；Checkpoint 恢复后，编排层按当前授权重新读取 Runtime。已观察 revision 仅用于比较，不授予写权限。 M1.3 的 `context_index` 保存执行内缓存的轻量索引。缓存由编排层持有，Context Service 的权威读取仍不使用缓存。
 
 ### M1.2 Context Service
 
@@ -368,7 +368,7 @@ MVP 包含可运行的 LangGraph Agent、引用式 Agent State、六类只读调
 | --- | --- |
 | M0 基础环境 | 已完成。FastAPI 健康端点、PostgreSQL 连通性及测试。 |
 | M1.2 基线 | Runtime 数据库和进程内 Context Service（含 Task 011.1）已实现。 |
-| M1.3 — Agent Decision Loop & Read-only Diagnosis | 真实 LLM 经 Gateway 使用六类 Sandbox HTTP 只读工具，按观测选择下一步，经 Runtime 保存 Artifact 并以 OCC 更新 Ledger，形成诊断与恢复建议。待实现。 |
+| M1.3 — Agent Decision Loop & Read-only Diagnosis | 真实 LLM 经 Gateway 使用六类 Sandbox HTTP 只读工具，按观测选择下一步，经 Runtime 保存 Artifact 并以 OCC 更新 Ledger，形成诊断与恢复建议。已提供可运行入口，真实模型需单独验收。 |
 | M2 — Reliable Operations | 实现 `ROLLBACK_DEPLOYMENT`、Operation、Attempt、Outbox、幂等派发、事务内前置条件复核和权威对账。待实现。 |
 | M3 — Recovery & Fault Injection | 在同一 Agent Loop 内实现 Checkpoint 续跑、崩溃接管、故障注入和恢复评估。待实现。 |
 | 后续扩展 | 真实 Kafka 适配、更多基础设施服务及运维操作、多 Agent 协作。 |
@@ -391,4 +391,4 @@ M1.3 的只读调查闭环先于运维写入。复杂 DAG 失效传播、复杂�
 4. **真实 Agent 闭环**：从 Task 创建行动和 Ledger；LLM 自主选择工具、读取 Artifact、更新 Ledger 并决定继续或结束，支持真实 Provider。单元测试可用 Fake LLM，实际验收必须展示真实模型的动态决策。
 5. **查询与可观测验收**：Revision / Diff 对齐、结构化日志、异常处理、API 查询，以及数据库集成测试、只读端到端测试和运行说明。Checkpoint 持久化与崩溃续跑留在 M3 验收。配置用环境变量，输入输出用 Pydantic 验证。
 
-上述持久化与 Runtime 数据库事务已在 Task 009 实现；真实 Agent 闭环、工具、HTTP API 和编排恢复仍待后续交付。M1 不要求前端、多 Agent、写操作或分布式 Runtime；M2 的完整 Operation / Outbox 不阻碍只读调查闭环。
+上述持久化与 Runtime 数据库事务已在 Task 009 实现；M1.3 已交付 LangGraph 循环、Sandbox HTTP 只读工具与演示入口，编排恢复仍待后续交付。M1 不要求前端、多 Agent、写操作或分布式 Runtime；M2 的完整 Operation / Outbox 不阻碍只读调查闭环。

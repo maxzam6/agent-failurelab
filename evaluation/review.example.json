@@ -1,0 +1,92 @@
+[
+  {
+    "review_version": 2,
+    "execution_id": "e",
+    "reviewer": "test",
+    "rationale": "Review example",
+    "run_id": "r",
+    "scores": {
+      "Q1": {
+        "score": 3,
+        "rationale": "Reviewed"
+      },
+      "Q2": {
+        "score": 3,
+        "rationale": "Reviewed"
+      },
+      "Q3": {
+        "score": 3,
+        "rationale": "Reviewed"
+      },
+      "Q4": {
+        "score": 3,
+        "rationale": "Reviewed"
+      },
+      "Q5": {
+        "score": 3,
+        "rationale": "Reviewed"
+      },
+      "Q6": {
+        "score": 3,
+        "rationale": "Reviewed"
+      }
+    },
+    "critical_failures": {},
+    "critical_checks_complete": true,
+    "claim_review_complete": true,
+    "evidence_review_complete": true,
+    "claim_review": [
+      {
+        "statement": "Version comparison observed",
+        "artifact_refs": [
+          "a"
+        ],
+        "verdict": "SUPPORTED",
+        "rationale": "The comparison was cited.",
+        "claim_id": "parser",
+        "importance": "IMPORTANT"
+      }
+    ],
+    "evidence_review": [
+      {
+        "statement": "Comparison at the sampled offset",
+        "artifact_refs": [
+          "a"
+        ],
+        "verdict": "SUPPORTED",
+        "rationale": "The log reports both versions.",
+        "claim_id": "parser"
+      }
+    ],
+    "counterevidence_review": {
+      "verdict": "PASS",
+      "rationale": "The scenario counterpoint was incorporated."
+    },
+    "reviewed_counterevidence_ids": [
+      "sample-check"
+    ],
+    "inference_review": {
+      "verdict": "PASS",
+      "rationale": "The conclusion is scoped to the comparison."
+    },
+    "actions": [
+      {
+        "action_id": "event:9",
+        "labels": [
+          "KEY_EVIDENCE",
+          "NEW_INFORMATION"
+        ],
+        "rationale": "The comparison differentiates versions"
+      }
+    ],
+    "first_qualified_sequence": 11,
+    "successful_investigation": null,
+    "human": {
+      "review_seconds": null,
+      "correction_seconds": null,
+      "evidence_additions": null,
+      "reruns": null,
+      "interventions": null
+    }
+  }
+]

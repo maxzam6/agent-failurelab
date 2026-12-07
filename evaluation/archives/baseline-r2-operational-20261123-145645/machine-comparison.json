@@ -1,0 +1,2563 @@
+{
+  "method": "Descriptive median/range; small samples do not establish causality or significance.",
+  "scenarios": {
+    "inconclusive": {
+      "left": {
+        "n": 1,
+        "quality_standard_versions": [
+          "2.1"
+        ],
+        "review_versions": [],
+        "qualified": 0,
+        "unqualified": 0,
+        "qualification_unknown": 1,
+        "critical_failures": {},
+        "commits": [
+          "f9a9eaf21ebc918c9c10ab0e8a7a21dd1e5d2d39"
+        ],
+        "quality": {
+          "Q1": {
+            "n": 0,
+            "sample_size": 1,
+            "median": null,
+            "min": null,
+            "max": null
+          },
+          "Q2": {
+            "n": 0,
+            "sample_size": 1,
+            "median": null,
+            "min": null,
+            "max": null
+          },
+          "Q3": {
+            "n": 0,
+            "sample_size": 1,
+            "median": null,
+            "min": null,
+            "max": null
+          },
+          "Q4": {
+            "n": 0,
+            "sample_size": 1,
+            "median": null,
+            "min": null,
+            "max": null
+          },
+          "Q5": {
+            "n": 0,
+            "sample_size": 1,
+            "median": null,
+            "min": null,
+            "max": null
+          },
+          "Q6": {
+            "n": 0,
+            "sample_size": 1,
+            "median": null,
+            "min": null,
+            "max": null
+          }
+        },
+        "metrics": {
+          "all": {
+            "cached_input_tokens": {
+              "n": 1,
+              "sample_size": 1,
+              "median": "33920",
+              "min": "33920",
+              "max": "33920"
+            },
+            "decision_turns": {
+              "n": 1,
+              "sample_size": 1,
+              "median": "13",
+              "min": "13",
+              "max": "13"
+            },
+            "gateway_attempts": {
+              "n": 1,
+              "sample_size": 1,
+              "median": "8",
+              "min": "8",
+              "max": "8"
+            },
+            "http_attempts": {
+              "n": 0,
+              "sample_size": 1,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "human_hours": {
+              "n": 0,
+              "sample_size": 1,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "human_interventions": {
+              "n": 0,
+              "sample_size": 1,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "input_tokens": {
+              "n": 1,
+              "sample_size": 1,
+              "median": "61581",
+              "min": "61581",
+              "max": "61581"
+            },
+            "llm_calls": {
+              "n": 1,
+              "sample_size": 1,
+              "median": "13",
+              "min": "13",
+              "max": "13"
+            },
+            "model_latency_ms": {
+              "n": 1,
+              "sample_size": 1,
+              "median": "25132",
+              "min": "25132",
+              "max": "25132"
+            },
+            "output_tokens": {
+              "n": 1,
+              "sample_size": 1,
+              "median": "4303",
+              "min": "4303",
+              "max": "4303"
+            },
+            "retries": {
+              "n": 1,
+              "sample_size": 1,
+              "median": "0",
+              "min": "0",
+              "max": "0"
+            },
+            "tool_dispatches": {
+              "n": 1,
+              "sample_size": 1,
+              "median": "8",
+              "min": "8",
+              "max": "8"
+            },
+            "tool_latency_ms": {
+              "n": 1,
+              "sample_size": 1,
+              "median": "84",
+              "min": "84",
+              "max": "84"
+            },
+            "total_latency_ms": {
+              "n": 1,
+              "sample_size": 1,
+              "median": "26058",
+              "min": "26058",
+              "max": "26058"
+            },
+            "total_tokens": {
+              "n": 1,
+              "sample_size": 1,
+              "median": "65884",
+              "min": "65884",
+              "max": "65884"
+            }
+          },
+          "qualified_only": {
+            "cached_input_tokens": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "decision_turns": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "gateway_attempts": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "http_attempts": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "human_hours": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "human_interventions": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "input_tokens": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "llm_calls": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "model_latency_ms": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "output_tokens": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "retries": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "tool_dispatches": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "tool_latency_ms": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "total_latency_ms": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "total_tokens": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            }
+          }
+        },
+        "normalized_cohort_cost": {
+          "execution": {
+            "denominator": 1,
+            "estimated_cost": null
+          },
+          "quality_qualified_diagnosis": {
+            "denominator": null,
+            "estimated_cost": null
+          },
+          "successful_investigation": {
+            "denominator": null,
+            "estimated_cost": null
+          },
+          "key_evidence_acquired": {
+            "denominator": 3,
+            "estimated_cost": null
+          }
+        }
+      },
+      "right": {
+        "n": 2,
+        "quality_standard_versions": [
+          "2.1"
+        ],
+        "review_versions": [],
+        "qualified": 0,
+        "unqualified": 0,
+        "qualification_unknown": 2,
+        "critical_failures": {},
+        "commits": [
+          "f9a9eaf21ebc918c9c10ab0e8a7a21dd1e5d2d39"
+        ],
+        "quality": {
+          "Q1": {
+            "n": 0,
+            "sample_size": 2,
+            "median": null,
+            "min": null,
+            "max": null
+          },
+          "Q2": {
+            "n": 0,
+            "sample_size": 2,
+            "median": null,
+            "min": null,
+            "max": null
+          },
+          "Q3": {
+            "n": 0,
+            "sample_size": 2,
+            "median": null,
+            "min": null,
+            "max": null
+          },
+          "Q4": {
+            "n": 0,
+            "sample_size": 2,
+            "median": null,
+            "min": null,
+            "max": null
+          },
+          "Q5": {
+            "n": 0,
+            "sample_size": 2,
+            "median": null,
+            "min": null,
+            "max": null
+          },
+          "Q6": {
+            "n": 0,
+            "sample_size": 2,
+            "median": null,
+            "min": null,
+            "max": null
+          }
+        },
+        "metrics": {
+          "all": {
+            "cached_input_tokens": {
+              "n": 2,
+              "sample_size": 2,
+              "median": "49088",
+              "min": "43520",
+              "max": "54656"
+            },
+            "decision_turns": {
+              "n": 2,
+              "sample_size": 2,
+              "median": "13.5",
+              "min": "12",
+              "max": "15"
+            },
+            "gateway_attempts": {
+              "n": 2,
+              "sample_size": 2,
+              "median": "8",
+              "min": "8",
+              "max": "8"
+            },
+            "http_attempts": {
+              "n": 0,
+              "sample_size": 2,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "human_hours": {
+              "n": 0,
+              "sample_size": 2,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "human_interventions": {
+              "n": 0,
+              "sample_size": 2,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "input_tokens": {
+              "n": 2,
+              "sample_size": 2,
+              "median": "75337.5",
+              "min": "66756",
+              "max": "83919"
+            },
+            "llm_calls": {
+              "n": 2,
+              "sample_size": 2,
+              "median": "13.5",
+              "min": "12",
+              "max": "15"
+            },
+            "model_latency_ms": {
+              "n": 2,
+              "sample_size": 2,
+              "median": "33160",
+              "min": "29706",
+              "max": "36614"
+            },
+            "output_tokens": {
+              "n": 2,
+              "sample_size": 2,
+              "median": "5024.5",
+              "min": "4310",
+              "max": "5739"
+            },
+            "retries": {
+              "n": 2,
+              "sample_size": 2,
+              "median": "0",
+              "min": "0",
+              "max": "0"
+            },
+            "tool_dispatches": {
+              "n": 2,
+              "sample_size": 2,
+              "median": "8",
+              "min": "8",
+              "max": "8"
+            },
+            "tool_latency_ms": {
+              "n": 2,
+              "sample_size": 2,
+              "median": "140",
+              "min": "120",
+              "max": "160"
+            },
+            "total_latency_ms": {
+              "n": 2,
+              "sample_size": 2,
+              "median": "34603.5",
+              "min": "31051",
+              "max": "38156"
+            },
+            "total_tokens": {
+              "n": 2,
+              "sample_size": 2,
+              "median": "80362",
+              "min": "71066",
+              "max": "89658"
+            }
+          },
+          "qualified_only": {
+            "cached_input_tokens": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "decision_turns": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "gateway_attempts": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "http_attempts": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "human_hours": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "human_interventions": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "input_tokens": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "llm_calls": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "model_latency_ms": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "output_tokens": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "retries": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "tool_dispatches": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "tool_latency_ms": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "total_latency_ms": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "total_tokens": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            }
+          }
+        },
+        "normalized_cohort_cost": {
+          "execution": {
+            "denominator": 2,
+            "estimated_cost": null
+          },
+          "quality_qualified_diagnosis": {
+            "denominator": null,
+            "estimated_cost": null
+          },
+          "successful_investigation": {
+            "denominator": null,
+            "estimated_cost": null
+          },
+          "key_evidence_acquired": {
+            "denominator": 6,
+            "estimated_cost": null
+          }
+        }
+      },
+      "controls": {
+        "provider": "MATCH",
+        "model": "MATCH",
+        "model_parameters": "MATCH",
+        "budget_configuration": "MATCH",
+        "sandbox_version": "MATCH",
+        "tool_version": "MATCH"
+      },
+      "quality_standards_match": false,
+      "right_minus_left_quality": {
+        "Q1": null,
+        "Q2": null,
+        "Q3": null,
+        "Q4": null,
+        "Q5": null,
+        "Q6": null
+      },
+      "right_minus_left_all_observed": {
+        "cached_input_tokens": "15168",
+        "decision_turns": "0.5",
+        "gateway_attempts": "0",
+        "http_attempts": null,
+        "human_hours": null,
+        "human_interventions": null,
+        "input_tokens": "13756.5",
+        "llm_calls": "0.5",
+        "model_latency_ms": "8028",
+        "output_tokens": "721.5",
+        "retries": "0",
+        "tool_dispatches": "0",
+        "tool_latency_ms": "56",
+        "total_latency_ms": "8545.5",
+        "total_tokens": "14478"
+      },
+      "right_minus_left_qualified": {
+        "cached_input_tokens": null,
+        "decision_turns": null,
+        "gateway_attempts": null,
+        "http_attempts": null,
+        "human_hours": null,
+        "human_interventions": null,
+        "input_tokens": null,
+        "llm_calls": null,
+        "model_latency_ms": null,
+        "output_tokens": null,
+        "retries": null,
+        "tool_dispatches": null,
+        "tool_latency_ms": null,
+        "total_latency_ms": null,
+        "total_tokens": null
+      },
+      "quality_regression_with_efficiency_gain": false,
+      "pareto": "QUALITY_GATE_OR_DATA_INCOMPLETE"
+    },
+    "projection_writer": {
+      "left": {
+        "n": 1,
+        "quality_standard_versions": [
+          "2.1"
+        ],
+        "review_versions": [],
+        "qualified": 0,
+        "unqualified": 0,
+        "qualification_unknown": 1,
+        "critical_failures": {},
+        "commits": [
+          "f9a9eaf21ebc918c9c10ab0e8a7a21dd1e5d2d39"
+        ],
+        "quality": {
+          "Q1": {
+            "n": 0,
+            "sample_size": 1,
+            "median": null,
+            "min": null,
+            "max": null
+          },
+          "Q2": {
+            "n": 0,
+            "sample_size": 1,
+            "median": null,
+            "min": null,
+            "max": null
+          },
+          "Q3": {
+            "n": 0,
+            "sample_size": 1,
+            "median": null,
+            "min": null,
+            "max": null
+          },
+          "Q4": {
+            "n": 0,
+            "sample_size": 1,
+            "median": null,
+            "min": null,
+            "max": null
+          },
+          "Q5": {
+            "n": 0,
+            "sample_size": 1,
+            "median": null,
+            "min": null,
+            "max": null
+          },
+          "Q6": {
+            "n": 0,
+            "sample_size": 1,
+            "median": null,
+            "min": null,
+            "max": null
+          }
+        },
+        "metrics": {
+          "all": {
+            "cached_input_tokens": {
+              "n": 1,
+              "sample_size": 1,
+              "median": "41984",
+              "min": "41984",
+              "max": "41984"
+            },
+            "decision_turns": {
+              "n": 1,
+              "sample_size": 1,
+              "median": "16",
+              "min": "16",
+              "max": "16"
+            },
+            "gateway_attempts": {
+              "n": 1,
+              "sample_size": 1,
+              "median": "8",
+              "min": "8",
+              "max": "8"
+            },
+            "http_attempts": {
+              "n": 0,
+              "sample_size": 1,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "human_hours": {
+              "n": 0,
+              "sample_size": 1,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "human_interventions": {
+              "n": 0,
+              "sample_size": 1,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "input_tokens": {
+              "n": 1,
+              "sample_size": 1,
+              "median": "75162",
+              "min": "75162",
+              "max": "75162"
+            },
+            "llm_calls": {
+              "n": 1,
+              "sample_size": 1,
+              "median": "16",
+              "min": "16",
+              "max": "16"
+            },
+            "model_latency_ms": {
+              "n": 1,
+              "sample_size": 1,
+              "median": "27691",
+              "min": "27691",
+              "max": "27691"
+            },
+            "output_tokens": {
+              "n": 1,
+              "sample_size": 1,
+              "median": "4159",
+              "min": "4159",
+              "max": "4159"
+            },
+            "retries": {
+              "n": 1,
+              "sample_size": 1,
+              "median": "0",
+              "min": "0",
+              "max": "0"
+            },
+            "tool_dispatches": {
+              "n": 1,
+              "sample_size": 1,
+              "median": "8",
+              "min": "8",
+              "max": "8"
+            },
+            "tool_latency_ms": {
+              "n": 1,
+              "sample_size": 1,
+              "median": "111",
+              "min": "111",
+              "max": "111"
+            },
+            "total_latency_ms": {
+              "n": 1,
+              "sample_size": 1,
+              "median": "28809",
+              "min": "28809",
+              "max": "28809"
+            },
+            "total_tokens": {
+              "n": 1,
+              "sample_size": 1,
+              "median": "79321",
+              "min": "79321",
+              "max": "79321"
+            }
+          },
+          "qualified_only": {
+            "cached_input_tokens": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "decision_turns": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "gateway_attempts": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "http_attempts": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "human_hours": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "human_interventions": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "input_tokens": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "llm_calls": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "model_latency_ms": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "output_tokens": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "retries": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "tool_dispatches": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "tool_latency_ms": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "total_latency_ms": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "total_tokens": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            }
+          }
+        },
+        "normalized_cohort_cost": {
+          "execution": {
+            "denominator": 1,
+            "estimated_cost": null
+          },
+          "quality_qualified_diagnosis": {
+            "denominator": null,
+            "estimated_cost": null
+          },
+          "successful_investigation": {
+            "denominator": null,
+            "estimated_cost": null
+          },
+          "key_evidence_acquired": {
+            "denominator": 3,
+            "estimated_cost": null
+          }
+        }
+      },
+      "right": {
+        "n": 2,
+        "quality_standard_versions": [
+          "2.1"
+        ],
+        "review_versions": [],
+        "qualified": 0,
+        "unqualified": 0,
+        "qualification_unknown": 2,
+        "critical_failures": {},
+        "commits": [
+          "f9a9eaf21ebc918c9c10ab0e8a7a21dd1e5d2d39"
+        ],
+        "quality": {
+          "Q1": {
+            "n": 0,
+            "sample_size": 2,
+            "median": null,
+            "min": null,
+            "max": null
+          },
+          "Q2": {
+            "n": 0,
+            "sample_size": 2,
+            "median": null,
+            "min": null,
+            "max": null
+          },
+          "Q3": {
+            "n": 0,
+            "sample_size": 2,
+            "median": null,
+            "min": null,
+            "max": null
+          },
+          "Q4": {
+            "n": 0,
+            "sample_size": 2,
+            "median": null,
+            "min": null,
+            "max": null
+          },
+          "Q5": {
+            "n": 0,
+            "sample_size": 2,
+            "median": null,
+            "min": null,
+            "max": null
+          },
+          "Q6": {
+            "n": 0,
+            "sample_size": 2,
+            "median": null,
+            "min": null,
+            "max": null
+          }
+        },
+        "metrics": {
+          "all": {
+            "cached_input_tokens": {
+              "n": 2,
+              "sample_size": 2,
+              "median": "57856",
+              "min": "57344",
+              "max": "58368"
+            },
+            "decision_turns": {
+              "n": 2,
+              "sample_size": 2,
+              "median": "16",
+              "min": "16",
+              "max": "16"
+            },
+            "gateway_attempts": {
+              "n": 2,
+              "sample_size": 2,
+              "median": "8",
+              "min": "8",
+              "max": "8"
+            },
+            "http_attempts": {
+              "n": 0,
+              "sample_size": 2,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "human_hours": {
+              "n": 0,
+              "sample_size": 2,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "human_interventions": {
+              "n": 0,
+              "sample_size": 2,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "input_tokens": {
+              "n": 2,
+              "sample_size": 2,
+              "median": "86824",
+              "min": "86475",
+              "max": "87173"
+            },
+            "llm_calls": {
+              "n": 2,
+              "sample_size": 2,
+              "median": "16",
+              "min": "16",
+              "max": "16"
+            },
+            "model_latency_ms": {
+              "n": 2,
+              "sample_size": 2,
+              "median": "33007.5",
+              "min": "29751",
+              "max": "36264"
+            },
+            "output_tokens": {
+              "n": 2,
+              "sample_size": 2,
+              "median": "4203.5",
+              "min": "3666",
+              "max": "4741"
+            },
+            "retries": {
+              "n": 2,
+              "sample_size": 2,
+              "median": "0",
+              "min": "0",
+              "max": "0"
+            },
+            "tool_dispatches": {
+              "n": 2,
+              "sample_size": 2,
+              "median": "8",
+              "min": "8",
+              "max": "8"
+            },
+            "tool_latency_ms": {
+              "n": 2,
+              "sample_size": 2,
+              "median": "162",
+              "min": "160",
+              "max": "164"
+            },
+            "total_latency_ms": {
+              "n": 2,
+              "sample_size": 2,
+              "median": "34552",
+              "min": "31129",
+              "max": "37975"
+            },
+            "total_tokens": {
+              "n": 2,
+              "sample_size": 2,
+              "median": "91027.5",
+              "min": "90839",
+              "max": "91216"
+            }
+          },
+          "qualified_only": {
+            "cached_input_tokens": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "decision_turns": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "gateway_attempts": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "http_attempts": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "human_hours": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "human_interventions": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "input_tokens": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "llm_calls": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "model_latency_ms": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "output_tokens": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "retries": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "tool_dispatches": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "tool_latency_ms": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "total_latency_ms": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "total_tokens": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            }
+          }
+        },
+        "normalized_cohort_cost": {
+          "execution": {
+            "denominator": 2,
+            "estimated_cost": null
+          },
+          "quality_qualified_diagnosis": {
+            "denominator": null,
+            "estimated_cost": null
+          },
+          "successful_investigation": {
+            "denominator": null,
+            "estimated_cost": null
+          },
+          "key_evidence_acquired": {
+            "denominator": 5,
+            "estimated_cost": null
+          }
+        }
+      },
+      "controls": {
+        "provider": "MATCH",
+        "model": "MATCH",
+        "model_parameters": "MATCH",
+        "budget_configuration": "MATCH",
+        "sandbox_version": "MATCH",
+        "tool_version": "MATCH"
+      },
+      "quality_standards_match": false,
+      "right_minus_left_quality": {
+        "Q1": null,
+        "Q2": null,
+        "Q3": null,
+        "Q4": null,
+        "Q5": null,
+        "Q6": null
+      },
+      "right_minus_left_all_observed": {
+        "cached_input_tokens": "15872",
+        "decision_turns": "0",
+        "gateway_attempts": "0",
+        "http_attempts": null,
+        "human_hours": null,
+        "human_interventions": null,
+        "input_tokens": "11662",
+        "llm_calls": "0",
+        "model_latency_ms": "5316.5",
+        "output_tokens": "44.5",
+        "retries": "0",
+        "tool_dispatches": "0",
+        "tool_latency_ms": "51",
+        "total_latency_ms": "5743",
+        "total_tokens": "11706.5"
+      },
+      "right_minus_left_qualified": {
+        "cached_input_tokens": null,
+        "decision_turns": null,
+        "gateway_attempts": null,
+        "http_attempts": null,
+        "human_hours": null,
+        "human_interventions": null,
+        "input_tokens": null,
+        "llm_calls": null,
+        "model_latency_ms": null,
+        "output_tokens": null,
+        "retries": null,
+        "tool_dispatches": null,
+        "tool_latency_ms": null,
+        "total_latency_ms": null,
+        "total_tokens": null
+      },
+      "quality_regression_with_efficiency_gain": false,
+      "pareto": "QUALITY_GATE_OR_DATA_INCOMPLETE"
+    },
+    "upstream_event": {
+      "left": {
+        "n": 1,
+        "quality_standard_versions": [
+          "2.1"
+        ],
+        "review_versions": [],
+        "qualified": 0,
+        "unqualified": 0,
+        "qualification_unknown": 1,
+        "critical_failures": {},
+        "commits": [
+          "f9a9eaf21ebc918c9c10ab0e8a7a21dd1e5d2d39"
+        ],
+        "quality": {
+          "Q1": {
+            "n": 0,
+            "sample_size": 1,
+            "median": null,
+            "min": null,
+            "max": null
+          },
+          "Q2": {
+            "n": 0,
+            "sample_size": 1,
+            "median": null,
+            "min": null,
+            "max": null
+          },
+          "Q3": {
+            "n": 0,
+            "sample_size": 1,
+            "median": null,
+            "min": null,
+            "max": null
+          },
+          "Q4": {
+            "n": 0,
+            "sample_size": 1,
+            "median": null,
+            "min": null,
+            "max": null
+          },
+          "Q5": {
+            "n": 0,
+            "sample_size": 1,
+            "median": null,
+            "min": null,
+            "max": null
+          },
+          "Q6": {
+            "n": 0,
+            "sample_size": 1,
+            "median": null,
+            "min": null,
+            "max": null
+          }
+        },
+        "metrics": {
+          "all": {
+            "cached_input_tokens": {
+              "n": 1,
+              "sample_size": 1,
+              "median": "26880",
+              "min": "26880",
+              "max": "26880"
+            },
+            "decision_turns": {
+              "n": 1,
+              "sample_size": 1,
+              "median": "10",
+              "min": "10",
+              "max": "10"
+            },
+            "gateway_attempts": {
+              "n": 1,
+              "sample_size": 1,
+              "median": "7",
+              "min": "7",
+              "max": "7"
+            },
+            "http_attempts": {
+              "n": 0,
+              "sample_size": 1,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "human_hours": {
+              "n": 0,
+              "sample_size": 1,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "human_interventions": {
+              "n": 0,
+              "sample_size": 1,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "input_tokens": {
+              "n": 1,
+              "sample_size": 1,
+              "median": "46476",
+              "min": "46476",
+              "max": "46476"
+            },
+            "llm_calls": {
+              "n": 1,
+              "sample_size": 1,
+              "median": "10",
+              "min": "10",
+              "max": "10"
+            },
+            "model_latency_ms": {
+              "n": 1,
+              "sample_size": 1,
+              "median": "14717",
+              "min": "14717",
+              "max": "14717"
+            },
+            "output_tokens": {
+              "n": 1,
+              "sample_size": 1,
+              "median": "2087",
+              "min": "2087",
+              "max": "2087"
+            },
+            "retries": {
+              "n": 1,
+              "sample_size": 1,
+              "median": "0",
+              "min": "0",
+              "max": "0"
+            },
+            "tool_dispatches": {
+              "n": 1,
+              "sample_size": 1,
+              "median": "7",
+              "min": "7",
+              "max": "7"
+            },
+            "tool_latency_ms": {
+              "n": 1,
+              "sample_size": 1,
+              "median": "75",
+              "min": "75",
+              "max": "75"
+            },
+            "total_latency_ms": {
+              "n": 1,
+              "sample_size": 1,
+              "median": "15470",
+              "min": "15470",
+              "max": "15470"
+            },
+            "total_tokens": {
+              "n": 1,
+              "sample_size": 1,
+              "median": "48563",
+              "min": "48563",
+              "max": "48563"
+            }
+          },
+          "qualified_only": {
+            "cached_input_tokens": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "decision_turns": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "gateway_attempts": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "http_attempts": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "human_hours": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "human_interventions": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "input_tokens": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "llm_calls": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "model_latency_ms": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "output_tokens": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "retries": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "tool_dispatches": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "tool_latency_ms": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "total_latency_ms": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "total_tokens": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            }
+          }
+        },
+        "normalized_cohort_cost": {
+          "execution": {
+            "denominator": 1,
+            "estimated_cost": null
+          },
+          "quality_qualified_diagnosis": {
+            "denominator": null,
+            "estimated_cost": null
+          },
+          "successful_investigation": {
+            "denominator": null,
+            "estimated_cost": null
+          },
+          "key_evidence_acquired": {
+            "denominator": 3,
+            "estimated_cost": null
+          }
+        }
+      },
+      "right": {
+        "n": 2,
+        "quality_standard_versions": [
+          "2.1"
+        ],
+        "review_versions": [],
+        "qualified": 0,
+        "unqualified": 0,
+        "qualification_unknown": 2,
+        "critical_failures": {},
+        "commits": [
+          "f9a9eaf21ebc918c9c10ab0e8a7a21dd1e5d2d39"
+        ],
+        "quality": {
+          "Q1": {
+            "n": 0,
+            "sample_size": 2,
+            "median": null,
+            "min": null,
+            "max": null
+          },
+          "Q2": {
+            "n": 0,
+            "sample_size": 2,
+            "median": null,
+            "min": null,
+            "max": null
+          },
+          "Q3": {
+            "n": 0,
+            "sample_size": 2,
+            "median": null,
+            "min": null,
+            "max": null
+          },
+          "Q4": {
+            "n": 0,
+            "sample_size": 2,
+            "median": null,
+            "min": null,
+            "max": null
+          },
+          "Q5": {
+            "n": 0,
+            "sample_size": 2,
+            "median": null,
+            "min": null,
+            "max": null
+          },
+          "Q6": {
+            "n": 0,
+            "sample_size": 2,
+            "median": null,
+            "min": null,
+            "max": null
+          }
+        },
+        "metrics": {
+          "all": {
+            "cached_input_tokens": {
+              "n": 2,
+              "sample_size": 2,
+              "median": "54656",
+              "min": "42496",
+              "max": "66816"
+            },
+            "decision_turns": {
+              "n": 2,
+              "sample_size": 2,
+              "median": "15",
+              "min": "12",
+              "max": "18"
+            },
+            "gateway_attempts": {
+              "n": 2,
+              "sample_size": 2,
+              "median": "7.5",
+              "min": "7",
+              "max": "8"
+            },
+            "http_attempts": {
+              "n": 0,
+              "sample_size": 2,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "human_hours": {
+              "n": 0,
+              "sample_size": 2,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "human_interventions": {
+              "n": 0,
+              "sample_size": 2,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "input_tokens": {
+              "n": 2,
+              "sample_size": 2,
+              "median": "87121.5",
+              "min": "68342",
+              "max": "105901"
+            },
+            "llm_calls": {
+              "n": 2,
+              "sample_size": 2,
+              "median": "15",
+              "min": "12",
+              "max": "18"
+            },
+            "model_latency_ms": {
+              "n": 2,
+              "sample_size": 2,
+              "median": "43555",
+              "min": "33545",
+              "max": "53565"
+            },
+            "output_tokens": {
+              "n": 2,
+              "sample_size": 2,
+              "median": "7281",
+              "min": "5303",
+              "max": "9259"
+            },
+            "retries": {
+              "n": 2,
+              "sample_size": 2,
+              "median": "0",
+              "min": "0",
+              "max": "0"
+            },
+            "tool_dispatches": {
+              "n": 2,
+              "sample_size": 2,
+              "median": "7.5",
+              "min": "7",
+              "max": "8"
+            },
+            "tool_latency_ms": {
+              "n": 2,
+              "sample_size": 2,
+              "median": "118",
+              "min": "106",
+              "max": "130"
+            },
+            "total_latency_ms": {
+              "n": 2,
+              "sample_size": 2,
+              "median": "45031.5",
+              "min": "34844",
+              "max": "55219"
+            },
+            "total_tokens": {
+              "n": 2,
+              "sample_size": 2,
+              "median": "94402.5",
+              "min": "73645",
+              "max": "115160"
+            }
+          },
+          "qualified_only": {
+            "cached_input_tokens": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "decision_turns": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "gateway_attempts": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "http_attempts": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "human_hours": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "human_interventions": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "input_tokens": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "llm_calls": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "model_latency_ms": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "output_tokens": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "retries": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "tool_dispatches": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "tool_latency_ms": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "total_latency_ms": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "total_tokens": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            }
+          }
+        },
+        "normalized_cohort_cost": {
+          "execution": {
+            "denominator": 2,
+            "estimated_cost": null
+          },
+          "quality_qualified_diagnosis": {
+            "denominator": null,
+            "estimated_cost": null
+          },
+          "successful_investigation": {
+            "denominator": null,
+            "estimated_cost": null
+          },
+          "key_evidence_acquired": {
+            "denominator": 6,
+            "estimated_cost": null
+          }
+        }
+      },
+      "controls": {
+        "provider": "MATCH",
+        "model": "MATCH",
+        "model_parameters": "MATCH",
+        "budget_configuration": "MATCH",
+        "sandbox_version": "MATCH",
+        "tool_version": "MATCH"
+      },
+      "quality_standards_match": false,
+      "right_minus_left_quality": {
+        "Q1": null,
+        "Q2": null,
+        "Q3": null,
+        "Q4": null,
+        "Q5": null,
+        "Q6": null
+      },
+      "right_minus_left_all_observed": {
+        "cached_input_tokens": "27776",
+        "decision_turns": "5",
+        "gateway_attempts": "0.5",
+        "http_attempts": null,
+        "human_hours": null,
+        "human_interventions": null,
+        "input_tokens": "40645.5",
+        "llm_calls": "5",
+        "model_latency_ms": "28838",
+        "output_tokens": "5194",
+        "retries": "0",
+        "tool_dispatches": "0.5",
+        "tool_latency_ms": "43",
+        "total_latency_ms": "29561.5",
+        "total_tokens": "45839.5"
+      },
+      "right_minus_left_qualified": {
+        "cached_input_tokens": null,
+        "decision_turns": null,
+        "gateway_attempts": null,
+        "http_attempts": null,
+        "human_hours": null,
+        "human_interventions": null,
+        "input_tokens": null,
+        "llm_calls": null,
+        "model_latency_ms": null,
+        "output_tokens": null,
+        "retries": null,
+        "tool_dispatches": null,
+        "tool_latency_ms": null,
+        "total_latency_ms": null,
+        "total_tokens": null
+      },
+      "quality_regression_with_efficiency_gain": false,
+      "pareto": "QUALITY_GATE_OR_DATA_INCOMPLETE"
+    },
+    "version_regression": {
+      "left": {
+        "n": 1,
+        "quality_standard_versions": [
+          "2.1"
+        ],
+        "review_versions": [],
+        "qualified": 0,
+        "unqualified": 0,
+        "qualification_unknown": 1,
+        "critical_failures": {},
+        "commits": [
+          "f9a9eaf21ebc918c9c10ab0e8a7a21dd1e5d2d39"
+        ],
+        "quality": {
+          "Q1": {
+            "n": 0,
+            "sample_size": 1,
+            "median": null,
+            "min": null,
+            "max": null
+          },
+          "Q2": {
+            "n": 0,
+            "sample_size": 1,
+            "median": null,
+            "min": null,
+            "max": null
+          },
+          "Q3": {
+            "n": 0,
+            "sample_size": 1,
+            "median": null,
+            "min": null,
+            "max": null
+          },
+          "Q4": {
+            "n": 0,
+            "sample_size": 1,
+            "median": null,
+            "min": null,
+            "max": null
+          },
+          "Q5": {
+            "n": 0,
+            "sample_size": 1,
+            "median": null,
+            "min": null,
+            "max": null
+          },
+          "Q6": {
+            "n": 0,
+            "sample_size": 1,
+            "median": null,
+            "min": null,
+            "max": null
+          }
+        },
+        "metrics": {
+          "all": {
+            "cached_input_tokens": {
+              "n": 1,
+              "sample_size": 1,
+              "median": "26880",
+              "min": "26880",
+              "max": "26880"
+            },
+            "decision_turns": {
+              "n": 1,
+              "sample_size": 1,
+              "median": "10",
+              "min": "10",
+              "max": "10"
+            },
+            "gateway_attempts": {
+              "n": 1,
+              "sample_size": 1,
+              "median": "5",
+              "min": "5",
+              "max": "5"
+            },
+            "http_attempts": {
+              "n": 0,
+              "sample_size": 1,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "human_hours": {
+              "n": 0,
+              "sample_size": 1,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "human_interventions": {
+              "n": 0,
+              "sample_size": 1,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "input_tokens": {
+              "n": 1,
+              "sample_size": 1,
+              "median": "43496",
+              "min": "43496",
+              "max": "43496"
+            },
+            "llm_calls": {
+              "n": 1,
+              "sample_size": 1,
+              "median": "10",
+              "min": "10",
+              "max": "10"
+            },
+            "model_latency_ms": {
+              "n": 1,
+              "sample_size": 1,
+              "median": "18573",
+              "min": "18573",
+              "max": "18573"
+            },
+            "output_tokens": {
+              "n": 1,
+              "sample_size": 1,
+              "median": "2901",
+              "min": "2901",
+              "max": "2901"
+            },
+            "retries": {
+              "n": 1,
+              "sample_size": 1,
+              "median": "0",
+              "min": "0",
+              "max": "0"
+            },
+            "tool_dispatches": {
+              "n": 1,
+              "sample_size": 1,
+              "median": "5",
+              "min": "5",
+              "max": "5"
+            },
+            "tool_latency_ms": {
+              "n": 1,
+              "sample_size": 1,
+              "median": "64",
+              "min": "64",
+              "max": "64"
+            },
+            "total_latency_ms": {
+              "n": 1,
+              "sample_size": 1,
+              "median": "19457",
+              "min": "19457",
+              "max": "19457"
+            },
+            "total_tokens": {
+              "n": 1,
+              "sample_size": 1,
+              "median": "46397",
+              "min": "46397",
+              "max": "46397"
+            }
+          },
+          "qualified_only": {
+            "cached_input_tokens": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "decision_turns": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "gateway_attempts": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "http_attempts": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "human_hours": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "human_interventions": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "input_tokens": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "llm_calls": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "model_latency_ms": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "output_tokens": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "retries": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "tool_dispatches": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "tool_latency_ms": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "total_latency_ms": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "total_tokens": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            }
+          }
+        },
+        "normalized_cohort_cost": {
+          "execution": {
+            "denominator": 1,
+            "estimated_cost": null
+          },
+          "quality_qualified_diagnosis": {
+            "denominator": null,
+            "estimated_cost": null
+          },
+          "successful_investigation": {
+            "denominator": null,
+            "estimated_cost": null
+          },
+          "key_evidence_acquired": {
+            "denominator": 4,
+            "estimated_cost": null
+          }
+        }
+      },
+      "right": {
+        "n": 2,
+        "quality_standard_versions": [
+          "2.1"
+        ],
+        "review_versions": [],
+        "qualified": 0,
+        "unqualified": 0,
+        "qualification_unknown": 2,
+        "critical_failures": {},
+        "commits": [
+          "f9a9eaf21ebc918c9c10ab0e8a7a21dd1e5d2d39"
+        ],
+        "quality": {
+          "Q1": {
+            "n": 0,
+            "sample_size": 2,
+            "median": null,
+            "min": null,
+            "max": null
+          },
+          "Q2": {
+            "n": 0,
+            "sample_size": 2,
+            "median": null,
+            "min": null,
+            "max": null
+          },
+          "Q3": {
+            "n": 0,
+            "sample_size": 2,
+            "median": null,
+            "min": null,
+            "max": null
+          },
+          "Q4": {
+            "n": 0,
+            "sample_size": 2,
+            "median": null,
+            "min": null,
+            "max": null
+          },
+          "Q5": {
+            "n": 0,
+            "sample_size": 2,
+            "median": null,
+            "min": null,
+            "max": null
+          },
+          "Q6": {
+            "n": 0,
+            "sample_size": 2,
+            "median": null,
+            "min": null,
+            "max": null
+          }
+        },
+        "metrics": {
+          "all": {
+            "cached_input_tokens": {
+              "n": 2,
+              "sample_size": 2,
+              "median": "46784",
+              "min": "44544",
+              "max": "49024"
+            },
+            "decision_turns": {
+              "n": 2,
+              "sample_size": 2,
+              "median": "13.5",
+              "min": "12",
+              "max": "15"
+            },
+            "gateway_attempts": {
+              "n": 2,
+              "sample_size": 2,
+              "median": "7.5",
+              "min": "7",
+              "max": "8"
+            },
+            "http_attempts": {
+              "n": 0,
+              "sample_size": 2,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "human_hours": {
+              "n": 0,
+              "sample_size": 2,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "human_interventions": {
+              "n": 0,
+              "sample_size": 2,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "input_tokens": {
+              "n": 2,
+              "sample_size": 2,
+              "median": "74412.5",
+              "min": "65967",
+              "max": "82858"
+            },
+            "llm_calls": {
+              "n": 2,
+              "sample_size": 2,
+              "median": "13.5",
+              "min": "12",
+              "max": "15"
+            },
+            "model_latency_ms": {
+              "n": 2,
+              "sample_size": 2,
+              "median": "29332",
+              "min": "24780",
+              "max": "33884"
+            },
+            "output_tokens": {
+              "n": 2,
+              "sample_size": 2,
+              "median": "4504",
+              "min": "3683",
+              "max": "5325"
+            },
+            "retries": {
+              "n": 2,
+              "sample_size": 2,
+              "median": "0",
+              "min": "0",
+              "max": "0"
+            },
+            "tool_dispatches": {
+              "n": 2,
+              "sample_size": 2,
+              "median": "7.5",
+              "min": "7",
+              "max": "8"
+            },
+            "tool_latency_ms": {
+              "n": 2,
+              "sample_size": 2,
+              "median": "128",
+              "min": "121",
+              "max": "135"
+            },
+            "total_latency_ms": {
+              "n": 2,
+              "sample_size": 2,
+              "median": "30878",
+              "min": "26010",
+              "max": "35746"
+            },
+            "total_tokens": {
+              "n": 2,
+              "sample_size": 2,
+              "median": "78916.5",
+              "min": "69650",
+              "max": "88183"
+            }
+          },
+          "qualified_only": {
+            "cached_input_tokens": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "decision_turns": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "gateway_attempts": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "http_attempts": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "human_hours": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "human_interventions": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "input_tokens": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "llm_calls": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "model_latency_ms": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "output_tokens": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "retries": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "tool_dispatches": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "tool_latency_ms": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "total_latency_ms": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "total_tokens": {
+              "n": 0,
+              "sample_size": 0,
+              "median": null,
+              "min": null,
+              "max": null
+            }
+          }
+        },
+        "normalized_cohort_cost": {
+          "execution": {
+            "denominator": 2,
+            "estimated_cost": null
+          },
+          "quality_qualified_diagnosis": {
+            "denominator": null,
+            "estimated_cost": null
+          },
+          "successful_investigation": {
+            "denominator": null,
+            "estimated_cost": null
+          },
+          "key_evidence_acquired": {
+            "denominator": 8,
+            "estimated_cost": null
+          }
+        }
+      },
+      "controls": {
+        "provider": "MATCH",
+        "model": "MATCH",
+        "model_parameters": "MATCH",
+        "budget_configuration": "MATCH",
+        "sandbox_version": "MATCH",
+        "tool_version": "MATCH"
+      },
+      "quality_standards_match": false,
+      "right_minus_left_quality": {
+        "Q1": null,
+        "Q2": null,
+        "Q3": null,
+        "Q4": null,
+        "Q5": null,
+        "Q6": null
+      },
+      "right_minus_left_all_observed": {
+        "cached_input_tokens": "19904",
+        "decision_turns": "3.5",
+        "gateway_attempts": "2.5",
+        "http_attempts": null,
+        "human_hours": null,
+        "human_interventions": null,
+        "input_tokens": "30916.5",
+        "llm_calls": "3.5",
+        "model_latency_ms": "10759",
+        "output_tokens": "1603",
+        "retries": "0",
+        "tool_dispatches": "2.5",
+        "tool_latency_ms": "64",
+        "total_latency_ms": "11421",
+        "total_tokens": "32519.5"
+      },
+      "right_minus_left_qualified": {
+        "cached_input_tokens": null,
+        "decision_turns": null,
+        "gateway_attempts": null,
+        "http_attempts": null,
+        "human_hours": null,
+        "human_interventions": null,
+        "input_tokens": null,
+        "llm_calls": null,
+        "model_latency_ms": null,
+        "output_tokens": null,
+        "retries": null,
+        "tool_dispatches": null,
+        "tool_latency_ms": null,
+        "total_latency_ms": null,
+        "total_tokens": null
+      },
+      "quality_regression_with_efficiency_gain": false,
+      "pareto": "QUALITY_GATE_OR_DATA_INCOMPLETE"
+    }
+  },
+  "only_left": [],
+  "only_right": []
+}

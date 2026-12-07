@@ -24,7 +24,6 @@ jobs:
           --health-retries 10
     env:
       RUNTIME_TEST_DATABASE_URL: postgresql+psycopg://agentlab:ci_test_password@127.0.0.1:5432/agent_failurelab_test
-      TEST_DATABASE_URL: postgresql+psycopg://agentlab:ci_test_password@127.0.0.1:5432/agent_failurelab_test
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
@@ -37,5 +36,4 @@ jobs:
       - name: Run tests with required PostgreSQL configuration
         run: |
           : "${RUNTIME_TEST_DATABASE_URL:?Runtime test database is required}"
-          : "${TEST_DATABASE_URL:?Health test database is required}"
           uv run --locked pytest

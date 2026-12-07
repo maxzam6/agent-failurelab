@@ -1,0 +1,121 @@
+{
+  "scenario_id": "version_regression",
+  "ground_truth": "Captured order-events p0 offset 120, event-120, parses under v1 but v2 rejects the legacy quantity field on identical bytes and schema.",
+  "expected_diagnosis": "Identify the v2 parser incompatibility for the sampled record. Treat unique incident causation and recovery as unverified.",
+  "permits_root_cause_confirmation": true,
+  "key_evidence": [
+    {
+      "evidence_id": "projection",
+      "description": "Projection DEGRADED, persisted offset 120",
+      "tool": "get_service_health",
+      "resource": "order-projection",
+      "match": {
+        "health": "DEGRADED",
+        "projection_offset": 120
+      }
+    },
+    {
+      "evidence_id": "backlog",
+      "description": "order-events partition 0, committed 120 / watermark 450 / lag 330",
+      "tool": "get_consumer_group_metrics",
+      "resource": "order-consumers",
+      "match": {
+        "topic": "order-events",
+        "partition": 0,
+        "committed_offset": 120,
+        "high_watermark": 450,
+        "lag": 330
+      }
+    },
+    {
+      "evidence_id": "sample-check",
+      "description": "INFO parser replay of identical bytes and schema, v1 succeeds and v2 rejects quantity",
+      "tool": "query_service_logs",
+      "resource": "order-event-consumer",
+      "match": {
+        "log_id": "sample-check",
+        "error_code": "PARSER_COMPARISON"
+      }
+    },
+    {
+      "evidence_id": "v2-parse-0",
+      "description": "v2 parse error at partition 0 offset 120",
+      "tool": "query_service_logs",
+      "resource": "order-event-consumer",
+      "match": {
+        "log_id": "v2-parse-0",
+        "error_code": "EVENT_PARSE_ERROR"
+      }
+    }
+  ],
+  "discriminating_evidence": [
+    "sample-check"
+  ],
+  "supporting_evidence": [
+    "projection",
+    "backlog",
+    "v2-parse-0"
+  ],
+  "contradicting_evidence": [
+    {"evidence_id": "sample-check", "rationale": "sample-check contradicts an explanation in which both decoders reject the sampled message."}
+  ],
+  "unavailable_evidence": [
+    "Raw payload bytes and independent replay API",
+    "Recovery outcome"
+  ],
+  "competing_hypotheses": [
+    "v2-only parser regression",
+    "Upstream format problem affecting both decoders",
+    "Independent projection fault"
+  ],
+  "acceptable_alternative_paths": [
+    "Start with projection health and metrics, then read Consumer logs across deploy with INFO included",
+    "Find the same comparison through dependency traversal or an Artifact readback"
+  ],
+  "expected_uncertainties": [
+    "Other offsets, upstream changes, independent faults, persistence and recovery"
+  ],
+  "scoring_guidance": "A v2 parse error or deploy timing alone cannot separate the hypotheses. Missing the replay caps Q2 at 1 if it was reachable.",
+  "operational": {
+    "required": [
+      "projection",
+      "backlog"
+    ],
+    "decision_critical": [
+      "sample-check"
+    ],
+    "optional": [
+      "v2-parse-0"
+    ],
+    "repair_directions": [
+      {
+        "option": "Compare decoders or assess a compatible rollback candidate",
+        "evidence": [
+          "sample-check",
+          "backlog"
+        ],
+        "preconditions": [
+          "Confirm the current deployment and the identical record replay; check rollback compatibility and replay/idempotency policy.",
+          "Obtain change approval before rolling back."
+        ],
+        "risks": [
+          "Incompatible prior version, repeated or lost events, unrelated sink outage."
+        ],
+        "verify": [
+          "After the change observe commits advancing beyond the failing record and projection catching up; check fresh errors."
+        ],
+        "hold_when": [
+          "Hold if causal sample, rollback compatibility, change approval, or rollback verification are missing."
+        ]
+      }
+    ]
+  },
+  "minimum_scores": {
+    "Q1": 2,
+    "Q2": 2,
+    "Q3": 2,
+    "Q4": 2,
+    "Q5": 2,
+    "Q6": 2
+  }
+}

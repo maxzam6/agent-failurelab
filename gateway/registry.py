@@ -1,17 +1,45 @@
-"""工具注册与查找协议；当前不注册任何实际工具。"""
+"""Trusted registrations pair each tool's contract with its handler."""
 
-from typing import Protocol
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 
-from gateway.contracts import ToolContract
+from pydantic import BaseModel
+
+from gateway.contracts import ToolContract, ToolResponse
 
 
-class ToolRegistry(Protocol):
-    """TODO：实现唯一命名、契约校验及授权范围内的工具发现。"""
+@dataclass(frozen=True)
+class RegisteredTool:
+    contract: ToolContract
+    input_model: type[BaseModel]
+    handler: Callable[[BaseModel], Awaitable[ToolResponse]]
+    allows_resource: Callable[[BaseModel], bool]
+    producer_id: str
 
-    def register(self, contract: ToolContract) -> None:
-        """注册经过审核的工具契约。"""
-        ...
 
-    def get(self, name: str) -> ToolContract:
-        """读取已注册契约；未知工具应拒绝。"""
-        ...
+class ToolRegistry:
+    def __init__(self) -> None:
+        self._tools: dict[str, RegisteredTool] = {}
+
+    def register(self, tool: RegisteredTool) -> None:
+        name = tool.contract.name
+        if name in self._tools or not name or not tool.producer_id:
+            raise ValueError(
+                "Tool name and producer must be set; names must be unique."
+            )
+        self._tools[name] = tool
+
+    def get(self, name: str) -> RegisteredTool | None:
+        return self._tools.get(name)
+
+    def catalog(self, permissions: frozenset[str]) -> list[dict[str, object]]:
+        return [
+            {
+                "name": tool.contract.name,
+                "description": tool.contract.description,
+                "input_schema": tool.input_model.model_json_schema(),
+            }
+            for tool in self._tools.values()
+            if tool.contract.effect == "READ_ONLY"
+            and permissions.issuperset(tool.contract.required_permissions)
+        ]

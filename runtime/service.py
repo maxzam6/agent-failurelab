@@ -6,24 +6,49 @@ actor_id 是应用认证后注入的可信身份，不能从模型输出或请�
 
 import asyncio
 import math
-from collections.abc import Callable
-from datetime import datetime, timedelta
+from collections.abc import Callable, Sequence
+from datetime import timedelta
 from typing import Literal, TypeVar
-from uuid import UUID, uuid4
+from uuid import UUID, uuid4, uuid5
 
 from sqlalchemy import func, select, text
 from sqlalchemy.exc import NoResultFound
 from sqlalchemy.orm import Session, sessionmaker
 
+from runtime.authority import (
+    AuthorityDecision,
+    OperationAuthority,
+    Principal,
+    untrusted_decision,
+)
+from runtime.clock import RuntimeClock
+from runtime.database import same_database
 from runtime.models import (
     ActionRow,
     ArtifactRow,
     DependencyRow,
     LedgerRow,
+    PermissionEventRow,
+    PermissionStateRow,
     PlanRow,
     ResultRow,
     RevisionRow,
     TaskRow,
+)
+from runtime.permission_models import Snapshot
+from runtime.preflight_review import RECAPTURE
+from runtime.read_receipt import (
+    RECEIPT_EVENT,
+    ReadReceiptResponse,
+    create_receipt,
+    source_digest,
+)
+from runtime.redaction import configured_secrets
+from runtime.repair_claims import (
+    CLAIM_ADJUDICATION_EVENT,
+    CLAIM_RECEIPT_PURPOSE,
+    ClaimAdjudication,
+    ClaimAuditEvent,
 )
 from runtime.repositories import (
     ActionNodeRepository,
@@ -48,6 +73,7 @@ from runtime.result_store import (
     LedgerRevisionConflict,
     LedgerUpdate,
     ReferenceError,
+    RepairSource,
     ResultBlock,
     WorkerCleanupTimeout,
     WriterLease,
@@ -65,6 +91,9 @@ class PostgresRuntime:
         lease_seconds: int = 30,
         producer_kind: Literal["AGENT", "TOOL", "RUNTIME", "EXTERNAL_SYSTEM"] = "AGENT",
         worker_cleanup_timeout_seconds: float = 5,
+        producer_id: str | None = None,
+        authority: OperationAuthority | None = None,
+        clock: RuntimeClock | None = None,
     ) -> None:
         if not actor_id or lease_seconds <= 0:
             raise ValueError("actor_id and positive lease_seconds required")
@@ -75,10 +104,27 @@ class PostgresRuntime:
             raise ValueError("worker cleanup timeout must be positive and finite")
         self._worker_cleanup_timeout = worker_cleanup_timeout_seconds
         self._workers: set[asyncio.Task[object]] = set()
+        if clock is not None and not same_database(sessions, clock.sessions):
+            raise ValueError("Runtime clock must use the same PostgreSQL database")
         self.sessions = sessions
+        self.clock = clock or RuntimeClock(sessions)
         self.actor_id = actor_id
         self.lease_seconds = lease_seconds
         self.producer_kind = producer_kind
+        self.producer_id = producer_id if producer_id is not None else actor_id
+        if not self.producer_id:
+            raise ValueError("producer_id must not be empty")
+        if authority is not None and authority.principal.actor_id != actor_id:
+            raise ValueError("Authority principal must match Runtime actor_id")
+        self._authority = authority
+
+    def assess_operation(self, proposal: object) -> AuthorityDecision:
+        """Return a policy decision using caller identity bound at Runtime construction."""
+        return (
+            self._authority.assess(proposal)
+            if self._authority
+            else untrusted_decision()
+        )
 
     async def _run(self, operation: Callable[[Session], T]) -> T:
         def transaction() -> T:
@@ -138,10 +184,6 @@ class PostgresRuntime:
         self._task(session, plan.task_id)
         return action
 
-    @staticmethod
-    def _now(session: Session) -> datetime:
-        return session.scalars(select(func.clock_timestamp())).one()
-
     def _writer(self, session: Session, lease: WriterLease) -> ActionRow:
         action = self._action(session, lease.action_node_id)
         if (
@@ -149,7 +191,7 @@ class PostgresRuntime:
             or action.writer_token != lease.writer_token
             or action.lease_generation != lease.lease_generation
             or action.lease_expires_at is None
-            or action.lease_expires_at <= self._now(session)
+            or action.lease_expires_at <= self.clock.utc_now()
         ):
             raise ActionWriterConflict("expired or superseded writer")
         return action
@@ -173,7 +215,7 @@ class PostgresRuntime:
         action.active_execution_id = execution_id
         action.writer_token = uuid4()
         action.lease_generation += 1
-        action.lease_expires_at = self._now(session) + timedelta(
+        action.lease_expires_at = self.clock.utc_now() + timedelta(
             seconds=self.lease_seconds
         )
         session.flush()
@@ -215,12 +257,18 @@ class PostgresRuntime:
             ledger_revisions=[LedgerRevision.model_validate(r) for r in revisions],
         )
 
+    async def get_task_objective(self, *, task_id: UUID) -> str:
+        return await self._run(lambda session: self._task(session, task_id).objective)
+
     async def create_task(self, *, objective: str) -> UUID:
         def work(session: Session) -> UUID:
             task_id = uuid4()
             session.add(
                 TaskRow(
-                    task_id=task_id, objective=objective, requested_by=self.actor_id
+                    task_id=task_id,
+                    objective=objective,
+                    requested_by=self.actor_id,
+                    created_at=self.clock.utc_now(),
                 )
             )
             return task_id
@@ -245,6 +293,7 @@ class PostgresRuntime:
                     task_id=task_id,
                     version_no=version + 1,
                     status="DRAFT",
+                    created_at=self.clock.utc_now(),
                 )
             )
             return plan_id
@@ -260,7 +309,11 @@ class PostgresRuntime:
             row = ActionRow(**action.model_dump())
             session.add(row)
             session.flush()
-            session.add(LedgerRow(action_node_id=row.action_node_id))
+            session.add(
+                LedgerRow(
+                    action_node_id=row.action_node_id, updated_at=self.clock.utc_now()
+                )
+            )
             session.flush()
             return self._context(session, row)
 
@@ -393,12 +446,13 @@ class PostgresRuntime:
                     execution_id=execution_id,
                     action_node_id=action_node_id,
                     execution_no=number + 1,
+                    started_at=self.clock.utc_now(),
                 )
             )
             session.flush()
             action.current_status_snapshot = "RUNNING"
             action.latest_execution_id = execution_id
-            action.snapshot_updated_at = self._now(session)
+            action.snapshot_updated_at = self.clock.utc_now()
             action.status_summary = ""
             return self._grant(session, action, execution_id)
 
@@ -418,7 +472,7 @@ class PostgresRuntime:
                 raise InvalidTransition("cannot resume closed execution")
             if (
                 action.lease_expires_at is not None
-                and action.lease_expires_at > self._now(session)
+                and action.lease_expires_at > self.clock.utc_now()
             ):
                 raise ActionWriterConflict("writer still owns lease")
             return self._grant(session, action, execution_id)
@@ -428,7 +482,7 @@ class PostgresRuntime:
     async def renew_lease(self, *, lease: WriterLease) -> WriterLease:
         def work(session: Session) -> WriterLease:
             action = self._writer(session, lease)
-            action.lease_expires_at = self._now(session) + timedelta(
+            action.lease_expires_at = self.clock.utc_now() + timedelta(
                 seconds=self.lease_seconds
             )
             session.flush()
@@ -493,7 +547,7 @@ class PostgresRuntime:
                 ],
                 "order": [str(item.item_id) for item in update.items],
             }
-            now = self._now(session)
+            now = self.clock.utc_now()
             revision = RevisionRow(
                 action_node_id=action.action_node_id,
                 revision=ledger.revision + 1,
@@ -525,7 +579,7 @@ class PostgresRuntime:
             action = self._writer(session, lease)
             if (
                 artifact.execution_id != lease.execution_id
-                or artifact.producer_id != self.actor_id
+                or artifact.producer_id != self.producer_id
                 or artifact.producer_kind != self.producer_kind
             ):
                 raise ReferenceError("artifact execution/producer mismatch")
@@ -538,7 +592,7 @@ class PostgresRuntime:
             values = artifact.model_dump()
             values["references"] = [str(ref) for ref in artifact.references]
             # created_at 是入库时间；来源事件时间应在 content 中保留。
-            values["created_at"] = self._now(session)
+            values["created_at"] = self.clock.utc_now()
             row = ArtifactRow(**values)
             session.add(row)
             session.flush()
@@ -561,7 +615,7 @@ class PostgresRuntime:
             result.observed_effects = completion.observed_effects
             result.status_summary = completion.status_summary
             # Database wall time can move backwards during a run.
-            result.completed_at = max(result.started_at, self._now(session))
+            result.completed_at = max(result.started_at, self.clock.utc_now())
             session.flush()
             self._writer(session, lease)
             action.latest_execution_id = result.execution_id
@@ -569,7 +623,7 @@ class PostgresRuntime:
                 "PAUSED" if result.end_reason == "YIELDED" else result.execution_status
             )
             action.status_summary = result.status_summary
-            action.snapshot_updated_at = self._now(session)
+            action.snapshot_updated_at = self.clock.utc_now()
             action.active_execution_id = None
             action.writer_token = None
             action.lease_expires_at = None
@@ -606,7 +660,7 @@ class PostgresRuntime:
                 else "READY"
             )
             action.status_summary = latest.status_summary if latest else None
-            action.snapshot_updated_at = self._now(session)
+            action.snapshot_updated_at = self.clock.utc_now()
             session.flush()
             return ActionNode.model_validate(action)
 
@@ -643,6 +697,39 @@ class PostgresRuntime:
 
         return await self._run(work)
 
+    async def review_plan(self, *, task_id: UUID, plan_version_id: UUID) -> dict:
+        def work(session: Session) -> dict:
+            self._task(session, task_id)
+            scoped = select(PlanRow.plan_version_id).where(
+                PlanRow.task_id == task_id, PlanRow.plan_version_id == plan_version_id
+            )
+            nodes = session.scalars(
+                select(ActionRow)
+                .where(ActionRow.plan_version_id.in_(scoped))
+                .order_by(ActionRow.action_node_id)
+            )
+            edges = session.scalars(
+                select(DependencyRow)
+                .where(DependencyRow.plan_version_id.in_(scoped))
+                .order_by(DependencyRow.action_node_id, DependencyRow.depends_on_id)
+            )
+            return {
+                "nodes": [
+                    {
+                        "id": str(n.action_node_id),
+                        "goal": n.goal[:180],
+                        "status": n.current_status_snapshot,
+                        "result": (n.status_summary or "")[:200],
+                    }
+                    for n in nodes
+                ],
+                "dependencies": [
+                    [str(e.action_node_id), str(e.depends_on_id)] for e in edges
+                ],
+            }
+
+        return await self._run(work)
+
     async def read_ledger(
         self, *, task_id: UUID, plan_version_id: UUID, action_node_id: UUID
     ) -> ActionLedger:
@@ -655,6 +742,255 @@ class PostgresRuntime:
             except NoResultFound:
                 raise LedgerMissingError("ledger_missing") from None
             return ActionLedger.model_validate(row)
+
+        return await self._run(work)
+
+    async def read_repair_source(
+        self, *, task_id: UUID, action_node_id: UUID, execution_id: UUID
+    ) -> RepairSource:
+        def work(session: Session) -> RepairSource:
+            session.execute(
+                text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            )
+            return self._repair_source(session, task_id, action_node_id, execution_id)
+
+        return await self._run(work)
+
+    @staticmethod
+    def _invalid_artifact_ids(
+        session: Session,
+        task_id: UUID,
+        action_node_id: UUID,
+        artifacts: Sequence[ArtifactRow],
+    ) -> set[UUID]:
+        invalid = {
+            ref
+            for ref in session.scalars(
+                select(ArtifactRow.supersedes_artifact_id)
+                .join(ResultRow)
+                .where(
+                    ResultRow.action_node_id == action_node_id,
+                    ArtifactRow.supersedes_artifact_id.in_(
+                        [artifact.artifact_id for artifact in artifacts]
+                    ),
+                )
+            )
+            if ref is not None
+        }
+        captures = {
+            artifact.artifact_id: ref
+            for artifact in artifacts
+            if isinstance(artifact.content, dict)
+            and isinstance(capture := artifact.content.get("preflight_capture"), dict)
+            and isinstance(ref := capture.get("capture_ref"), str)
+        }
+        if captures:
+            capture_ref = PermissionEventRow.data["capture_ref"].astext
+            invalidated = set(
+                session.scalars(
+                    select(capture_ref).where(
+                        PermissionEventRow.task_id == task_id,
+                        PermissionEventRow.kind == "PREFLIGHT_EVENT_REVIEW",
+                        PermissionEventRow.data["review"]["reason"].astext == RECAPTURE,
+                        capture_ref.in_(set(captures.values())),
+                    )
+                )
+            )
+            invalid.update(
+                ref for ref, capture in captures.items() if capture in invalidated
+            )
+        permission = session.get(PermissionStateRow, task_id)
+        if permission is not None and (record := permission.state.get("snapshot")):
+            snapshot = Snapshot.model_validate(record)
+            invalid.update(snapshot.revoked_evidence)
+            if snapshot.capture_artifact_id and permission.state.get(
+                "invalidated_snapshot_id"
+            ) == str(snapshot.snapshot_id):
+                invalid.add(snapshot.capture_artifact_id)
+        return invalid
+
+    def _repair_source(
+        self, session: Session, task_id: UUID, action_node_id: UUID, execution_id: UUID
+    ) -> RepairSource:
+        action = self._action(session, action_node_id, task_id, lock=False)
+        ledger = LedgerRepository(session).get(action_node_id)
+        executions = ResultRepository(session).for_action(action_node_id, execution_id)
+        artifacts = ArtifactRepository(session).for_action(action_node_id, execution_id)
+        invalid = self._invalid_artifact_ids(
+            session, task_id, action_node_id, artifacts
+        )
+        audit = session.scalars(
+            select(PermissionEventRow)
+            .where(
+                PermissionEventRow.task_id == task_id,
+                PermissionEventRow.data["repair_execution_id"].astext
+                == str(execution_id),
+                PermissionEventRow.data["action_node_id"].astext == str(action_node_id),
+                PermissionEventRow.kind.in_((RECEIPT_EVENT, CLAIM_ADJUDICATION_EVENT)),
+            )
+            .order_by(PermissionEventRow.sequence)
+        ).all()
+        return RepairSource(
+            action=ActionNode.model_validate(action),
+            ledger=ActionLedger.model_validate(ledger),
+            execution=ResultBlock.model_validate(executions[0]) if executions else None,
+            artifacts=[Artifact.model_validate(artifact) for artifact in artifacts],
+            invalid_artifact_ids=invalid,
+            claim_receipts=[
+                ClaimAuditEvent.model_validate(row, from_attributes=True)
+                for row in audit
+                if row.kind == RECEIPT_EVENT
+            ],
+            claim_adjudications=[
+                ClaimAuditEvent.model_validate(row, from_attributes=True)
+                for row in audit
+                if row.kind == CLAIM_ADJUDICATION_EVENT
+            ],
+        )
+
+    @staticmethod
+    def _append_claim_event(
+        session, task_id, action_node_id, execution_id, kind, event_id, at, data
+    ):
+        # Caller holds the Task lock used by PermissionRuntime's event sequence.
+        sequence = (
+            session.scalar(
+                select(func.max(PermissionEventRow.sequence)).where(
+                    PermissionEventRow.task_id == task_id
+                )
+            )
+            or 0
+        )
+        session.add(
+            PermissionEventRow(
+                event_id=event_id,
+                task_id=task_id,
+                kind=kind,
+                sequence=sequence + 1,
+                occurred_at=at,
+                data={
+                    "repair_execution_id": str(execution_id),
+                    "action_node_id": str(action_node_id),
+                    **data,
+                },
+            )
+        )
+        permission_state = session.get(PermissionStateRow, task_id)
+        if permission_state is not None:
+            permission_state.state = {
+                **permission_state.state,
+                "sequence": sequence + 1,
+            }
+
+    async def read_claim_evidence(
+        self,
+        *,
+        task_id: UUID,
+        action_node_id: UUID,
+        execution_id: UUID,
+        artifact_id: UUID,
+        principal: Principal,
+        tool_call_id: str,
+    ) -> ReadReceiptResponse:
+        """Authenticated application read scoped to a current Investigation execution."""
+        if (
+            principal.actor_id != self.actor_id
+            or principal.role != "INVESTIGATION_AGENT"
+        ):
+            raise PermissionError("Investigation principal required")
+
+        def work(session: Session) -> ReadReceiptResponse:
+            self._task(session, task_id, lock=True)
+            action = self._action(session, action_node_id, task_id, lock=False)
+            if action.latest_execution_id != execution_id or action.action_type not in {
+                "DIAGNOSE",
+                "INVESTIGATE",
+            }:
+                raise ReferenceError("Investigation execution unavailable")
+            rows = ArtifactRepository(session).for_action(
+                action_node_id, execution_id, artifact_ids=(artifact_id,)
+            )
+            if not rows or rows[0].artifact_type not in {"OBSERVATION", "EVIDENCE"}:
+                raise ReferenceError("Investigation evidence unavailable")
+            row = rows[0]
+            receipt_id = uuid4()
+            now = self.clock.utc_now()
+            receipt, response = create_receipt(
+                receipt_id=receipt_id,
+                task_id=task_id,
+                request_id=action_node_id,
+                challenge_id=execution_id,
+                principal=principal,
+                artifact_id=artifact_id,
+                tool_call_id=tool_call_id,
+                created_at=now,
+                source=row.source,
+                content=row.content,
+                kind="TEXT_EXCERPT",
+                secrets=configured_secrets(),
+            )
+            self._append_claim_event(
+                session,
+                task_id,
+                action_node_id,
+                execution_id,
+                RECEIPT_EVENT,
+                receipt_id,
+                now,
+                {
+                    "purpose": CLAIM_RECEIPT_PURPOSE,
+                    "actor": principal.model_dump(mode="json"),
+                    "receipt": receipt.model_dump(mode="json"),
+                },
+            )
+            return response
+
+        return await self._run(work)
+
+    async def _record_claim_adjudication(
+        self,
+        *,
+        task_id: UUID,
+        action_node_id: UUID,
+        adjudication: ClaimAdjudication,
+        expected_source: RepairSource,
+    ) -> UUID:
+        execution_id = adjudication.investigation_execution_id
+        data = adjudication.model_dump(mode="json")
+        event_id = uuid5(execution_id, source_digest(data))
+
+        def work(session: Session) -> UUID:
+            self._task(session, task_id, lock=True)
+            action = self._action(session, action_node_id, task_id, lock=True)
+            ledger = LedgerRepository(session).get(action_node_id)
+            if (
+                action.latest_execution_id != execution_id
+                or ledger.revision != adjudication.ledger_revision
+            ):
+                raise LedgerRevisionConflict(
+                    "Investigation changed before adjudication publication"
+                )
+            current = self._repair_source(
+                session, task_id, action_node_id, execution_id
+            )
+            if current.model_copy(
+                update={"claim_adjudications": []}
+            ) != expected_source.model_copy(update={"claim_adjudications": []}):
+                raise LedgerRevisionConflict(
+                    "Claim evidence changed before adjudication publication"
+                )
+            if session.get(PermissionEventRow, event_id) is None:
+                self._append_claim_event(
+                    session,
+                    task_id,
+                    action_node_id,
+                    execution_id,
+                    CLAIM_ADJUDICATION_EVENT,
+                    event_id,
+                    self.clock.utc_now(),
+                    {"adjudication": data},
+                )
+            return event_id
 
         return await self._run(work)
 
@@ -687,14 +1023,22 @@ class PostgresRuntime:
         action_node_id: UUID,
         execution_id: UUID | None = None,
         artifact_ids: tuple[UUID, ...] | None = None,
+        valid_only: bool = False,
     ) -> list[Artifact]:
         def work(session: Session) -> list[Artifact]:
             self._action(session, action_node_id, task_id, lock=False)
+            artifacts = ArtifactRepository(session).for_action(
+                action_node_id, execution_id, artifact_ids=artifact_ids
+            )
+            invalid = (
+                self._invalid_artifact_ids(session, task_id, action_node_id, artifacts)
+                if valid_only and artifacts
+                else set()
+            )
             return [
                 Artifact.model_validate(row)
-                for row in ArtifactRepository(session).for_action(
-                    action_node_id, execution_id, artifact_ids=artifact_ids
-                )
+                for row in artifacts
+                if row.artifact_id not in invalid
             ]
 
         return await self._run(work)

@@ -1,0 +1,20 @@
+{
+  "name": "consumer-regression",
+  "version": "2",
+  "description": "Investigate stalled exchange event processing after a deployment.",
+  "goal": "Explain what the evidence supports about stalled consumption and recommend a safe next step.",
+  "inputs": ["Affected consumer service and consumer group", "Latest Ledger", "Core evidence progress"],
+  "method": [
+    "Start with the affected consumer and deployment window. Deployment history plus matching parser errors are core evidence for a correlation diagnosis. Use the deployment timestamp to anchor a focused log window.",
+    "Use the existing scoped consumer metrics snapshot for lag and progress claims. Re-read only to resolve a material gap or check for a new change. Compare timestamps using the supplied durations and do not infer a trend from one snapshot.",
+    "Check Projection, Broker, or a broader window only for contradictory evidence or when the result could change the recovery recommendation.",
+    "Track blocking questions as CORE and optional alternatives or future checks as FOLLOW_UP. Update the original item when evidence answers or narrows a question.",
+    "If a hypothesis weakens, record why and investigate the next plausible source only when doing so could change the current decision."
+  ],
+  "tools": ["list_active_alerts", "get_service_health", "query_service_logs", "get_deployment_history", "get_consumer_group_metrics", "get_service_dependencies"],
+  "outputs": ["Evidence-linked observations and leading hypothesis", "Recovery recommendation, alternatives and pending verification"],
+  "completion": [
+    "CORRELATION_READY means a matching deployment and parser-error observation can support a read-only diagnosis. Decide whether further evidence would materially change it.",
+    "Use unresolved_item_ids for remaining Ledger gaps, including FOLLOW_UP items. Start recovery advice with read-only verification; rollback is conditional and requires an authorized decision. Keep root cause and recovery unverified."
+  ]
+}

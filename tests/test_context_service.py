@@ -166,6 +166,7 @@ def test_state_only_references_and_bounded_reducers(scope: ContextScope) -> None
         "artifact_refs",
         "messages",
         "current_focus",
+        "context_index",
     }
     ids = tuple(uuid4() for _ in range(60))
     assert replace_refs((uuid4(),), ids) == ids[:50]

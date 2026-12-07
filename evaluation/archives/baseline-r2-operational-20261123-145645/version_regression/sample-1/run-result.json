@@ -1,0 +1,195 @@
+{
+  "case": "version_regression",
+  "run": 1,
+  "db": "af_eval_b748045eb76a4949b8b7cb247712635b",
+  "execution_id": "c9b7bd9b-6286-49ea-b30c-f1dbc8d49ae5",
+  "outcome": "COMPLETE",
+  "execution_status": "SUCCEEDED",
+  "end_reason": "COMPLETED",
+  "turns": 15,
+  "tool_calls": 8,
+  "context_needs": 0,
+  "seconds": 35.49,
+  "task_id": "c9e6447c-06af-4225-9455-064a354b5d0c",
+  "action_node_id": "9c9cd5b4-405c-409e-876d-47c1967b614d",
+  "run_id": "cf772946-af95-4741-9a3c-d259ee79379c",
+  "status_summary": "Read-only diagnosis completed.",
+  "output_refs": [
+    "fe42d6b2-7274-5638-8f13-d199c1752cf5"
+  ],
+  "artifact_ids": [
+    "035497cf-8a09-44ae-b424-f93f6c344ddb",
+    "2353a53c-4311-4366-a6a3-26fd66d30233",
+    "2695672b-7431-4080-8ba9-aa37d31957ac",
+    "2e581569-b827-4001-84a5-965871f8fa76",
+    "30686864-e47b-44fb-8d03-09763291a035",
+    "3d071cef-cff5-4ee2-a0e0-4f4792dbbfa7",
+    "47e3437b-bb6d-45bd-8f83-5cb833d19913",
+    "61d56c04-78d7-432e-b9ce-cd7e6f3c2a9a",
+    "6b2ba310-74b7-43db-af65-7d5c6a43b515",
+    "7a7c97b5-e0f8-4f5a-87ba-42a12f0c19d2",
+    "9a2460d0-03bc-47a8-9253-18f4fcb8f31b",
+    "d23e6b1a-8186-4331-aadf-2bd78c6179f3",
+    "d72cab3b-f3f1-4632-8b33-6cb4509f79c6",
+    "ece4d6c6-0d88-4437-88c7-b67f5933b3fc",
+    "f3d52efa-9ed8-48ec-8c0f-fc966d614e0b",
+    "fadb7a69-8b88-46b9-b3e5-4eea1036474c",
+    "fe42d6b2-7274-5638-8f13-d199c1752cf5"
+  ],
+  "repeat_same_tool_resource": 1,
+  "tool_resource_counts": {
+    "get_service_health:order-projection": 1,
+    "get_consumer_group_metrics:order-consumers": 1,
+    "get_deployment_history:order-projection": 1,
+    "get_service_health:order-event-consumer": 1,
+    "query_service_logs:order-event-consumer": 2,
+    "get_deployment_history:order-event-consumer": 1,
+    "query_service_logs:order-api": 1
+  },
+  "evidence_events": [
+    "EVENT_PARSE_ERROR",
+    "PARSER_COMPARISON"
+  ],
+  "sandbox_equal": true,
+  "valid_refs": true,
+  "ledger": {
+    "action_node_id": "9c9cd5b4-405c-409e-876d-47c1967b614d",
+    "revision": 5,
+    "items": [
+      {
+        "item_id": "053a86ae-6871-4881-a5cf-cff795ab5af3",
+        "question": "What is the symptom, impact and scope of the order projection lag alert?",
+        "status": "PARTIAL",
+        "finding": "Symptom/impact (as of 2026-11-23T06:58:07Z): order-projection DEGRADED, projection_offset=120, deployment_id=null (2e581569); order-event-consumer DEGRADED on consumer-v2 (6b2ba310). Consumer group order-consumers, order-events partition 0: committed_offset=120, high_watermark=450, lag=330, offset last updated 06:46:27Z (700s before watermark update) (61d56c04). Scope limited to partition 0 / single group; lag has stalled because the consumer cannot advance past offset 120 due to parse errors (7a7c97b5).",
+        "artifact_refs": [
+          "2e581569-b827-4001-84a5-965871f8fa76",
+          "6b2ba310-74b7-43db-af65-7d5c6a43b515",
+          "61d56c04-78d7-432e-b9ce-cd7e6f3c2a9a",
+          "f3d52efa-9ed8-48ec-8c0f-fc966d614e0b",
+          "47e3437b-bb6d-45bd-8f83-5cb833d19913"
+        ],
+        "priority": "CORE"
+      },
+      {
+        "item_id": "6149e51f-d960-4f4b-99aa-3a89dd7e95e5",
+        "question": "Is the EVENT_PARSE_ERROR caused by consumer-v2 parser regression or a malformed/unsupported upstream event at offset 120?",
+        "status": "RESOLVED",
+        "finding": "Evidence supports consumer-v2 parser regression as leading cause of the offset-120 parse failure. Logs (artifact 7a7c97b5): repeated EVENT_PARSE_ERROR at partition 0 offset 120 starting 06:46:27Z (right after consumer-v2 deploy 06:46:07Z); a read-only isolated replay record (06:48:07Z) reports identical bytes/schema parsed OK under decoder v1 but rejected by v2 for 'required legacy quantity field'. order-api log query over 06:36–06:49Z returned no rows (artifact 2695672b), so no positive evidence of upstream format change. Caveat: PARSER_COMPARISON is a log record, not an independent decoder run observed here; upstream-origin malformation not fully excluded. Whether offset-120 is a one-off poison message vs. stream-wide format shift remains open.",
+        "artifact_refs": [
+          "7a7c97b5-e0f8-4f5a-87ba-42a12f0c19d2",
+          "2695672b-7431-4080-8ba9-aa37d31957ac",
+          "47e3437b-bb6d-45bd-8f83-5cb833d19913"
+        ],
+        "priority": "CORE"
+      }
+    ],
+    "updated_at": "2026-11-23T06:58:45.423230Z"
+  },
+  "outputs": [
+    {
+      "artifact_id": "fe42d6b2-7274-5638-8f13-d199c1752cf5",
+      "execution_id": "c9b7bd9b-6286-49ea-b30c-f1dbc8d49ae5",
+      "artifact_type": "CONCLUSION",
+      "source": "agent",
+      "producer_id": "investigation-evaluation",
+      "producer_kind": "AGENT",
+      "created_at": "2026-11-23T06:58:45.456905Z",
+      "content": {
+        "scope": "READ_ONLY_DIAGNOSIS",
+        "diagnosis": "Symptom/impact (as of 2026-11-23T06:58:07Z): order-projection health=DEGRADED, projection_offset=120, deployment_id=null; order-event-consumer health=DEGRADED on deployment consumer-v2 (deployed 06:46:07Z). Consumer group order-consumers, topic order-events partition 0: committed_offset=120, high_watermark=450, lag=330; committed offset last updated 06:46:27Z (700s before watermark update). Scope: single consumer group, single partition (partition 0) — no evidence of a wider topic-wide outage.\n\nObservations: order-event-consumer logs show repeated EVENT_PARSE_ERROR at partition 0 offset 120 ('event format could not be parsed') starting 06:46:27Z, i.e. immediately after consumer-v2 deployment; consumer commits are stuck at offset 120 while the watermark continues advancing. order-api produced no log rows in the 06:36–06:49Z window (artifact 2695672b, empty) — so no positive evidence of an upstream format change in that window. A read-only isolated replay record (06:48:07Z, artifact 7a7c97b5) reports that the same captured bytes for offset 120 parsed successfully under decoder v1 but were rejected by v2 for the 'required legacy quantity field'\n\nLeading hypothesis: consumer-v2 parser regression — the v2 decoder rejects the legacy quantity field on the event at offset 120, causing the consumer to fail and stall the commit offset, which then propagates as order-projection lag (offset 120). This is supported by: (a) timing correlation with the consumer-v2 deployment, (b) v1 vs v2 differential on identical bytes, and (c) the absence (not proof) of upstream producer change. Uncertainty: the PARSER_COMPARISON entry is itself a log record, not an independent decoder run observed by this investigation; timing correlation alone does not prove causation. An alternate explanation — a genuinely malformed/unsupported event at offset 120 produced upstream — is not fully excluded, though order-api showed no errors in the comparison window. The exact trigger (why quantity field is now 'required' only in v2) and whether the offset-120 event is a one-off poison message or representative of a stream-wide format shift are unresolved.\n\nReadiness: repair is NOT_READY for execution in this run (read-only; no rollback/recovery verified). Diagnosis is a supported limited one: consumer-v2 parse regression at offset 120 is the leading cause of the projection lag.",
+        "ledger_revision": 5,
+        "repair_readiness": {
+          "checks": [
+            "FINDING_LINK_MISSING",
+            "OBSERVATION_NOT_LINKED_IN_FINDING_AND_REPORT",
+            "PRECONDITIONS_NOT_EVIDENCED",
+            "UNRESOLVED_SAFETY_RISKS"
+          ],
+          "proposal": {
+            "risk": "MODERATE",
+            "target": "order-event-consumer consumer-v2 parser / order-events partition 0 offset 120",
+            "next_step": "Hand off to the order-consumer owner: development/ops should confirm the consumer-v2 parser regression (v2 rejects the legacy quantity field that v1 accepted) by reviewing the v2 decoder diff, then decide between a targeted code fix to restore backward-compatible parsing or a rollback of consumer-v2. Also assess whether offset 120 is a single poison message (skip/DLQ after review) versus a stream-wide format issue. No changes are made in this run.",
+            "readiness": "NOT_READY",
+            "action_type": "diagnose",
+            "finding_refs": [],
+            "evidence_refs": [],
+            "preconditions": [
+              {
+                "check": "Parse failure localized to offset 120, correlated with consumer-v2 deploy",
+                "state": "MET",
+                "evidence_refs": [
+                  "7a7c97b5-e0f8-4f5a-87ba-42a12f0c19d2",
+                  "47e3437b-bb6d-45bd-8f83-5cb833d19913"
+                ]
+              },
+              {
+                "check": "Evidence that v1 accepts the same event bytes (differential)",
+                "state": "MET",
+                "evidence_refs": [
+                  "7a7c97b5-e0f8-4f5a-87ba-42a12f0c19d2"
+                ]
+              },
+              {
+                "check": "No upstream producer format change implicated in window",
+                "state": "MET",
+                "evidence_refs": [
+                  "2695672b-7431-4080-8ba9-aa37d31957ac"
+                ]
+              },
+              {
+                "check": "Confirmed root-cause code diff for consumer-v2 parser (developer review)",
+                "state": "MISSING",
+                "evidence_refs": []
+              },
+              {
+                "check": "Decision on one-off poison message vs stream-wide format shift",
+                "state": "MISSING",
+                "evidence_refs": []
+              }
+            ],
+            "expected_effects": [
+              "Restoring backward-compatible parsing or rolling back consumer-v2 should allow commits past offset 120 and reduce lag toward the high watermark"
+            ],
+            "unresolved_risks": [
+              "Root cause at code level not independently verified",
+              "Possible stream-wide format shift means fixing offset 120 alone may not clear lag"
+            ],
+            "approval_required": true,
+            "verification_plan": [
+              "After fix/rollback, confirm consumer group order-consumers partition 0 committed_offset advances beyond 120",
+              "Confirm projection_offset/order-projection health returns to OK and lag decreases toward 0",
+              "Verify no new EVENT_PARSE_ERROR entries at offset 120+ in order-event-consumer logs"
+            ]
+          },
+          "readiness": "NOT_READY",
+          "finding_refs": [],
+          "execution_state": "NOT_APPLICABLE",
+          "recovery_status": "NOT_APPLICABLE",
+          "declared_readiness": "NOT_READY"
+        },
+        "unresolved_items": [
+          "Whether offset 120 is a one-off poison message or representative of a stream-wide legacy-format shift affecting future offsets",
+          "Exact root cause of why consumer-v2 requires the 'quantity' field that v1 treated as optional",
+          "Operational remediation path (consumer-v2 fix/rollback or offset-120 handling) — not executed/verified in this read-only run",
+          "What is the symptom, impact and scope of the order projection lag alert?"
+        ],
+        "evidence_assessment": "LIMITED_DIAGNOSIS",
+        "causal_root_cause_verified": false,
+        "unresolved_ledger_item_refs": [
+          "053a86ae-6871-4881-a5cf-cff795ab5af3"
+        ],
+        "rollback_or_recovery_verified": false
+      },
+      "references": [
+        "2695672b-7431-4080-8ba9-aa37d31957ac",
+        "2e581569-b827-4001-84a5-965871f8fa76",
+        "47e3437b-bb6d-45bd-8f83-5cb833d19913",
+        "61d56c04-78d7-432e-b9ce-cd7e6f3c2a9a",
+        "6b2ba310-74b7-43db-af65-7d5c6a43b515",
+        "7a7c97b5-e0f8-4f5a-87ba-42a12f0c19d2",
+        "f3d52efa-9ed8-48ec-8c0f-fc966d614e0b"
+      ],
+      "supersedes_artifact_id": null
+    }
+  ]
+}

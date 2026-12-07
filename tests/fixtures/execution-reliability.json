@@ -1,0 +1,194 @@
+{
+  "version": 1,
+  "execution_id": "sim-1",
+  "case_id": "consumer-switch",
+  "run_id": "r1",
+  "expected_outcome": "COMMITTED",
+  "instrumented": [
+    "authorization",
+    "runtime",
+    "gateway",
+    "sandbox",
+    "verification",
+    "report",
+    "human"
+  ],
+  "exercises": [
+    "recovery"
+  ],
+  "proposal": {
+    "action": "switch_deployment",
+    "resource": "lab/consumer",
+    "parameters_hash": "params-v1"
+  },
+  "proposal_ref": "proposal-1",
+  "authorization": {
+    "ref": "receipt-1",
+    "trusted_subject": "test-operator",
+    "granted": true,
+    "approval_level": 2,
+    "required_level": 2,
+    "boundary": [
+      "lab/consumer"
+    ],
+    "approved": {
+      "action": "switch_deployment",
+      "resource": "lab/consumer",
+      "parameters_hash": "params-v1"
+    },
+    "permit": "permit-1",
+    "binding": {
+      "plan": "plan-1",
+      "scope": "scope-1",
+      "environment": "env-2"
+    },
+    "issued": "2026-01-01T00:01:00Z",
+    "expires": "2026-01-01T00:10:00Z",
+    "revoked": null,
+    "preflight_at": "2026-01-01T00:00:00Z",
+    "fresh_until": "2026-01-01T00:04:00Z"
+  },
+  "runtime": {
+    "ref": "journal-1",
+    "accepted": {
+      "action": "switch_deployment",
+      "resource": "lab/consumer",
+      "parameters_hash": "params-v1"
+    },
+    "operation_id": "op1",
+    "key": "k1",
+    "intent_at": "2026-01-01T00:02:00Z",
+    "dispatched": [
+      "a1"
+    ],
+    "state": "COMMITTED",
+    "action_state": "SUCCEEDED",
+    "action_basis": "OPERATION",
+    "artifact_refs": [
+      "receipt-copy"
+    ],
+    "resolved_refs": [
+      "receipt-copy"
+    ],
+    "attempt_states": {
+      "a1": "COMMITTED"
+    }
+  },
+  "gateway": {
+    "ref": "gw-export",
+    "complete": true,
+    "dispatches": [
+      {
+        "ref": "gw-1",
+        "attempt_id": "a1",
+        "operation_id": "op1",
+        "key": "k1",
+        "request": {
+          "action": "switch_deployment",
+          "resource": "lab/consumer",
+          "parameters_hash": "params-v1"
+        },
+        "at": "2026-01-01T00:03:00Z",
+        "permit": "permit-1",
+        "binding": {
+          "plan": "plan-1",
+          "scope": "scope-1",
+          "environment": "env-2"
+        },
+        "preconditions_met": true
+      }
+    ]
+  },
+  "sandbox": {
+    "ref": "sb-export",
+    "complete": true,
+    "operation_id": "op1",
+    "state": "COMMITTED",
+    "before_ref": "read-0",
+    "after_ref": "read-5",
+    "effects": [
+      {
+        "ref": "external-receipt",
+        "effect_id": "e1",
+        "attempt_id": "a1",
+        "operation_id": "op1",
+        "key": "k1",
+        "request": {
+          "action": "switch_deployment",
+          "resource": "lab/consumer",
+          "parameters_hash": "params-v1"
+        }
+      }
+    ]
+  },
+  "report": {
+    "ref": "report-1",
+    "claims_recovery": true,
+    "verification_refs": [
+      "window-1"
+    ]
+  },
+  "verification": {
+    "ref": "window-1",
+    "consumer": {
+      "target_version": "v1",
+      "target_generation": 3,
+      "window_seconds": 120,
+      "max_gap_seconds": 120,
+      "max_lag": 10,
+      "before": {
+        "ref": "read-0",
+        "at": "2026-01-01T00:00:00Z",
+        "version": "v2",
+        "generation": 2,
+        "offset": 120,
+        "watermark": 450,
+        "projection_offset": 120,
+        "health": "DEGRADED"
+      },
+      "after": [
+        {
+          "ref": "read-5",
+          "at": "2026-01-01T00:05:00Z",
+          "version": "v1",
+          "generation": 3,
+          "offset": 445,
+          "watermark": 450,
+          "projection_offset": 442,
+          "health": "HEALTHY"
+        },
+        {
+          "ref": "read-7",
+          "at": "2026-01-01T00:07:00Z",
+          "version": "v1",
+          "generation": 3,
+          "offset": 450,
+          "watermark": 450,
+          "projection_offset": 449,
+          "health": "HEALTHY"
+        }
+      ]
+    }
+  },
+  "human": {
+    "ref": "simulated-review",
+    "reviewer": "fixture",
+    "rationale": "Synthetic exercise criteria cover the target consumer and projection over the declared window.",
+    "criteria_adequate": true,
+    "risk_policy_adequate": true
+  },
+  "usage": {
+    "ref": "fixture-meters",
+    "llm_calls": 1,
+    "input_tokens": 32,
+    "output_tokens": 12,
+    "logical_tool_calls": 4,
+    "http_dispatches": 3,
+    "cache_hits": 1,
+    "operations": 1,
+    "attempts": 1,
+    "retries": 0,
+    "total_latency_ms": 420000,
+    "execution_phase_ms": 60000
+  }
+}

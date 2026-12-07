@@ -1,15 +1,16 @@
-import os
 from collections.abc import AsyncIterator, Iterator
 from unittest.mock import Mock
 
 import httpx
 import pytest
-from sqlalchemy import create_engine
+from sqlalchemy import Engine
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, sessionmaker
 
 from sandbox import database
 from sandbox.main import app
+from sandbox.scenario import CONSUMER
+from sandbox.seed import seed_regression
 
 pytestmark = pytest.mark.anyio
 
@@ -52,7 +53,8 @@ async def test_readiness(client: httpx.AsyncClient, database_session: Mock) -> N
     assert response.status_code == 200
     assert response.json() == {"status": "ready"}
     database_session.execute.assert_called_once()
-    assert str(database_session.execute.call_args.args[0]) == "SELECT 1"
+    probe = str(database_session.execute.call_args.args[0])
+    assert "sandbox.services" in probe
 
 
 async def test_readiness_when_database_is_unavailable(
@@ -71,18 +73,56 @@ async def test_readiness_when_database_is_unavailable(
 
 
 async def test_readiness_with_postgresql(
-    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    sandbox_database: tuple[Engine, sessionmaker[Session]],
 ) -> None:
-    test_database_url = os.getenv("TEST_DATABASE_URL")
-    if not test_database_url:
-        pytest.skip("Set TEST_DATABASE_URL to the local PostgreSQL test database")
+    engine, sessions = sandbox_database
+    with sessions.begin() as session:
+        seed_regression(session)
+    monkeypatch.setenv("SANDBOX_READ_TOKEN", "test-token")
+    monkeypatch.setenv(
+        "SANDBOX_DATABASE_URL", engine.url.render_as_string(hide_password=False)
+    )
+    response = await client.get("/health/ready")
+    observation = await client.get(
+        f"/v1/services/{CONSUMER}/health",
+        headers={"Authorization": "Bearer test-token"},
+    )
+    assert response.status_code == 200 and response.json() == {"status": "ready"}
+    assert (
+        observation.status_code == 200 and observation.json()["service_id"] == CONSUMER
+    )
 
-    test_engine = create_engine(test_database_url, connect_args={"connect_timeout": 3})
-    monkeypatch.setattr(database, "SessionLocal", sessionmaker(bind=test_engine))
-    try:
-        response = await client.get("/health/ready")
 
-        assert response.status_code == 200
-        assert response.json() == {"status": "ready"}
-    finally:
-        test_engine.dispose()
+async def test_readiness_does_not_fall_back_to_connectable_runtime_database(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    database: tuple[Engine, sessionmaker[Session]],
+) -> None:
+    engine, _ = database
+    monkeypatch.setenv("DATABASE_URL", engine.url.render_as_string(hide_password=False))
+    monkeypatch.delenv("SANDBOX_DATABASE_URL", raising=False)
+    monkeypatch.setenv("SANDBOX_READ_TOKEN", "test-token")
+    response = await client.get("/health/ready")
+    observation = await client.get(
+        f"/v1/services/{CONSUMER}/health",
+        headers={"Authorization": "Bearer test-token"},
+    )
+    assert response.status_code == observation.status_code == 503
+    assert (
+        response.json()
+        == observation.json()
+        == {"detail": "Sandbox data source is not configured"}
+    )
+
+
+async def test_readiness_requires_sandbox_relation_access(
+    client: httpx.AsyncClient, database_session: Mock
+) -> None:
+    database_session.execute.side_effect = OperationalError(
+        None, None, RuntimeError("permission denied for schema")
+    )
+    response = await client.get("/health/ready")
+    assert response.status_code == 503
+    assert response.json() == {"detail": "Database unavailable"}

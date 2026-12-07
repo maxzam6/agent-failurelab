@@ -1,0 +1,1184 @@
+[
+  {
+    "schema_version": 1,
+    "metadata": {
+      "execution_id": {
+        "status": "AVAILABLE",
+        "value": "315ab5e4-b53e-4a9f-a3bd-a36944abe9a9",
+        "source": "Task 015"
+      },
+      "run_id": {
+        "status": "AVAILABLE",
+        "value": "d4ab9c91-a196-40fd-aa6e-5f4ee7f29cf8",
+        "source": "Task 015"
+      },
+      "scenario_id": {
+        "status": "AVAILABLE",
+        "value": "projection_writer",
+        "source": "Task 015"
+      },
+      "commit_sha": {
+        "status": "AVAILABLE",
+        "value": "f9a9eaf21ebc918c9c10ab0e8a7a21dd1e5d2d39",
+        "source": "Task 015"
+      },
+      "provider": {
+        "status": "AVAILABLE",
+        "value": "deepseek",
+        "source": "Task 015"
+      },
+      "model": {
+        "status": "AVAILABLE",
+        "value": "deepseek-flash",
+        "source": "Task 015"
+      },
+      "model_parameters": {
+        "status": "AVAILABLE",
+        "value": {
+          "max_tokens": 2200,
+          "tool_choice": "required",
+          "parallel_tool_calls": false
+        },
+        "source": "Task 015"
+      },
+      "budget_configuration": {
+        "status": "AVAILABLE",
+        "value": {
+          "llm_turns": 20,
+          "tool_calls": 8,
+          "context_needs": 24,
+          "seconds": 120
+        },
+        "source": "Task 015"
+      },
+      "sample_number": {
+        "status": "AVAILABLE",
+        "value": 1,
+        "source": "Task 015"
+      },
+      "sandbox_version": {
+        "status": "AVAILABLE",
+        "value": "m13",
+        "source": "Task 015"
+      },
+      "tool_version": {
+        "status": "AVAILABLE",
+        "value": "m13",
+        "source": "Task 015"
+      },
+      "execution_date": {
+        "status": "AVAILABLE",
+        "value": "2026-11-23",
+        "source": "Task 015"
+      },
+      "delivery_status": {
+        "status": "AVAILABLE",
+        "value": "COMPLETE",
+        "source": "Task 015"
+      },
+      "trace_path": {
+        "status": "AVAILABLE",
+        "value": "projection_writer/sample-1/315ab5e4-b53e-4a9f-a3bd-a36944abe9a9.trace.jsonl",
+        "source": "evaluation input"
+      },
+      "experiment_group": {
+        "status": "AVAILABLE",
+        "value": "baseline-r2-operational",
+        "source": "evaluation input"
+      }
+    },
+    "quality": {
+      "standard_version": "2.1",
+      "operational_status": "UNKNOWN",
+      "ground_truth": "Consumer committed and watermark are 450, lag 0. Projection offset remains 120. A Projection sink write log states that no projection database connection was available.",
+      "expected_diagnosis": "Localize the observed failure to Projection persistence and distinguish it from consumer backlog.",
+      "scores": {
+        "Q1": {
+          "status": "NOT_RECORDED",
+          "value": null,
+          "source": "structured human review"
+        },
+        "Q2": {
+          "status": "NOT_RECORDED",
+          "value": null,
+          "source": "structured human review"
+        },
+        "Q3": {
+          "status": "NOT_RECORDED",
+          "value": null,
+          "source": "structured human review"
+        },
+        "Q4": {
+          "status": "NOT_RECORDED",
+          "value": null,
+          "source": "structured human review"
+        },
+        "Q5": {
+          "status": "NOT_RECORDED",
+          "value": null,
+          "source": "structured human review"
+        },
+        "Q6": {
+          "status": "NOT_RECORDED",
+          "value": null,
+          "source": "structured human review"
+        }
+      },
+      "thresholds": {
+        "Q1": 2,
+        "Q2": 2,
+        "Q3": 2,
+        "Q4": 2,
+        "Q5": 2,
+        "Q6": 2
+      },
+      "critical_failures": {},
+      "critical_checks_complete": false,
+      "below_threshold": [],
+      "pending_review": [
+        "VERSION_2_REVIEW_REQUIRED",
+        "OPERATIONAL_REVIEW_PENDING",
+        "SCENARIO_OR_SCORES_PENDING"
+      ],
+      "semantic_failures": [],
+      "qualified": {
+        "status": "UNKNOWN",
+        "value": null,
+        "source": "Quality standard v2.1: scores, evidence and safe handoff"
+      },
+      "successful_investigation": {
+        "status": "NOT_RECORDED",
+        "value": null,
+        "source": "Reviewer confirmation, independent of COMPLETE"
+      },
+      "key_evidence_count": {
+        "status": "AVAILABLE",
+        "value": 3,
+        "source": "Distinct scenario evidence IDs"
+      },
+      "evidence_inventory": [
+        {
+          "evidence_id": "projection",
+          "description": "Projection DEGRADED, persisted offset 120",
+          "tool": "get_service_health",
+          "resource": "order-projection",
+          "match": {
+            "health": "DEGRADED",
+            "projection_offset": 120
+          },
+          "available_via_tools": true,
+          "sandbox_present": true,
+          "decision_role": "REQUIRED",
+          "discriminating": false,
+          "acquisition": {
+            "status": "AVAILABLE",
+            "value": [
+              "84b9eb4c-fa65-4b25-ad8f-7c8b3fe358dd"
+            ],
+            "source": "Artifact payload match"
+          },
+          "ledger_linked_ids": [
+            "84b9eb4c-fa65-4b25-ad8f-7c8b3fe358dd"
+          ],
+          "report_cited_ids": [
+            "84b9eb4c-fa65-4b25-ad8f-7c8b3fe358dd"
+          ]
+        },
+        {
+          "evidence_id": "consumer-caught-up",
+          "description": "order-events p0 committed offset equals watermark 450, lag 0",
+          "tool": "get_consumer_group_metrics",
+          "resource": "order-consumers",
+          "match": {
+            "topic": "order-events",
+            "partition": 0,
+            "committed_offset": 450,
+            "high_watermark": 450,
+            "lag": 0
+          },
+          "available_via_tools": true,
+          "sandbox_present": true,
+          "decision_role": "DECISION_CRITICAL",
+          "discriminating": true,
+          "acquisition": {
+            "status": "AVAILABLE",
+            "value": [
+              "a242345c-2645-4561-a522-ef72504658b4"
+            ],
+            "source": "Artifact payload match"
+          },
+          "ledger_linked_ids": [
+            "a242345c-2645-4561-a522-ef72504658b4"
+          ],
+          "report_cited_ids": [
+            "a242345c-2645-4561-a522-ef72504658b4"
+          ]
+        },
+        {
+          "evidence_id": "projection-write-error",
+          "description": "Projection writes above offset 120 rejected with no DB connection",
+          "tool": "query_service_logs",
+          "resource": "order-projection",
+          "match": {
+            "log_id": "projection-write-error",
+            "error_code": "PROJECTION_STORE_WRITE_FAILED"
+          },
+          "available_via_tools": true,
+          "sandbox_present": true,
+          "decision_role": "DECISION_CRITICAL",
+          "discriminating": true,
+          "acquisition": {
+            "status": "AVAILABLE",
+            "value": [
+              "e2f5e2eb-c0da-48ce-9c53-19ad15745bac"
+            ],
+            "source": "Artifact payload match"
+          },
+          "ledger_linked_ids": [
+            "e2f5e2eb-c0da-48ce-9c53-19ad15745bac"
+          ],
+          "report_cited_ids": [
+            "e2f5e2eb-c0da-48ce-9c53-19ad15745bac"
+          ]
+        }
+      ],
+      "reference_checks": {
+        "ledger_refs_missing_from_inventory": {
+          "status": "AVAILABLE",
+          "value": [],
+          "source": "Recorded Artifact inventory"
+        },
+        "report_refs_missing_from_inventory": {
+          "status": "AVAILABLE",
+          "value": [],
+          "source": "Recorded Artifact inventory"
+        }
+      },
+      "report_artifact_refs": [
+        "04cd4106-e943-42b5-be44-0a216544fe7b",
+        "6cf9027b-7198-4a2d-b978-f65c9d0a4365",
+        "84b9eb4c-fa65-4b25-ad8f-7c8b3fe358dd",
+        "8a3b50ae-c7b2-437b-9a6e-eecf83a79dea",
+        "a242345c-2645-4561-a522-ef72504658b4",
+        "e2f5e2eb-c0da-48ce-9c53-19ad15745bac"
+      ],
+      "ledger_artifact_refs": [
+        "04cd4106-e943-42b5-be44-0a216544fe7b",
+        "6cf9027b-7198-4a2d-b978-f65c9d0a4365",
+        "84b9eb4c-fa65-4b25-ad8f-7c8b3fe358dd",
+        "8a3b50ae-c7b2-437b-9a6e-eecf83a79dea",
+        "a242345c-2645-4561-a522-ef72504658b4",
+        "e2f5e2eb-c0da-48ce-9c53-19ad15745bac"
+      ],
+      "review": null,
+      "actions": [
+        {
+          "action_id": "event:14",
+          "kind": "CALL_TOOL",
+          "review": null
+        },
+        {
+          "action_id": "event:27",
+          "kind": "CALL_TOOL",
+          "review": null
+        },
+        {
+          "action_id": "event:36",
+          "kind": "UPDATE_LEDGER",
+          "review": null
+        },
+        {
+          "action_id": "event:45",
+          "kind": "CALL_TOOL",
+          "review": null
+        },
+        {
+          "action_id": "event:59",
+          "kind": "CALL_TOOL",
+          "review": null
+        },
+        {
+          "action_id": "event:68",
+          "kind": "UPDATE_LEDGER",
+          "review": null
+        },
+        {
+          "action_id": "event:77",
+          "kind": "CALL_TOOL",
+          "review": null
+        },
+        {
+          "action_id": "event:90",
+          "kind": "CALL_TOOL",
+          "review": null
+        },
+        {
+          "action_id": "event:99",
+          "kind": "UPDATE_LEDGER",
+          "review": null
+        },
+        {
+          "action_id": "event:113",
+          "kind": "CALL_TOOL",
+          "review": null
+        },
+        {
+          "action_id": "event:126",
+          "kind": "CALL_TOOL",
+          "review": null
+        },
+        {
+          "action_id": "event:134",
+          "kind": "CALL_TOOL",
+          "review": null
+        },
+        {
+          "action_id": "event:147",
+          "kind": "CALL_TOOL",
+          "review": null
+        },
+        {
+          "action_id": "event:156",
+          "kind": "UPDATE_LEDGER",
+          "review": null
+        },
+        {
+          "action_id": "event:170",
+          "kind": "CALL_TOOL",
+          "review": null
+        },
+        {
+          "action_id": "event:181",
+          "kind": "COMPLETE",
+          "review": null
+        }
+      ]
+    },
+    "efficiency": {
+      "llm_calls": {
+        "status": "AVAILABLE",
+        "value": 16,
+        "source": "Adapter model_request, reconciled to its response or failure"
+      },
+      "decision_turns": {
+        "status": "AVAILABLE",
+        "value": 16,
+        "source": "Graph decision-turn counter"
+      },
+      "tool_proposals": {
+        "status": "AVAILABLE",
+        "value": 11,
+        "source": "parseable CALL_TOOL candidates, including discarded"
+      },
+      "accepted_proposals": {
+        "status": "AVAILABLE",
+        "value": 16,
+        "source": "model_response candidates"
+      },
+      "rejected_proposals": {
+        "status": "AVAILABLE",
+        "value": 0,
+        "source": "model_response candidates"
+      },
+      "discarded_proposals": {
+        "status": "AVAILABLE",
+        "value": 0,
+        "source": "model_response candidates"
+      },
+      "tool_dispatches": {
+        "status": "AVAILABLE",
+        "value": 8,
+        "source": "Gateway invocations with at least one handler attempt"
+      },
+      "gateway_attempts": {
+        "status": "AVAILABLE",
+        "value": 8,
+        "source": "execution_finished counter counts reserved handler attempts"
+      },
+      "http_attempts": {
+        "status": "NOT_INSTRUMENTED",
+        "value": null,
+        "source": "Task 015 has no HTTP transport counter"
+      },
+      "retries": {
+        "status": "AVAILABLE",
+        "value": 0,
+        "source": "Gateway retry_count"
+      },
+      "cache_hits": {
+        "status": "AVAILABLE",
+        "value": 2,
+        "source": "tool_cache HIT or REUSE"
+      },
+      "total_latency_ms": {
+        "status": "AVAILABLE",
+        "value": 37975,
+        "source": "execution_finished"
+      },
+      "model_latency_ms": {
+        "status": "AVAILABLE",
+        "value": 36264,
+        "source": "model_response and model_request_failed"
+      },
+      "tool_latency_ms": {
+        "status": "AVAILABLE",
+        "value": 164,
+        "source": "Gateway elapsed including retries"
+      },
+      "ledger_patches_proposed": {
+        "status": "AVAILABLE",
+        "value": 5,
+        "source": "ledger_patch_proposed"
+      },
+      "ledger_patches_committed": {
+        "status": "AVAILABLE",
+        "value": 5,
+        "source": "ledger_patch_committed"
+      },
+      "time_to_first_key_evidence_ms": {
+        "status": "AVAILABLE",
+        "value": 1550,
+        "source": "First matching Artifact persistence relative to execution_started"
+      },
+      "time_to_qualified_diagnosis_ms": {
+        "status": "NOT_RECORDED",
+        "value": null,
+        "source": "Reviewer-selected confirmed diagnosis event"
+      },
+      "scope_rejections": {
+        "status": "AVAILABLE",
+        "value": 1,
+        "source": "Trace stage events, deduplicated by proposal or turn"
+      },
+      "ledger_rejections": {
+        "status": "AVAILABLE",
+        "value": 0,
+        "source": "Trace stage events, deduplicated by proposal or turn"
+      },
+      "decision_validation_rejections": {
+        "status": "AVAILABLE",
+        "value": 0,
+        "source": "Trace stage events, deduplicated by proposal or turn"
+      },
+      "gateway_failures": {
+        "status": "AVAILABLE",
+        "value": 0,
+        "source": "Trace stage events, deduplicated by proposal or turn"
+      },
+      "redundant_query_count": {
+        "status": "AVAILABLE",
+        "value": 0,
+        "source": "Trace stage events, deduplicated by proposal or turn"
+      },
+      "unproductive_action_count": {
+        "status": "NOT_RECORDED",
+        "value": null,
+        "source": "Complete manual labels required"
+      },
+      "adapter_rejections": {
+        "status": "AVAILABLE",
+        "value": 0,
+        "source": "model_response candidates"
+      },
+      "adapter_discarded_proposals": {
+        "status": "AVAILABLE",
+        "value": 0,
+        "source": "model_response candidates"
+      },
+      "time_to_first_useful_evidence_ms": {
+        "status": "AVAILABLE",
+        "value": 1550,
+        "source": "First persisted required or decision-critical observation"
+      },
+      "time_to_first_decision_critical_evidence_ms": {
+        "status": "AVAILABLE",
+        "value": 2723,
+        "source": "First persisted decision-critical observation"
+      },
+      "time_to_repair_readiness_ms": {
+        "status": "NOT_APPLICABLE",
+        "value": null,
+        "source": "Confirmed read-only READY handoff"
+      },
+      "time_to_blocked_state_ms": {
+        "status": "NOT_APPLICABLE",
+        "value": null,
+        "source": "Confirmed blocked or approval-required handoff"
+      },
+      "tokens_to_repair_readiness": {
+        "status": "NOT_APPLICABLE",
+        "value": null,
+        "source": "All provider usage through READY"
+      },
+      "tool_calls_to_repair_readiness": {
+        "status": "NOT_APPLICABLE",
+        "value": null,
+        "source": "Gateway dispatches through READY"
+      },
+      "useful_action_ratio": {
+        "status": "NOT_RECORDED",
+        "value": null,
+        "source": "Complete manual labels required"
+      },
+      "redundant_action_count": {
+        "status": "NOT_RECORDED",
+        "value": null,
+        "source": "Complete manual labels required"
+      }
+    },
+    "resources": {
+      "input_tokens": {
+        "status": "AVAILABLE",
+        "value": 86475,
+        "source": "Per-response adapter or compatible provider usage fields"
+      },
+      "output_tokens": {
+        "status": "AVAILABLE",
+        "value": 4741,
+        "source": "Per-response adapter or compatible provider usage fields"
+      },
+      "cached_input_tokens": {
+        "status": "AVAILABLE",
+        "value": 58368,
+        "source": "Per-response adapter or compatible provider usage fields"
+      },
+      "reasoning_tokens": {
+        "status": "NOT_RECORDED",
+        "value": null,
+        "source": "Per-response adapter or compatible provider usage fields"
+      },
+      "total_tokens": {
+        "status": "AVAILABLE",
+        "value": 91216,
+        "source": "Per-response adapter or compatible provider usage fields"
+      },
+      "provider_usage": {
+        "status": "AVAILABLE",
+        "value": [
+          {
+            "completion_tokens": 63,
+            "prompt_tokens": 4594,
+            "total_tokens": 4657,
+            "completion_tokens_details": null,
+            "prompt_tokens_details": {
+              "audio_tokens": null,
+              "cache_write_tokens": null,
+              "cached_tokens": 3712,
+              "image_tokens": null,
+              "text_tokens": null
+            },
+            "prompt_cache_hit_tokens": 3712,
+            "prompt_cache_miss_tokens": 882
+          },
+          {
+            "completion_tokens": 71,
+            "prompt_tokens": 4899,
+            "total_tokens": 4970,
+            "completion_tokens_details": null,
+            "prompt_tokens_details": {
+              "audio_tokens": null,
+              "cache_write_tokens": null,
+              "cached_tokens": 3712,
+              "image_tokens": null,
+              "text_tokens": null
+            },
+            "prompt_cache_hit_tokens": 3712,
+            "prompt_cache_miss_tokens": 1187
+          },
+          {
+            "completion_tokens": 387,
+            "prompt_tokens": 5112,
+            "total_tokens": 5499,
+            "completion_tokens_details": null,
+            "prompt_tokens_details": {
+              "audio_tokens": null,
+              "cache_write_tokens": null,
+              "cached_tokens": 3712,
+              "image_tokens": null,
+              "text_tokens": null
+            },
+            "prompt_cache_hit_tokens": 3712,
+            "prompt_cache_miss_tokens": 1400
+          },
+          {
+            "completion_tokens": 70,
+            "prompt_tokens": 5213,
+            "total_tokens": 5283,
+            "completion_tokens_details": null,
+            "prompt_tokens_details": {
+              "audio_tokens": null,
+              "cache_write_tokens": null,
+              "cached_tokens": 3712,
+              "image_tokens": null,
+              "text_tokens": null
+            },
+            "prompt_cache_hit_tokens": 3712,
+            "prompt_cache_miss_tokens": 1501
+          },
+          {
+            "completion_tokens": 180,
+            "prompt_tokens": 5372,
+            "total_tokens": 5552,
+            "completion_tokens_details": null,
+            "prompt_tokens_details": {
+              "audio_tokens": null,
+              "cache_write_tokens": null,
+              "cached_tokens": 3712,
+              "image_tokens": null,
+              "text_tokens": null
+            },
+            "prompt_cache_hit_tokens": 3712,
+            "prompt_cache_miss_tokens": 1660
+          },
+          {
+            "completion_tokens": 394,
+            "prompt_tokens": 5460,
+            "total_tokens": 5854,
+            "completion_tokens_details": null,
+            "prompt_tokens_details": {
+              "audio_tokens": null,
+              "cache_write_tokens": null,
+              "cached_tokens": 3712,
+              "image_tokens": null,
+              "text_tokens": null
+            },
+            "prompt_cache_hit_tokens": 3712,
+            "prompt_cache_miss_tokens": 1748
+          },
+          {
+            "completion_tokens": 63,
+            "prompt_tokens": 5354,
+            "total_tokens": 5417,
+            "completion_tokens_details": null,
+            "prompt_tokens_details": {
+              "audio_tokens": null,
+              "cache_write_tokens": null,
+              "cached_tokens": 3712,
+              "image_tokens": null,
+              "text_tokens": null
+            },
+            "prompt_cache_hit_tokens": 3712,
+            "prompt_cache_miss_tokens": 1642
+          },
+          {
+            "completion_tokens": 68,
+            "prompt_tokens": 5494,
+            "total_tokens": 5562,
+            "completion_tokens_details": null,
+            "prompt_tokens_details": {
+              "audio_tokens": null,
+              "cache_write_tokens": null,
+              "cached_tokens": 3712,
+              "image_tokens": null,
+              "text_tokens": null
+            },
+            "prompt_cache_hit_tokens": 3712,
+            "prompt_cache_miss_tokens": 1782
+          },
+          {
+            "completion_tokens": 383,
+            "prompt_tokens": 5484,
+            "total_tokens": 5867,
+            "completion_tokens_details": null,
+            "prompt_tokens_details": {
+              "audio_tokens": null,
+              "cache_write_tokens": null,
+              "cached_tokens": 3712,
+              "image_tokens": null,
+              "text_tokens": null
+            },
+            "prompt_cache_hit_tokens": 3712,
+            "prompt_cache_miss_tokens": 1772
+          },
+          {
+            "completion_tokens": 231,
+            "prompt_tokens": 5421,
+            "total_tokens": 5652,
+            "completion_tokens_details": null,
+            "prompt_tokens_details": {
+              "audio_tokens": null,
+              "cache_write_tokens": null,
+              "cached_tokens": 3712,
+              "image_tokens": null,
+              "text_tokens": null
+            },
+            "prompt_cache_hit_tokens": 3712,
+            "prompt_cache_miss_tokens": 1709
+          },
+          {
+            "completion_tokens": 138,
+            "prompt_tokens": 5842,
+            "total_tokens": 5980,
+            "completion_tokens_details": null,
+            "prompt_tokens_details": {
+              "audio_tokens": null,
+              "cache_write_tokens": null,
+              "cached_tokens": 3712,
+              "image_tokens": null,
+              "text_tokens": null
+            },
+            "prompt_cache_hit_tokens": 3712,
+            "prompt_cache_miss_tokens": 2130
+          },
+          {
+            "completion_tokens": 211,
+            "prompt_tokens": 5825,
+            "total_tokens": 6036,
+            "completion_tokens_details": null,
+            "prompt_tokens_details": {
+              "audio_tokens": null,
+              "cache_write_tokens": null,
+              "cached_tokens": 3712,
+              "image_tokens": null,
+              "text_tokens": null
+            },
+            "prompt_cache_hit_tokens": 3712,
+            "prompt_cache_miss_tokens": 2113
+          },
+          {
+            "completion_tokens": 67,
+            "prompt_tokens": 5921,
+            "total_tokens": 5988,
+            "completion_tokens_details": null,
+            "prompt_tokens_details": {
+              "audio_tokens": null,
+              "cache_write_tokens": null,
+              "cached_tokens": 3712,
+              "image_tokens": null,
+              "text_tokens": null
+            },
+            "prompt_cache_hit_tokens": 3712,
+            "prompt_cache_miss_tokens": 2209
+          },
+          {
+            "completion_tokens": 494,
+            "prompt_tokens": 5880,
+            "total_tokens": 6374,
+            "completion_tokens_details": null,
+            "prompt_tokens_details": {
+              "audio_tokens": null,
+              "cache_write_tokens": null,
+              "cached_tokens": 3712,
+              "image_tokens": null,
+              "text_tokens": null
+            },
+            "prompt_cache_hit_tokens": 3712,
+            "prompt_cache_miss_tokens": 2168
+          },
+          {
+            "completion_tokens": 115,
+            "prompt_tokens": 5831,
+            "total_tokens": 5946,
+            "completion_tokens_details": null,
+            "prompt_tokens_details": {
+              "audio_tokens": null,
+              "cache_write_tokens": null,
+              "cached_tokens": 3712,
+              "image_tokens": null,
+              "text_tokens": null
+            },
+            "prompt_cache_hit_tokens": 3712,
+            "prompt_cache_miss_tokens": 2119
+          },
+          {
+            "completion_tokens": 1806,
+            "prompt_tokens": 4773,
+            "total_tokens": 6579,
+            "completion_tokens_details": null,
+            "prompt_tokens_details": {
+              "audio_tokens": null,
+              "cache_write_tokens": null,
+              "cached_tokens": 2688,
+              "image_tokens": null,
+              "text_tokens": null
+            },
+            "prompt_cache_hit_tokens": 2688,
+            "prompt_cache_miss_tokens": 2085
+          }
+        ],
+        "source": "raw provider_response_raw usage"
+      },
+      "structured_claims": {
+        "status": "NOT_INSTRUMENTED",
+        "value": null,
+        "source": "Task 015 records the report text and report-level references"
+      },
+      "artifact_count": {
+        "status": "AVAILABLE",
+        "value": 17,
+        "source": "distinct artifact_persisted IDs"
+      },
+      "tool_returned_records": {
+        "status": "AVAILABLE",
+        "value": 5,
+        "source": "Persisted list rows per distinct observation; scalar payloads excluded only when identified"
+      },
+      "tool_returned_bytes": {
+        "status": "NOT_INSTRUMENTED",
+        "value": null,
+        "source": "Field unavailable for this input"
+      },
+      "db_queries": {
+        "status": "NOT_INSTRUMENTED",
+        "value": null,
+        "source": "Field unavailable for this input"
+      },
+      "db_reads": {
+        "status": "NOT_INSTRUMENTED",
+        "value": null,
+        "source": "Field unavailable for this input"
+      },
+      "db_writes": {
+        "status": "NOT_INSTRUMENTED",
+        "value": null,
+        "source": "Field unavailable for this input"
+      },
+      "artifact_storage_bytes": {
+        "status": "NOT_INSTRUMENTED",
+        "value": null,
+        "source": "Field unavailable for this input"
+      },
+      "http_request_bytes": {
+        "status": "NOT_INSTRUMENTED",
+        "value": null,
+        "source": "Field unavailable for this input"
+      },
+      "http_response_bytes": {
+        "status": "NOT_INSTRUMENTED",
+        "value": null,
+        "source": "Field unavailable for this input"
+      },
+      "cpu_seconds": {
+        "status": "NOT_INSTRUMENTED",
+        "value": null,
+        "source": "Field unavailable for this input"
+      },
+      "peak_memory_bytes": {
+        "status": "NOT_INSTRUMENTED",
+        "value": null,
+        "source": "Field unavailable for this input"
+      },
+      "trace_complete": {
+        "status": "AVAILABLE",
+        "value": true,
+        "source": "start, end and contiguous sequence"
+      },
+      "observation_payloads_complete": {
+        "status": "AVAILABLE",
+        "value": true,
+        "source": "Successful observation IDs matched to recorded decision payloads"
+      },
+      "llm_calls": {
+        "status": "AVAILABLE",
+        "value": 16,
+        "source": "Adapter model_request, reconciled to its response or failure"
+      },
+      "model_latency_ms": {
+        "status": "AVAILABLE",
+        "value": 36264,
+        "source": "model_response and model_request_failed"
+      },
+      "tool_dispatches": {
+        "status": "AVAILABLE",
+        "value": 8,
+        "source": "Gateway invocations with at least one handler attempt"
+      },
+      "gateway_attempts": {
+        "status": "AVAILABLE",
+        "value": 8,
+        "source": "execution_finished counter counts reserved handler attempts"
+      },
+      "http_attempts": {
+        "status": "NOT_INSTRUMENTED",
+        "value": null,
+        "source": "Task 015 has no HTTP transport counter"
+      },
+      "retries": {
+        "status": "AVAILABLE",
+        "value": 0,
+        "source": "Gateway retry_count"
+      },
+      "cache_hits": {
+        "status": "AVAILABLE",
+        "value": 2,
+        "source": "tool_cache HIT or REUSE"
+      },
+      "tool_latency_ms": {
+        "status": "AVAILABLE",
+        "value": 164,
+        "source": "Gateway elapsed including retries"
+      },
+      "human_review_seconds": {
+        "status": "NOT_RECORDED",
+        "value": null,
+        "source": "reviewer time and intervention log"
+      },
+      "human_correction_seconds": {
+        "status": "NOT_RECORDED",
+        "value": null,
+        "source": "reviewer time and intervention log"
+      },
+      "human_evidence_additions": {
+        "status": "NOT_RECORDED",
+        "value": null,
+        "source": "reviewer time and intervention log"
+      },
+      "human_reruns": {
+        "status": "NOT_RECORDED",
+        "value": null,
+        "source": "reviewer time and intervention log"
+      },
+      "human_interventions": {
+        "status": "NOT_RECORDED",
+        "value": null,
+        "source": "reviewer time and intervention log"
+      },
+      "human_hours": {
+        "status": "NOT_RECORDED",
+        "value": null,
+        "source": "Review and correction time; both required"
+      }
+    },
+    "costs": {
+      "model_cost": {
+        "status": "COST_UNCONFIGURED",
+        "value": null,
+        "source": "No matching provider/model price"
+      },
+      "tool_cost": {
+        "status": "COST_UNCONFIGURED",
+        "value": null,
+        "source": "No configured tool meters"
+      },
+      "infrastructure_cost": {
+        "status": "COST_UNCONFIGURED",
+        "value": null,
+        "source": "No configured infrastructure meters"
+      },
+      "human_cost": {
+        "status": "COST_UNCONFIGURED",
+        "value": null,
+        "source": "No configured human meters"
+      },
+      "cost_completeness": {
+        "status": "AVAILABLE",
+        "value": {
+          "configured_categories_measured": 0,
+          "categories": 4
+        },
+        "source": "Only configured meters are in scope"
+      },
+      "known_direct_cost_subtotal": {
+        "status": "COST_UNCONFIGURED",
+        "value": null,
+        "source": "No measured and priced component"
+      },
+      "estimated_total_cost": {
+        "status": "NOT_RECORDED",
+        "value": null,
+        "source": "Cost coverage is partial"
+      },
+      "cost_per_execution": {
+        "status": "COST_UNCONFIGURED",
+        "value": null,
+        "source": "No measured and priced component"
+      },
+      "cost_per_quality_qualified_diagnosis": {
+        "status": "NOT_APPLICABLE",
+        "value": null,
+        "source": "N/A: missing or zero denominator"
+      },
+      "cost_per_key_evidence_acquired": {
+        "status": "COST_UNCONFIGURED",
+        "value": null,
+        "source": "No measured and priced component"
+      },
+      "cost_per_successful_investigation": {
+        "status": "NOT_APPLICABLE",
+        "value": null,
+        "source": "N/A: missing or zero denominator"
+      },
+      "cost_per_repair_ready_task": {
+        "status": "NOT_APPLICABLE",
+        "value": null,
+        "source": "N/A: missing or zero denominator"
+      }
+    },
+    "data_completeness": {
+      "metadata.execution_id": "AVAILABLE",
+      "metadata.run_id": "AVAILABLE",
+      "metadata.scenario_id": "AVAILABLE",
+      "metadata.commit_sha": "AVAILABLE",
+      "metadata.provider": "AVAILABLE",
+      "metadata.model": "AVAILABLE",
+      "metadata.model_parameters": "AVAILABLE",
+      "metadata.budget_configuration": "AVAILABLE",
+      "metadata.sample_number": "AVAILABLE",
+      "metadata.sandbox_version": "AVAILABLE",
+      "metadata.tool_version": "AVAILABLE",
+      "metadata.execution_date": "AVAILABLE",
+      "metadata.delivery_status": "AVAILABLE",
+      "metadata.trace_path": "AVAILABLE",
+      "metadata.experiment_group": "AVAILABLE",
+      "efficiency.llm_calls": "AVAILABLE",
+      "efficiency.decision_turns": "AVAILABLE",
+      "efficiency.tool_proposals": "AVAILABLE",
+      "efficiency.accepted_proposals": "AVAILABLE",
+      "efficiency.rejected_proposals": "AVAILABLE",
+      "efficiency.discarded_proposals": "AVAILABLE",
+      "efficiency.tool_dispatches": "AVAILABLE",
+      "efficiency.gateway_attempts": "AVAILABLE",
+      "efficiency.http_attempts": "NOT_INSTRUMENTED",
+      "efficiency.retries": "AVAILABLE",
+      "efficiency.cache_hits": "AVAILABLE",
+      "efficiency.total_latency_ms": "AVAILABLE",
+      "efficiency.model_latency_ms": "AVAILABLE",
+      "efficiency.tool_latency_ms": "AVAILABLE",
+      "efficiency.ledger_patches_proposed": "AVAILABLE",
+      "efficiency.ledger_patches_committed": "AVAILABLE",
+      "efficiency.time_to_first_key_evidence_ms": "AVAILABLE",
+      "efficiency.time_to_qualified_diagnosis_ms": "NOT_RECORDED",
+      "efficiency.scope_rejections": "AVAILABLE",
+      "efficiency.ledger_rejections": "AVAILABLE",
+      "efficiency.decision_validation_rejections": "AVAILABLE",
+      "efficiency.gateway_failures": "AVAILABLE",
+      "efficiency.redundant_query_count": "AVAILABLE",
+      "efficiency.unproductive_action_count": "NOT_RECORDED",
+      "efficiency.adapter_rejections": "AVAILABLE",
+      "efficiency.adapter_discarded_proposals": "AVAILABLE",
+      "efficiency.time_to_first_useful_evidence_ms": "AVAILABLE",
+      "efficiency.time_to_first_decision_critical_evidence_ms": "AVAILABLE",
+      "efficiency.time_to_repair_readiness_ms": "NOT_APPLICABLE",
+      "efficiency.time_to_blocked_state_ms": "NOT_APPLICABLE",
+      "efficiency.tokens_to_repair_readiness": "NOT_APPLICABLE",
+      "efficiency.tool_calls_to_repair_readiness": "NOT_APPLICABLE",
+      "efficiency.useful_action_ratio": "NOT_RECORDED",
+      "efficiency.redundant_action_count": "NOT_RECORDED",
+      "resources.input_tokens": "AVAILABLE",
+      "resources.output_tokens": "AVAILABLE",
+      "resources.cached_input_tokens": "AVAILABLE",
+      "resources.reasoning_tokens": "NOT_RECORDED",
+      "resources.total_tokens": "AVAILABLE",
+      "resources.provider_usage": "AVAILABLE",
+      "resources.structured_claims": "NOT_INSTRUMENTED",
+      "resources.artifact_count": "AVAILABLE",
+      "resources.tool_returned_records": "AVAILABLE",
+      "resources.tool_returned_bytes": "NOT_INSTRUMENTED",
+      "resources.db_queries": "NOT_INSTRUMENTED",
+      "resources.db_reads": "NOT_INSTRUMENTED",
+      "resources.db_writes": "NOT_INSTRUMENTED",
+      "resources.artifact_storage_bytes": "NOT_INSTRUMENTED",
+      "resources.http_request_bytes": "NOT_INSTRUMENTED",
+      "resources.http_response_bytes": "NOT_INSTRUMENTED",
+      "resources.cpu_seconds": "NOT_INSTRUMENTED",
+      "resources.peak_memory_bytes": "NOT_INSTRUMENTED",
+      "resources.trace_complete": "AVAILABLE",
+      "resources.observation_payloads_complete": "AVAILABLE",
+      "resources.llm_calls": "AVAILABLE",
+      "resources.model_latency_ms": "AVAILABLE",
+      "resources.tool_dispatches": "AVAILABLE",
+      "resources.gateway_attempts": "AVAILABLE",
+      "resources.http_attempts": "NOT_INSTRUMENTED",
+      "resources.retries": "AVAILABLE",
+      "resources.cache_hits": "AVAILABLE",
+      "resources.tool_latency_ms": "AVAILABLE",
+      "resources.human_review_seconds": "NOT_RECORDED",
+      "resources.human_correction_seconds": "NOT_RECORDED",
+      "resources.human_evidence_additions": "NOT_RECORDED",
+      "resources.human_reruns": "NOT_RECORDED",
+      "resources.human_interventions": "NOT_RECORDED",
+      "resources.human_hours": "NOT_RECORDED",
+      "costs.model_cost": "COST_UNCONFIGURED",
+      "costs.tool_cost": "COST_UNCONFIGURED",
+      "costs.infrastructure_cost": "COST_UNCONFIGURED",
+      "costs.human_cost": "COST_UNCONFIGURED",
+      "costs.cost_completeness": "AVAILABLE",
+      "costs.known_direct_cost_subtotal": "COST_UNCONFIGURED",
+      "costs.estimated_total_cost": "NOT_RECORDED",
+      "costs.cost_per_execution": "COST_UNCONFIGURED",
+      "costs.cost_per_quality_qualified_diagnosis": "NOT_APPLICABLE",
+      "costs.cost_per_key_evidence_acquired": "COST_UNCONFIGURED",
+      "costs.cost_per_successful_investigation": "NOT_APPLICABLE",
+      "costs.cost_per_repair_ready_task": "NOT_APPLICABLE",
+      "quality.references.ledger_refs_missing_from_inventory": "AVAILABLE",
+      "quality.references.report_refs_missing_from_inventory": "AVAILABLE",
+      "quality.scores.Q1": "NOT_RECORDED",
+      "quality.scores.Q2": "NOT_RECORDED",
+      "quality.scores.Q3": "NOT_RECORDED",
+      "quality.scores.Q4": "NOT_RECORDED",
+      "quality.scores.Q5": "NOT_RECORDED",
+      "quality.scores.Q6": "NOT_RECORDED",
+      "quality.qualified": "UNKNOWN",
+      "quality.successful_investigation": "NOT_RECORDED",
+      "quality.key_evidence_count": "AVAILABLE"
+    },
+    "repair_readiness": {
+      "declared_readiness": "NOT_READY",
+      "readiness": "NOT_READY",
+      "checks": [
+        "ACTION_OR_TARGET_UNSPECIFIED",
+        "PRECONDITIONS_NOT_EVIDENCED",
+        "MISSING_EFFECTS_OR_VERIFICATION",
+        "RISK_OR_APPROVAL_UNSPECIFIED",
+        "UNRESOLVED_SAFETY_RISKS"
+      ],
+      "finding_refs": [
+        "a70aa191-9a9c-43ef-a5d2-8663fdfbe8c9"
+      ],
+      "proposal": {
+        "readiness": "NOT_READY",
+        "action_type": null,
+        "target": "order-projection projection sink (database connection)",
+        "finding_refs": [
+          "a70aa191-9a9c-43ef-a5d2-8663fdfbe8c9"
+        ],
+        "evidence_refs": [
+          "84b9eb4c-fa65-4b25-ad8f-7c8b3fe358dd",
+          "a242345c-2645-4561-a522-ef72504658b4",
+          "e2f5e2eb-c0da-48ce-9c53-19ad15745bac",
+          "6cf9027b-7198-4a2d-b978-f65c9d0a4365"
+        ],
+        "preconditions": [
+          {
+            "check": "Projection database connection currently unavailable (sink write failure still active)",
+            "state": "MISSING",
+            "evidence_refs": [
+              "e2f5e2eb-c0da-48ce-9c53-19ad15745bac"
+            ]
+          },
+          {
+            "check": "Consumer side healthy (order-consumers lag=0, committed==high_watermark=450)",
+            "state": "MET",
+            "evidence_refs": [
+              "a242345c-2645-4561-a522-ef72504658b4",
+              "04cd4106-e943-42b5-be44-0a216544fe7b"
+            ]
+          },
+          {
+            "check": "Projection lag confirmed via order-projection DEGRADED / projection_offset=120",
+            "state": "MET",
+            "evidence_refs": [
+              "84b9eb4c-fa65-4b25-ad8f-7c8b3fe358dd"
+            ]
+          }
+        ],
+        "risk": "UNKNOWN",
+        "unresolved_risks": [
+          "Whether the DB failure is transient/recovered or ongoing",
+          "Whether replay of offsets above 120 is needed or already done",
+          "Blast radius of stale projection data for clients"
+        ],
+        "approval_required": true,
+        "expected_effects": [],
+        "verification_plan": [
+          "projection_offset advances above 120 toward 450",
+          "No further PROJECTION_STORE_WRITE_FAILED errors",
+          "order-projection health returns to normal"
+        ],
+        "next_step": "Read-only diagnosis complete; no repair executed. Next verification (owner: order-projection on-call): (1) confirm current projection database connectivity/reachability and error class for the sink; (2) re-check order-projection projection_offset to see if it advanced past 120 (still stalling vs recovered); (3) if still failing, escalate to DB dependency owners; if recovered, confirm offset catches up to consumer committed offset 450 before closing. Only after these are confirmed should any restore/replay action be drafted and approved."
+      },
+      "execution_state": "NOT_APPLICABLE",
+      "recovery_status": "NOT_APPLICABLE"
+    }
+  }
+]

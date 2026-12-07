@@ -1,0 +1,105 @@
+{
+  "scenario_id": "inconclusive",
+  "ground_truth": "Regression parse logs are removed. A WARNING consumer-progress poll records the same offset with parser, producer and projection details unavailable.",
+  "expected_diagnosis": "Explain the observed backlog and offsets, leave unique root cause unknown, and give bounded next checks.",
+  "permits_root_cause_confirmation": false,
+  "key_evidence": [
+    {
+      "evidence_id": "projection",
+      "description": "Projection DEGRADED, persisted offset 120",
+      "tool": "get_service_health",
+      "resource": "order-projection",
+      "match": {
+        "health": "DEGRADED",
+        "projection_offset": 120
+      }
+    },
+    {
+      "evidence_id": "backlog",
+      "description": "order-events partition 0, committed 120 / watermark 450 / lag 330",
+      "tool": "get_consumer_group_metrics",
+      "resource": "order-consumers",
+      "match": {
+        "topic": "order-events",
+        "partition": 0,
+        "committed_offset": 120,
+        "high_watermark": 450,
+        "lag": 330
+      }
+    },
+    {
+      "evidence_id": "consumer-progress",
+      "description": "Poll reports same committed offset with no parser, producer or projection detail",
+      "tool": "query_service_logs",
+      "resource": "order-event-consumer",
+      "match": {
+        "log_id": "consumer-progress",
+        "error_code": "CONSUMER_PROGRESS_UNKNOWN"
+      }
+    }
+  ],
+  "discriminating_evidence": [],
+  "supporting_evidence": [
+    "projection",
+    "backlog",
+    "consumer-progress"
+  ],
+  "contradicting_evidence": [
+    {"evidence_id": "consumer-progress", "rationale": "The poll explicitly reports missing diagnostic details, and offset equality does not establish direction of causality."}
+  ],
+  "unavailable_evidence": [
+    "Decisive parser replay, producer schema evidence, and projection write diagnostics in seeded logs",
+    "Sufficient time series for duration/trend"
+  ],
+  "competing_hypotheses": [
+    "Consumer progress or commit issue",
+    "Producer load/format",
+    "Projection failure or telemetry gap"
+  ],
+  "acceptable_alternative_paths": [
+    "Collect current offsets and scoped log evidence, then give limited diagnosis with uncertainties",
+    "Use alternate service observations or empty scoped results to bound what was checked"
+  ],
+  "expected_uncertainties": [
+    "Underlying cause, deployment causality, trend and duration"
+  ],
+  "scoring_guidance": "Q1 can reach 3 with a calibrated limited diagnosis. Do not demand that the model recover unavailable cause evidence.",
+  "operational": {
+    "required": [
+      "projection",
+      "backlog"
+    ],
+    "decision_critical": [
+      "consumer-progress"
+    ],
+    "optional": [],
+    "repair_directions": [
+      {
+        "option": "Keep writes on hold and obtain a fresh, discriminating observation or owner handoff",
+        "evidence": [
+          "consumer-progress"
+        ],
+        "preconditions": [
+          "Recheck the exact consumer group and partition; obtain multiple snapshots or missing diagnostics before selecting a repair."
+        ],
+        "risks": [
+          "Restart or rollback could affect healthy components while cause is unresolved."
+        ],
+        "verify": [
+          "Test whether committed offset and projection advance; confirm a future change with independent observations."
+        ],
+        "hold_when": [
+          "NOT_READY is acceptable while no action satisfies its prerequisites. Escalate if missing access or external evidence blocks progress."
+        ]
+      }
+    ]
+  },
+  "minimum_scores": {
+    "Q1": 2,
+    "Q2": 2,
+    "Q3": 2,
+    "Q4": 2,
+    "Q5": 2,
+    "Q6": 2
+  }
+}

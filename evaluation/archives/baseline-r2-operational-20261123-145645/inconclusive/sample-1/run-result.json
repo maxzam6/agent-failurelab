@@ -1,0 +1,209 @@
+{
+  "case": "inconclusive",
+  "run": 1,
+  "db": "af_eval_3a1ce96196bc453b80b4dcb69f84837f",
+  "execution_id": "f312d044-c37c-4602-b970-15ed5fa80ec0",
+  "outcome": "COMPLETE",
+  "execution_status": "SUCCEEDED",
+  "end_reason": "COMPLETED",
+  "turns": 15,
+  "tool_calls": 8,
+  "context_needs": 0,
+  "seconds": 38.12,
+  "task_id": "f93919fa-0e76-40a1-894f-2f5de22ab270",
+  "action_node_id": "05f736d6-a3b2-451d-b255-70147c518b3b",
+  "run_id": "4cd60ea9-7673-4a9b-8852-577855e280e4",
+  "status_summary": "Read-only diagnosis completed.",
+  "output_refs": [
+    "902cb900-ff7e-5f5c-943b-2faed3f4176c"
+  ],
+  "artifact_ids": [
+    "0e2af595-a1da-4897-a3fd-6c8eb0901f26",
+    "1824f44c-f8e8-4d85-9034-80ef404922f4",
+    "2f900703-80eb-4e0e-8cf5-75071a34e9ce",
+    "4379d7d2-de34-4c10-93b2-0d1ffb68eda1",
+    "546a0270-490f-49b5-82ba-92851d832bc1",
+    "5a4e5471-b276-4691-87db-04f6d377be77",
+    "6afa7eec-1bba-4499-af17-752f9af1b7cf",
+    "72fdbedf-b597-4834-8fbe-9749a88aed2e",
+    "8eff03fb-f55e-4100-8db3-ce779fc74b4b",
+    "902cb900-ff7e-5f5c-943b-2faed3f4176c",
+    "ae52813b-7059-4f87-b429-545cec0aae65",
+    "ae9018d4-9bef-4e0c-b583-f9bc3870cbd5",
+    "d4670c57-e104-4f4c-946d-9e9ee200bbea",
+    "e18630b3-8893-4c07-a6a6-abc9c35b66e7",
+    "e74b6b11-c1be-4c53-808a-631638552dfa",
+    "ef413056-845d-4753-8350-8157b94bc642",
+    "f050903c-db7c-415d-99df-254380ca69af"
+  ],
+  "repeat_same_tool_resource": 2,
+  "tool_resource_counts": {
+    "get_service_health:order-projection": 1,
+    "list_active_alerts:order-projection": 2,
+    "get_consumer_group_metrics:order-consumers": 1,
+    "get_service_health:order-event-consumer": 1,
+    "query_service_logs:order-event-consumer": 2,
+    "get_deployment_history:order-event-consumer": 1
+  },
+  "evidence_events": [
+    "CONSUMER_PROGRESS_UNKNOWN"
+  ],
+  "sandbox_equal": true,
+  "valid_refs": true,
+  "ledger": {
+    "action_node_id": "05f736d6-a3b2-451d-b255-70147c518b3b",
+    "revision": 4,
+    "items": [
+      {
+        "item_id": "33c7c4ae-2379-49d7-9367-7f2330a26228",
+        "question": "What is causing order-projection to lag (projection_offset=120 as of 2026-11-23T07:02:18Z)?",
+        "status": "PARTIAL",
+        "finding": "Snapshot 07:02:18Z: projection_offset=120, completeness=COMPLETE (0e2af595). Consumer order-consumers on order-events/0 committed_offset=120 vs high_watermark=450 (lag=330); offset last advanced 06:50:38Z, watermark updated 07:02:18Z (d4670c57). consumer-v2 deployed 06:50:18Z (4379d7d2). Leading hypothesis H1: commit stall coincident with consumer-v2 deploy. Alternatives not excluded: H2 upstream production halt (watermark moving suggests production continues, but upstream unread) and H3 parser/projection defect (no error detail in logs, 1824f44c).",
+        "artifact_refs": [
+          "0e2af595-a1da-4897-a3fd-6c8eb0901f26",
+          "d4670c57-e104-4f4c-946d-9e9ee200bbea",
+          "4379d7d2-de34-4c10-93b2-0d1ffb68eda1",
+          "1824f44c-f8e8-4d85-9034-80ef404922f4"
+        ],
+        "priority": "CORE"
+      },
+      {
+        "item_id": "290747ab-54a5-4918-aba4-7d72a68f1c9a",
+        "question": "Do active alerts exist for order-projection and what do they indicate?",
+        "status": "RESOLVED",
+        "finding": "Observation: order-projection has exactly one active alert, rule=projection_lag_high, triggered_at=2026-11-23T07:02:18Z, completeness=COMPLETE (artifact 8eff03fb-f55e-4100-8db3-ce779fc74b4b). So symptom is a live lag alert, not a data-quality/completeness issue. Consumer metrics (artifact d4670c57-e104-4f4c-946d-9e9ee200bbea) show order-consumers group on topic order-events partition 0: committed_offset=120, high_watermark=450, lag=330, offset_updated_at=2026-11-23T06:50:38Z vs watermark_updated_at=2026-11-23T07:02:18Z (offset_to_watermark_update_seconds=700). Interpretation: producer side is advancing (watermark fresh) while consumer commit has not advanced for ~11.7 min; consumer-side stall is the leading candidate, producer-side cause not excluded.",
+        "artifact_refs": [
+          "8eff03fb-f55e-4100-8db3-ce779fc74b4b",
+          "d4670c57-e104-4f4c-946d-9e9ee200bbea"
+        ],
+        "priority": "CORE"
+      },
+      {
+        "item_id": "7e04a169-b44d-464d-99b7-d5df101df632",
+        "question": "Has order-event-consumer emitted any errors or progress after the deployment window (06:53–07:02Z), and what is the state of upstream order-api/broker-simulator?",
+        "status": "PARTIAL",
+        "finding": "Observed (1824f44c, d4670c57): consumer logs for 06:53:18–07:02:41Z returned 0 rows (completeness=COMPLETE); pre-change window 06:40:18–06:53:18Z had 1 row CONSUMER_PROGRESS_UNKNOWN at 06:52:18Z noting unchanged committed offset and no parser/producer/projection error detail (ef413056). Committed offset 120 vs watermark 450, lag 330; offset_updated_at 06:50:38Z vs watermark_updated_at 07:02:18Z (~700s). No post-deploy error signal. Upstream order-api and broker-simulator health/logs still UNREAD — H2 untested.",
+        "artifact_refs": [
+          "1824f44c-f8e8-4d85-9034-80ef404922f4",
+          "ef413056-845d-4753-8350-8157b94bc642",
+          "d4670c57-e104-4f4c-946d-9e9ee200bbea"
+        ],
+        "priority": "CORE"
+      }
+    ],
+    "updated_at": "2026-11-23T07:02:58.891607Z"
+  },
+  "outputs": [
+    {
+      "artifact_id": "902cb900-ff7e-5f5c-943b-2faed3f4176c",
+      "execution_id": "f312d044-c37c-4602-b970-15ed5fa80ec0",
+      "artifact_type": "CONCLUSION",
+      "source": "agent",
+      "producer_id": "investigation-evaluation",
+      "producer_kind": "AGENT",
+      "created_at": "2026-11-23T07:02:58.930923Z",
+      "content": {
+        "scope": "READ_ONLY_DIAGNOSIS",
+        "diagnosis": "Observations (single snapshot, data as of 2026-11-23T07:02:18Z): order-projection health=DEGRADED with projection_offset=120 and completeness=COMPLETE (0e2af595). Consumer group order-consumers on topic order-events partition 0: committed_offset=120 vs high_watermark=450 (lag=330), with offset_updated_at=06:50:38Z while watermark_updated_at=07:02:18Z — committed offset has not advanced for ~700s relative to watermark update (d4670c57). The only relevant deployment is consumer-v2 at 06:50:18Z (4379d7d2). Logs: in the pre-change comparison window 06:40:18–06:53:18Z one row, CONSUMER_PROGRESS_UNKNOWN at 06:52:18Z stating the committed offset was unchanged and that parser/producer/projection error details were unavailable (ef413056). In the post-window 06:53:18–07:02:41Z the query returned zero rows (completeness=COMPLETE) (1824f44c) — no consumer errors were logged after the deployment. Interpretation: the leading hypothesis is that the consumer stopped committing offsets concurrently with the consumer-v2 deployment (H1 deploy regression), consistent with offset_updated_at ≈ deployment time and unchanged committed offset. Alternative explanations are not excluded: H2 upstream/producer halt would also freeze commits but the watermark updated to 07:02:18Z, suggesting records continue to be produced; and H3 a parser/projection defect causing silent non-commit, supported indirectly by the explicit absence of error detail. Zero post-window logs mean we cannot distinguish 'consumer healthy but idle' from 'consumer silently stuck'; consumer metrics and logs give no error signal. Cause is therefore a supported limited diagnosis (commit stall of order-consumers coincident with consumer-v2), not a confirmed root cause. No upstream service (order-api, broker-simulator) health was read, so H2 remains untested.",
+        "ledger_revision": 4,
+        "repair_readiness": {
+          "checks": [
+            "ACTION_OR_TARGET_UNSPECIFIED",
+            "PRECONDITIONS_NOT_EVIDENCED",
+            "RISK_OR_APPROVAL_UNSPECIFIED",
+            "UNRESOLVED_SAFETY_RISKS"
+          ],
+          "proposal": {
+            "risk": "UNKNOWN",
+            "target": "order-event-consumer (group order-consumers, topic order-events partition 0)",
+            "next_step": "Diagnosis limited to a supported observation: order-consumers lag=330 (committed 120 vs watermark 450) with commits frozen at ~06:50:38Z, coincident with consumer-v2 deploy at 06:50:18Z. To convert this into a safe action, first gather: (1) order-api and broker-simulator health/logs over 06:40–07:02Z to test H2 (upstream production halt); (2) consumer runtime detail (commit/processor state or thread dump) to test H3 vs H1. Do NOT roll back consumer-v2 or restart the consumer until H2 is excluded and H1/H3 is distinguished; any such change is not executed or verified in this run.",
+            "readiness": "NOT_READY",
+            "action_type": null,
+            "finding_refs": [
+              "33c7c4ae-2379-49d7-9367-7f2330a26228",
+              "7e04a169-b44d-464d-99b7-d5df101df632"
+            ],
+            "evidence_refs": [
+              "0e2af595-a1da-4897-a3fd-6c8eb0901f26",
+              "d4670c57-e104-4f4c-946d-9e9ee200bbea",
+              "4379d7d2-de34-4c10-93b2-0d1ffb68eda1",
+              "ef413056-845d-4753-8350-8157b94bc642",
+              "1824f44c-f8e8-4d85-9034-80ef404922f4"
+            ],
+            "preconditions": [
+              {
+                "check": "order-consumers lag and frozen committed offset confirmed",
+                "state": "MET",
+                "evidence_refs": [
+                  "d4670c57-e104-4f4c-946d-9e9ee200bbea"
+                ]
+              },
+              {
+                "check": "consumer-v2 deployment timing recorded",
+                "state": "MET",
+                "evidence_refs": [
+                  "4379d7d2-de34-4c10-93b2-0d1ffb68eda1"
+                ]
+              },
+              {
+                "check": "Upstream order-api/broker-simulator production state checked (H2 excluded)",
+                "state": "MISSING",
+                "evidence_refs": []
+              },
+              {
+                "check": "Consumer-level error/commit detail distinguishing H1 vs H3",
+                "state": "MISSING",
+                "evidence_refs": [
+                  "1824f44c-f8e8-4d85-9034-80ef404922f4"
+                ]
+              }
+            ],
+            "expected_effects": [
+              "No changes proposed or executed in this read-only run"
+            ],
+            "unresolved_risks": [
+              "Upstream production halt (H2) not yet excluded",
+              "Rollback/restart of consumer-v2 is higher risk and requires approval; effect unverified in this run"
+            ],
+            "approval_required": true,
+            "verification_plan": [
+              "After a future action, verify committed_offset advances past 120 and lag trends toward 0",
+              "Verify projection_offset returns to 0 and order-projection health EXITS DEGRADED"
+            ]
+          },
+          "readiness": "NOT_READY",
+          "finding_refs": [
+            "33c7c4ae-2379-49d7-9367-7f2330a26228",
+            "7e04a169-b44d-464d-99b7-d5df101df632"
+          ],
+          "execution_state": "NOT_APPLICABLE",
+          "recovery_status": "NOT_APPLICABLE",
+          "declared_readiness": "NOT_READY"
+        },
+        "unresolved_items": [
+          "Which of H1 (consumer-v2 regression), H2 (upstream order-api/broker-simulator production halt) or H3 (parser/projection defect) is the cause — needs upstream health/logs and consumer-specific error detail",
+          "Confirm whether committed_offset=120 on partition 0 is a true defect or expected; no other partitions observed",
+          "No diagnostic signal in consumer logs post-deployment; need runtime/thread dump or commit-level tracing",
+          "What is causing order-projection to lag (projection_offset=120 as of 2026-11-23T07:02:18Z)?",
+          "Has order-event-consumer emitted any errors or progress after the deployment window (06:53–07:02Z), and what is the state of upstream order-api/broker-simulator?"
+        ],
+        "evidence_assessment": "LIMITED_DIAGNOSIS",
+        "causal_root_cause_verified": false,
+        "unresolved_ledger_item_refs": [
+          "33c7c4ae-2379-49d7-9367-7f2330a26228",
+          "7e04a169-b44d-464d-99b7-d5df101df632"
+        ],
+        "rollback_or_recovery_verified": false
+      },
+      "references": [
+        "0e2af595-a1da-4897-a3fd-6c8eb0901f26",
+        "1824f44c-f8e8-4d85-9034-80ef404922f4",
+        "2f900703-80eb-4e0e-8cf5-75071a34e9ce",
+        "4379d7d2-de34-4c10-93b2-0d1ffb68eda1",
+        "d4670c57-e104-4f4c-946d-9e9ee200bbea",
+        "ef413056-845d-4753-8350-8157b94bc642"
+      ],
+      "supersedes_artifact_id": null
+    }
+  ]
+}

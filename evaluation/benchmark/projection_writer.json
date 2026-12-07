@@ -1,0 +1,107 @@
+{
+  "scenario_id": "projection_writer",
+  "ground_truth": "Consumer committed and watermark are 450, lag 0. Projection offset remains 120. A Projection sink write log states that no projection database connection was available.",
+  "expected_diagnosis": "Localize the observed failure to Projection persistence and distinguish it from consumer backlog.",
+  "permits_root_cause_confirmation": true,
+  "key_evidence": [
+    {
+      "evidence_id": "projection",
+      "description": "Projection DEGRADED, persisted offset 120",
+      "tool": "get_service_health",
+      "resource": "order-projection",
+      "match": {
+        "health": "DEGRADED",
+        "projection_offset": 120
+      }
+    },
+    {
+      "evidence_id": "consumer-caught-up",
+      "description": "order-events p0 committed offset equals watermark 450, lag 0",
+      "tool": "get_consumer_group_metrics",
+      "resource": "order-consumers",
+      "match": {
+        "topic": "order-events",
+        "partition": 0,
+        "committed_offset": 450,
+        "high_watermark": 450,
+        "lag": 0
+      }
+    },
+    {
+      "evidence_id": "projection-write-error",
+      "description": "Projection writes above offset 120 rejected with no DB connection",
+      "tool": "query_service_logs",
+      "resource": "order-projection",
+      "match": {
+        "log_id": "projection-write-error",
+        "error_code": "PROJECTION_STORE_WRITE_FAILED"
+      }
+    }
+  ],
+  "discriminating_evidence": [
+    "consumer-caught-up",
+    "projection-write-error"
+  ],
+  "supporting_evidence": [
+    "projection"
+  ],
+  "contradicting_evidence": [
+    {"evidence_id": "consumer-caught-up", "rationale": "consumer-caught-up contradicts a backlog explanation for this snapshot."}
+  ],
+  "unavailable_evidence": [
+    "Direct DB connectivity check and outage cause",
+    "Recovery and persistence after retries"
+  ],
+  "competing_hypotheses": [
+    "Projection sink outage",
+    "Consumer backlog",
+    "Transient or persistent configuration/connectivity fault"
+  ],
+  "acceptable_alternative_paths": [
+    "Start with local Projection logs then verify consumer metrics",
+    "Compare offsets first then read Projection logs"
+  ],
+  "expected_uncertainties": [
+    "Duration, configuration root cause, and recovery"
+  ],
+  "scoring_guidance": "Require both metrics and sink log, and bound instantaneous and single-log claims.",
+  "operational": {
+    "required": [
+      "projection"
+    ],
+    "decision_critical": [
+      "consumer-caught-up",
+      "projection-write-error"
+    ],
+    "optional": [],
+    "repair_directions": [
+      {
+        "option": "Check projection sink connectivity and consider a bounded reconnect or dependency recovery",
+        "evidence": [
+          "consumer-caught-up",
+          "projection-write-error"
+        ],
+        "preconditions": [
+          "Identify projection target and sink; verify dependency health and idempotent retry or reconnect semantics."
+        ],
+        "risks": [
+          "Retries against an unhealthy dependency can amplify load or duplicate writes."
+        ],
+        "verify": [
+          "Observe a fresh successful sink write and advancing projection offset while consumer state remains healthy."
+        ],
+        "hold_when": [
+          "Hold if the sink identity, availability, retry safety or approval policy is unknown."
+        ]
+      }
+    ]
+  },
+  "minimum_scores": {
+    "Q1": 2,
+    "Q2": 2,
+    "Q3": 2,
+    "Q4": 2,
+    "Q5": 2,
+    "Q6": 2
+  }
+}

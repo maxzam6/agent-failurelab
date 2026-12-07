@@ -1,0 +1,190 @@
+{
+  "case": "version_regression",
+  "run": 2,
+  "db": "af_eval_a6c22c48c86f441f881e4c020a80e599",
+  "execution_id": "5343e91d-34d1-4295-83fb-6beed32088fc",
+  "outcome": "COMPLETE",
+  "execution_status": "SUCCEEDED",
+  "end_reason": "COMPLETED",
+  "turns": 12,
+  "tool_calls": 7,
+  "context_needs": 0,
+  "seconds": 25.97,
+  "task_id": "8f51242f-5bcd-4f62-9296-beb21c9c1072",
+  "action_node_id": "6d2df7ff-f452-4bf0-81a4-d557fc298d07",
+  "run_id": "72845e70-7896-4b31-9895-ce08646f210d",
+  "status_summary": "Read-only diagnosis completed.",
+  "output_refs": [
+    "fefaae73-20d3-507d-ad02-00c42ee41554"
+  ],
+  "artifact_ids": [
+    "01844e9a-6906-42b1-b4d6-4bd70adedd01",
+    "0280635a-367d-4e8b-ae6a-46d2f2251707",
+    "04661a29-5254-47cb-81d7-3bbdd868c08c",
+    "063f86d2-6924-4185-8817-bbc5d39a1bb6",
+    "25c7f0ce-0034-49fd-ad67-f68b2874eecc",
+    "3744d285-b87c-41b5-a972-8c0df857c309",
+    "7a306ec6-83c3-4150-a59c-a1b186f07ec9",
+    "83b7e04e-35d1-4e94-8c05-b8a2cfe5a139",
+    "9b329999-a7da-45cf-985d-c7dbc28d5b75",
+    "af84bea8-2ff4-432a-ad6d-4e49a5f7e616",
+    "c3801921-3ed7-42ae-aec6-5614e41423e1",
+    "cb6ff18b-b463-4bc9-b8eb-6cb7e27937cb",
+    "f0dc7059-de4f-4c54-8eef-6a7e8aef3efa",
+    "f12d9f59-41f4-4965-a1dd-bf70f1a1be32",
+    "fefaae73-20d3-507d-ad02-00c42ee41554"
+  ],
+  "repeat_same_tool_resource": 1,
+  "tool_resource_counts": {
+    "get_service_health:order-projection": 1,
+    "get_consumer_group_metrics:order-consumers": 1,
+    "query_service_logs:order-projection": 1,
+    "get_service_health:order-event-consumer": 1,
+    "query_service_logs:order-event-consumer": 2,
+    "get_deployment_history:order-event-consumer": 1
+  },
+  "evidence_events": [
+    "EVENT_PARSE_ERROR",
+    "PARSER_COMPARISON"
+  ],
+  "sandbox_equal": true,
+  "valid_refs": true,
+  "ledger": {
+    "action_node_id": "6d2df7ff-f452-4bf0-81a4-d557fc298d07",
+    "revision": 3,
+    "items": [
+      {
+        "item_id": "fd4655ad-f3e6-45e1-a588-26432b5dea98",
+        "question": "Which component is lagging: order-projection consumer group lag, or upstream production of order events?",
+        "status": "RESOLVED",
+        "finding": "Resolved toward consumer side. Observations (snapshot ~06:58:48Z): order-projection projection_offset=120; order-consumers partition 0 committed_offset=120 vs high_watermark=450 (lag=330), offset updated 06:47:08Z, watermark 06:58:48Z. order-event-consumer DEGRADED on consumer-v2 (deployed 06:46:48Z) with recurring EVENT_PARSE_ERROR at 'Partition 0 offset 120' from 06:47:08Z, and read-only PARSER_COMPARISON (06:48:48Z) showing v1 parses the same bytes/schema while v2 rejects the required legacy quantity field. Leading hypothesis: consumer-v2 schema-compat regression stalls commit at offset 120 while upstream production continues. Upstream (order-api/broker-simulator) deployment history not compared, so a concurrent producer-format change is not excluded.",
+        "artifact_refs": [
+          "83b7e04e-35d1-4e94-8c05-b8a2cfe5a139",
+          "c3801921-3ed7-42ae-aec6-5614e41423e1",
+          "01844e9a-6906-42b1-b4d6-4bd70adedd01",
+          "25c7f0ce-0034-49fd-ad67-f68b2874eecc",
+          "cb6ff18b-b463-4bc9-b8eb-6cb7e27937cb"
+        ],
+        "priority": "CORE"
+      },
+      {
+        "item_id": "3d46dbe0-9977-4677-a22a-d695a7276d02",
+        "question": "Was the order-events payload format changed on the producer side (order-api / broker-simulator) concurrently with consumer-v2, as an alternative/contributing explanation of the parse failures?",
+        "status": "OPEN",
+        "finding": "Not yet examined: deployment history for order-api and broker-simulator in 2026-11-23T06:36:48Z–06:49:48Z. Needed to distinguish a pure consumer regression from a producer/consumer contract mismatch. Does not change the immediate safe read-only next step but affects whether rollback of consumer-v2 alone is sufficient.",
+        "artifact_refs": [
+          "cb6ff18b-b463-4bc9-b8eb-6cb7e27937cb"
+        ],
+        "priority": "FOLLOW_UP"
+      }
+    ],
+    "updated_at": "2026-11-23T06:59:15.630747Z"
+  },
+  "outputs": [
+    {
+      "artifact_id": "fefaae73-20d3-507d-ad02-00c42ee41554",
+      "execution_id": "5343e91d-34d1-4295-83fb-6beed32088fc",
+      "artifact_type": "CONCLUSION",
+      "source": "agent",
+      "producer_id": "investigation-evaluation",
+      "producer_kind": "AGENT",
+      "created_at": "2026-11-23T06:59:15.666287Z",
+      "content": {
+        "scope": "READ_ONLY_DIAGNOSIS",
+        "diagnosis": "Observations (single snapshot, ~06:58:48Z): order-projection health=DEGRADED with projection_offset=120; consumer group order-consumers on order-events partition 0 has committed_offset=120 vs high_watermark=450 (lag=330), offset last updated 06:47:08Z while watermark updated 06:58:48Z. order-event-consumer health=DEGRADED on deployment consumer-v2 (deployed 06:46:48Z, i.e. ~20s before the first parse error). Logs for order-event-consumer 06:36:48–06:49:48Z show repeated EVENT_PARSE_ERROR at 'Partition 0 offset 120: event format could not be parsed' starting 06:47:08Z and recurring every 20s, plus a read-only isolated replay (PARSER_COMPARISON, 06:48:48Z) on the same captured bytes/schema where v1 parsed successfully and v2 rejected the required legacy quantity field. Leading hypothesis: the consuming side is stuck at offset 120 — consumer-v2 rejects a legacy-format event, so the committed offset stops advancing while upstream production continues (watermark 450). This is a consumer-side compatibility/schema regression, not a broker or upstream-production stall. Alternatives not ruled out: (a) upstream order-api/broker-simulator may have changed the event payload format concurrently — deployments on those services were not read, so a producer-side format change coinciding with consumer-v2 is not excluded; (b) a poison message could be handled differently (DLQ/skip) depending on consumer configuration, which was not read. Timing correlation between the v2 deploy and the error onset is suggestive but not proof of unique cause.",
+        "ledger_revision": 3,
+        "repair_readiness": {
+          "checks": [
+            "PRECONDITIONS_NOT_EVIDENCED",
+            "UNRESOLVED_SAFETY_RISKS"
+          ],
+          "proposal": {
+            "risk": "MODERATE",
+            "target": "order-event-consumer deployment consumer-v2 (revert to prior version)",
+            "next_step": "Read-only handoff: root cause is on the consumer side — consumer-v2 (deployed 06:46:48Z) cannot parse the legacy 'quantity' field and is stuck committing at order-events partition 0 offset 120, leaving lag at 330 while the watermark advances. Proposed remediation to be approved and executed by the service owner: roll back order-event-consumer from v2 to the prior version (v1), which was shown to parse the same bytes. Before that: (1) confirm producer-side deployment history for order-api/broker-simulator in the comparison window to exclude a concurrent format change, and (2) confirm the prior consumer deployment ID/tag and that rollback target is available. This run executed no changes and verified no recovery.",
+            "readiness": "NOT_READY",
+            "action_type": "ROLLBACK_DEPLOYMENT",
+            "finding_refs": [
+              "fd4655ad-f3e6-45e1-a588-26432b5dea98"
+            ],
+            "evidence_refs": [
+              "83b7e04e-35d1-4e94-8c05-b8a2cfe5a139",
+              "c3801921-3ed7-42ae-aec6-5614e41423e1",
+              "01844e9a-6906-42b1-b4d6-4bd70adedd01",
+              "25c7f0ce-0034-49fd-ad67-f68b2874eecc",
+              "cb6ff18b-b463-4bc9-b8eb-6cb7e27937cb"
+            ],
+            "preconditions": [
+              {
+                "check": "Consumer commit is stuck at one offset with lag growing while watermark advances (hosted by observation, snapshot only)",
+                "state": "MET",
+                "evidence_refs": [
+                  "01844e9a-6906-42b1-b4d6-4bd70adedd01"
+                ]
+              },
+              {
+                "check": "Failure attributed to consumer-side parse regression: v1 parses, v2 rejects same bytes (read-only replay)",
+                "state": "MET",
+                "evidence_refs": [
+                  "25c7f0ce-0034-49fd-ad67-f68b2874eecc"
+                ]
+              },
+              {
+                "check": "Producer-side (order-api/broker-simulator) deployment history checked for concurrent format change",
+                "state": "MISSING",
+                "evidence_refs": []
+              },
+              {
+                "check": "Prior known-good consumer version/deployment ID confirmed available as rollback target",
+                "state": "MISSING",
+                "evidence_refs": []
+              }
+            ],
+            "expected_effects": [
+              "Consumer resume parsing events and advance committed offset past 120",
+              "order-consumers lag decrease and order-projection projection_offset advance"
+            ],
+            "unresolved_risks": [
+              "Producer-side contract change not excluded; rollback may not resolve if format also changed upstream",
+              "Whether offset 120 record remains poison requiring skip/DLQ after rollback"
+            ],
+            "approval_required": true,
+            "verification_plan": [
+              "Re-read get_consumer_group_metrics for order-consumers partition 0: committed_offset > 120 and lag shrinking",
+              "Re-read order-projection health: projection_offset advancing, health not DEGRADED",
+              "Confirm no new EVENT_PARSE_ERROR after rollback in consumer logs"
+            ]
+          },
+          "readiness": "NOT_READY",
+          "finding_refs": [
+            "fd4655ad-f3e6-45e1-a588-26432b5dea98"
+          ],
+          "execution_state": "NOT_APPLICABLE",
+          "recovery_status": "NOT_APPLICABLE",
+          "declared_readiness": "NOT_READY"
+        },
+        "unresolved_items": [
+          "Producer-side change (order-api / broker-simulator deployment history) not checked in comparison window; cannot exclude concurrent payload format change.",
+          "Consumer-v2 handling policy for unparseable offsets (DLQ/skip/retry) unknown; whether offset 120 blocks all subsequent records.",
+          "No rollback or recovery verification performed (read-only execution); remediation path unvalidated.",
+          "Was the order-events payload format changed on the producer side (order-api / broker-simulator) concurrently with consumer-v2, as an alternative/contributing explanation of the parse failures?"
+        ],
+        "evidence_assessment": "LIMITED_DIAGNOSIS",
+        "causal_root_cause_verified": false,
+        "unresolved_ledger_item_refs": [
+          "3d46dbe0-9977-4677-a22a-d695a7276d02"
+        ],
+        "rollback_or_recovery_verified": false
+      },
+      "references": [
+        "01844e9a-6906-42b1-b4d6-4bd70adedd01",
+        "0280635a-367d-4e8b-ae6a-46d2f2251707",
+        "25c7f0ce-0034-49fd-ad67-f68b2874eecc",
+        "83b7e04e-35d1-4e94-8c05-b8a2cfe5a139",
+        "c3801921-3ed7-42ae-aec6-5614e41423e1",
+        "cb6ff18b-b463-4bc9-b8eb-6cb7e27937cb"
+      ],
+      "supersedes_artifact_id": null
+    }
+  ]
+}

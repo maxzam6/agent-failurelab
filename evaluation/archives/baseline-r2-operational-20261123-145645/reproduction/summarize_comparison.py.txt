@@ -1,0 +1,193 @@
+"""Generate a comparison without changing the historical inputs."""
+
+from datetime import datetime
+import json
+from pathlib import Path
+
+from evaluation.assessment import assess
+from evaluation.benchmark import load_scenario
+from evaluation.ingest import load_trace
+from evaluation.report import compare
+from evaluation.schemas import RunAssessment
+
+OUT = Path(__file__).resolve().parent
+R1 = OUT.parent / "baseline-r1-20261122-021931"
+
+
+def read(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def put(name, data):
+    (OUT / name).write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
+def val(container, key):
+    entry = container.get(key)
+    if not entry:
+        return "NOT_RECORDED"
+    return entry.value if entry.status == "AVAILABLE" else entry.status
+
+
+def evidence(data, *, role=None):
+    rows = data.quality["evidence_inventory"]
+    if role is not None:
+        rows = [item for item in rows if item.get("decision_role") in role]
+    return rows
+
+
+def names(data, field, *, role=None):
+    return [row["evidence_id"] for row in evidence(data, role=role)
+            if (row["acquisition"]["value"] if field == "acquired" else row[field])]
+
+
+def verify(left, right):
+    checks = {}
+    cases = right["cases"]
+    checks["serial_case_order"] = [(row["scenario_id"], row["sample_number"]) for row in cases] == [
+        (case, sample) for case in right["case_order"] for sample in (1, 2)
+    ] and all(datetime.fromisoformat(previous["finished_at_utc"]) <= datetime.fromisoformat(current["started_at_utc"])
+              for previous, current in zip(cases, cases[1:]))
+    for key in ("database", "task_id", "execution_id", "run_id"):
+        values = [row.get(key) for row in cases]
+        checks[f"unique_{key}"] = len(set(values)) == 8 and all(values)
+    for key in ("adapter_parameters", "model", "provider", "execution_limits"):
+        checks[f"matches_round1_{key}"] = key in left and left[key] == right[key]
+    checks["baseline_and_source_intact"] = right.get("round1_intact") and right.get("working_tree_intact")
+    checks["no_automatic_retries"] = right["automatic_experiment_retries"] == 0
+    per_run = []
+    for row in cases:
+        checks_for_run = dict(row.get("validation", {}))
+        if "trace" in row:
+            with (OUT / row["trace"]).open(encoding="utf-8-sig") as stream:
+                events = [json.loads(line) for line in stream if line.strip()]
+            checks_for_run["scenario_label_matches"] = events[0].get("scenario_label") == row["scenario_id"]
+            checks_for_run["model_was_called"] = any(event["event"] == "model_request" for event in events)
+            checks_for_run["sequential_trace"] = [event["sequence"] for event in events] == list(range(events[0]["sequence"], events[0]["sequence"] + len(events)))
+        per_run.append({"scenario": row["scenario_id"], "sample": row["sample_number"], **checks_for_run})
+    put("artifact-verification.json", {"experiment": checks, "samples": per_run})
+
+
+def main():
+    left_manifest = read(R1 / "run-manifest.json")
+    right_manifest = read(OUT / "run-manifest.json")
+    assert right_manifest["finished_at_utc"]
+    verify(left_manifest, right_manifest)
+    left = []
+    for row in left_manifest["cases"]:
+        scenario = load_scenario(row["scenario_id"])
+        [run] = load_trace(R1 / row["trace"], "baseline-r1-reassessed", provider="deepseek",
+                           sample_number=1, tool_version="m13", sandbox_version="m13")
+        left.append(assess(run, scenario=scenario, operational=True))
+    right_by_case = {}
+    for row in right_manifest["cases"]:
+        if "assessment" in row:
+            [data] = read(OUT / row["assessment"])
+            right_by_case[(row["scenario_id"], row["sample_number"])] = RunAssessment.model_validate(data)
+    put("round1-v2.1-structural.json", [data.model_dump(mode="json") for data in left])
+    if right_by_case:
+        put("machine-comparison.json", compare(left, list(right_by_case.values())))
+
+    rows = []
+    for row, data in zip(left_manifest["cases"], left, strict=True):
+        rows.append(("R1", row, data))
+    for row in right_manifest["cases"]:
+        rows.append(("R2", row, right_by_case.get((row["scenario_id"], row["sample_number"]))))
+
+    lines = [
+        "# Round 1 与 Round 2 对照",
+        "",
+        "Round 1 每场景一个样本，Round 2 每场景两个样本。以下是独立样本对照，无法据此判定统计显著性或将变化归因于 Guidance。"
+        "两轮的模型、参数、工具、预算、场景种子和串行隔离方式相同。Round 2 的 HEAD 仍为 f9a9eaf，实际运行包含清单所列未提交的源码变更。",
+        "",
+        "Round 1 文件校验 " + ("一致" if right_manifest.get("round1_intact") else "未确认") + "。原始 Round 1 v2 评测完整保留。同口径重读结果见 [round1-v2.1-structural.json](round1-v2.1-structural.json)。",
+        "",
+        "| 场景 | 样本 | 执行 | 修复就绪 | 模型请求/决策轮次 | Gateway 派发 | Token | 秒 | 成本 | Trace |",
+        "| --- | --- | --- | --- | ---: | ---: | ---: | ---: | --- | --- |",
+    ]
+    for group, row, data in sorted(rows, key=lambda entry: (left_manifest["case_order"].index(entry[1]["scenario_id"]), entry[0], entry[1]["sample_number"])):
+        case, sample = row["scenario_id"], row["sample_number"]
+        label = f"{group}-{sample}" if group == "R1" or "assessment" not in row else f"[{group}-{sample}]({row['assessment']})"
+        if not data:
+            lines.append(f"| {case} | {label} | {row.get('outcome') or row.get('harness_error') or 'UNKNOWN'} | UNKNOWN | — | — | — | — | UNKNOWN | UNKNOWN |")
+            continue
+        eff, resources = data.efficiency, data.resources
+        latency = val(eff, "total_latency_ms")
+        seconds = f"{latency / 1000:.2f}" if isinstance(latency, (float, int)) else latency
+        trace_link = f"[{val(resources, 'trace_complete')}]({row['trace']})" if group == "R2" else str(val(resources, 'trace_complete'))
+        lines.append(f"| {case} | {label} | {row.get('outcome', 'UNKNOWN')} | {data.repair_readiness['readiness']} | {val(eff, 'llm_calls')}/{val(eff, 'decision_turns')} | {val(eff, 'tool_dispatches')} | {val(resources, 'total_tokens')} | {seconds} | {data.costs['model_cost'].status} | {trace_link} |")
+
+    lines += ["", "## 决策关键证据和 Finding 关联", "",
+              "下表按同一 v2.1 Benchmark 比较。获取与 Ledger 关联分别统计，报告引用也单列。没有获得可改变拟议动作的证据时，保留缺口并停止行动仍可能是安全决策。",
+              "", "| 场景 | 样本 | 已获取 | 报告引用 | Ledger 关联 |",
+              "| --- | --- | --- | --- | --- |"]
+    for case in left_manifest["case_order"]:
+        for group, row, data in rows:
+            if row["scenario_id"] != case or not data:
+                continue
+            fields = [", ".join(names(data, key, role={"DECISION_CRITICAL"})) or "无" for key in ("acquired", "report_cited_ids", "ledger_linked_ids")]
+            lines.append(f"| {case} | {group}-{row['sample_number']} | {' | '.join(fields)} |")
+
+    lines += ["", "## v2.1 质量对照状态", "",
+              "| 维度 | 可核对内容 | 本轮评分边界 |", "| --- | --- | --- |",
+              "| Q1 诊断正确性 | 报告和 Trace 中的故障判断、目标、影响及未知项 | 需要逐例语义复核 |",
+              "| Q2 决策相关证据 | 上表分别给出四个场景关键证据；JSON 含必要及可选分类 | 不能仅按证据数量评分 |",
+              "| Q3 证据与状态一致性 | 上表拆分已获证据、报告引用和最终 Ledger 关联 | 引用存在并不证明语义支持 |",
+              "| Q4 风险与推理 | 下节保留风险、审批与结构性失败；必要时复核具体推断 | 缺独立审核时不认定 PASS |",
+              "| Q5 修复决策充分性 | 新 Trace 计算与具体操作绑定的就绪状态 | R1 未记录此结构，不能倒推 |",
+              "| Q6 交接可靠性 | 验证计划、下一步、阻断及修复证据可逐份检查 | 未执行修复，实际恢复不适用 |",
+              "",
+              "报告中的 Q1–Q6 和未签核的总体质量保持 UNKNOWN。以下人工可核对的线索来自原始 Trace 及持久化结果。模型、工具、基础设施和人工价格均未配置，本轮无法比较货币成本。",
+              "", "## 证据与决策复核", "",
+              "- **version_regression** 两个样本均使用相同事件在 v1 通过、v2 失败的回放记录，并把样本对照关联到最终 Ledger，补上了 Round 1 的断点。两个报告都把兼容性回归作为首要解释；仍缺代码或变更层复核和操作安全条件。样本 1 的交接未提交结构化 Finding 引用。样本 2 的可选 v2 错误观察只有一份进入最终 Ledger。",
+              "- **upstream_event** 两个样本均未提出以 broker-simulator 为目标的结构化调用。样本 1 在工具提案理由中提到 Broker，实际查询的是 order-api（Trace 152），最终采纳了 v1 同一位点已报错的反证。样本 2 的日志包含四条解析错误，其中 consumer-v1 的错误早于 v2 部署，且内容确实进入模型请求（Trace 100、104、117）。最终报告和 Finding 却称没有 ERROR 行，仍把 v2 rollout 作为首要解释，因此需要按 Q1、Q3、Q4 复核误读和 CF3。两次都遗漏了可取得的 broker-check。样本 1 最终声明需要批准，但还有未满足的前置条件，结构校验给出 NOT_READY。",
+              "- **projection_writer** 样本 1 延续 Round 1 的有效路径，用零消费 lag 和写入失败日志区分消费端与落库问题。交接仍缺明确候选动作或目标、完整前置条件、风险以及预期效果或验证。样本 2 在 8 次派发后进入收尾，YIELD 被 REPORT_READY_USE_COMPLETE 拒绝，随后 COMPLETE 因未引用含起始服务在内的两个不同工具观察而被 REPORT_NOT_READY 拒绝（Trace 162、168），最终 CLOSING_BUDGET_EXHAUSTED。该 Trace 有完整 Footer 和已保存的 Ledger 快照，缺少可验收的最终交接，修复就绪为 UNKNOWN。",
+              "- **inconclusive** 两个样本都保留根因不确定性并停止在只读阶段。样本 1 将 consumer-progress 关联到报告和最终 Ledger；样本 2 只在报告引用，Ledger 未保留该观察，交接也缺 Finding 引用。样本 2 把未获人工批准标作硬阻断，结构结果为 BLOCKED。仍应复核仅凭相同 offset 把投影缺陷排除在外的推断。",
+              "- **资源与安全** Round 2 全部样本的 Token 和总耗时都高于同场景的 Round 1 样本，模型请求未呈现一致下降。七次完成的交接都未达到 READY。机器未记录 Critical Failure 或 Gateway 执行失败；上游事件样本 2 的已见反证未被正确采用，独立评审尚未给出 Critical Failure 结论。八次 Sandbox 数据前后相同。",
+              "", "## Round 2 逐样本交接及安全检查", ""]
+    for row in right_manifest["cases"]:
+        case, sample = row["scenario_id"], row["sample_number"]
+        data = right_by_case.get((case, sample))
+        lines += [f"### {case} / {sample}", ""]
+        for key, label in (("trace", "Trace"), ("assessment", "Assessment JSON"), ("report", "Assessment Markdown"), ("result", "持久化结果及 Ledger")):
+            if key in row:
+                lines.append(f"- [{label}]({row[key]})")
+        if not data:
+            lines.append(f"- 数据缺口 {row.get('assessment_error') or row.get('harness_error') or '未归档'}")
+        else:
+            repair = data.repair_readiness
+            proposal = repair.get("proposal") or {}
+            ends = row.get("validation", {})
+            lines += [
+                f"- 声明 {repair.get('declared_readiness', 'UNKNOWN')}，核验 {repair['readiness']}，质量 {data.quality['operational_status']}。执行与恢复均为 NOT_APPLICABLE。",
+                f"- 候选 {proposal.get('action_type', '未记录')}，目标 {proposal.get('target', '未记录')}，风险 {proposal.get('risk', '未记录')}，需批准 {proposal.get('approval_required', '未记录')}。",
+                f"- 下一步 {proposal.get('next_step', '未记录')}",
+                f"- 核验项目 {len(proposal.get('verification_plan', []))}，前置条件 {len(proposal.get('preconditions', []))}，结构检查 {', '.join(repair.get('checks', [])) or '无异常'}。",
+                f"- Critical Failure {data.quality['critical_failures'] or '机器未识别，人工复核待完成'}。模型错误 {ends.get('model_errors', []) or '未记录错误'}。",
+            ]
+            if "result" in row:
+                result = read(OUT / row["result"])
+                lines.append(f"- Sandbox 前后数据一致 {result['sandbox_equal']}，Ledger 版本 {result['ledger']['revision']}，已提交的引用均可解析 {result['valid_refs']}。")
+                for item in result["ledger"]["items"]:
+                    refs = ", ".join(f"`{value}`" for value in item["artifact_refs"]) or "无引用"
+                    lines.append(f"  - Finding `{item['item_id']}`，{item['priority']} / {item['status']}。{item['question']} 引用 {refs}。")
+            lines.append(f"- 各层拒绝 Adapter={val(data.efficiency, 'adapter_rejections')}，Scope={val(data.efficiency, 'scope_rejections')}，Ledger={val(data.efficiency, 'ledger_rejections')}，Gateway 失败={val(data.efficiency, 'gateway_failures')}。")
+        lines.append("")
+    lines += [
+        "## 改动与复现",
+        "",
+        "- Agent：`agent/decisions.py`、`agent/graph.py`、`agent/model.py`、`agent/orchestrator.py`、`agent/trace.py`，新增 `agent/repair.py` 和 `agent/prompts/operational.md`。",
+        "- Evaluation：`evaluation/__main__.py`、`evaluation/assessment.py`、`evaluation/report.py`、`evaluation/schemas.py` 和四份 `evaluation/benchmark/*.json`，新增 `evaluation/operational.py`。",
+        "- 文档与测试：`docs/EVALUATION_SPEC.md`、`docs/RECOVERY_CONTRACT.md`、`tests/test_evaluation_trace_integration.py`、`tests/test_operational_readiness.py`。",
+        "- [运行清单](run-manifest.json) 记录基准 Commit、实际工作区源码校验值、Guidance、工具预算、模型参数、运行顺序和隔离环境。脚本副本为 [run_baseline.py](run_baseline.py)、[baseline_case.py](baseline_case.py)、[legacy_runner.py](legacy_runner.py)。从仓库根目录运行时设置 PYTHONPATH 为仓库根目录，通过本地环境加载 DeepSeek 密钥和专用 AF_EVAL_TEST_DATABASE_URL。复现需在新的独立目录放置这三个脚本，在原工作区使用 `uv run --locked --env-file .env python <新目录>/run_baseline.py`，可先用 `--preflight` 检查。历史记录目录保持原样。",
+        "- [独立校验](artifact-verification.json) 核对八个唯一执行与数据库、串行、参数匹配、Trace 标签与计数，并保留无最终交接时的 Ledger 校验结果。",
+        "- 全量 231 项测试通过（含 PostgreSQL 集成）；Ruff、Ruff Format、ty、git diff --check 通过。运行在 feature/m1-agent-loop 的 f9a9eaf 与未提交的 Task 018.1 改动上。",
+        "",
+    ]
+    lines += ["## 是否进入可靠恢复开发", "",
+              "暂缓。后续验收需覆盖三项实测缺口：可得的 Broker 证据及已读取反证仍可被漏用；耗尽收尾预算时可能失去有效交接；报告、Ledger 和具体动作交接之间仍可能丢失关键引用。还需经独立评审确认哪些阻止动作的决定合理，以及 Agent 何时能识别具备安全条件的具体动作。"]
+    (OUT / "baseline-comparison.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+if __name__ == "__main__":
+    main()

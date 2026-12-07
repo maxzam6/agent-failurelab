@@ -1,0 +1,3 @@
+*.trace.jsonl -text whitespace=cr-at-eol
+*.py.txt -text whitespace=cr-at-eol
+legacy_runner.py.txt whitespace=cr-at-eol,-blank-at-eof
