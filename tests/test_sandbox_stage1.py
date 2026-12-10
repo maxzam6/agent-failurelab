@@ -16,6 +16,7 @@ import pytest
 import uvicorn
 from clock_timeline import TEST_UTC
 from fastapi.encoders import jsonable_encoder
+from sandbox_write_fixture import InjectedFailure, create_test_app
 from sqlalchemy import select
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session, sessionmaker
@@ -42,7 +43,7 @@ from sandbox.models import (
     queue_partitions,
     services,
 )
-from sandbox.operations import BusinessRequest, InjectedFailure, create_test_app
+from sandbox.operations import BusinessRequest
 from sandbox.scenario import CONSUMER, GROUP, PROJECTION, TOPIC
 from sandbox.simulation import Scenario, progress, seed_stage1, tick
 

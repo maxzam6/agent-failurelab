@@ -6,16 +6,22 @@ actor_id 是应用认证后注入的可信身份，不能从模型输出或请�
 
 import asyncio
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import timedelta
 from typing import Literal, TypeVar
-from uuid import UUID, uuid4
+from uuid import UUID, uuid4, uuid5
 
+from pydantic import JsonValue
 from sqlalchemy import func, select, text
 from sqlalchemy.exc import NoResultFound
 from sqlalchemy.orm import Session, sessionmaker
 
-from runtime.authority import AuthorityDecision, OperationAuthority, untrusted_decision
+from runtime.authority import (
+    AuthorityDecision,
+    OperationAuthority,
+    Principal,
+    untrusted_decision,
+)
 from runtime.clock import RuntimeClock
 from runtime.database import same_database
 from runtime.models import (
@@ -23,10 +29,27 @@ from runtime.models import (
     ArtifactRow,
     DependencyRow,
     LedgerRow,
+    PermissionEventRow,
+    PermissionStateRow,
     PlanRow,
     ResultRow,
     RevisionRow,
     TaskRow,
+)
+from runtime.permission_models import Snapshot
+from runtime.preflight_review import RECAPTURE
+from runtime.read_receipt import (
+    RECEIPT_EVENT,
+    ReadReceiptResponse,
+    create_receipt,
+    source_digest,
+)
+from runtime.redaction import configured_secrets
+from runtime.repair_claims import (
+    CLAIM_ADJUDICATION_EVENT,
+    CLAIM_RECEIPT_PURPOSE,
+    ClaimAdjudication,
+    ClaimAuditEvent,
 )
 from runtime.repositories import (
     ActionNodeRepository,
@@ -51,6 +74,7 @@ from runtime.result_store import (
     LedgerRevisionConflict,
     LedgerUpdate,
     ReferenceError,
+    RepairSource,
     ResultBlock,
     WorkerCleanupTimeout,
     WriterLease,
@@ -722,6 +746,302 @@ class PostgresRuntime:
 
         return await self._run(work)
 
+    async def read_repair_source(
+        self, *, task_id: UUID, action_node_id: UUID, execution_id: UUID
+    ) -> RepairSource:
+        def work(session: Session) -> RepairSource:
+            session.execute(
+                text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            )
+            return self._repair_source(session, task_id, action_node_id, execution_id)
+
+        return await self._run(work)
+
+    @staticmethod
+    def _invalid_artifact_ids(
+        session: Session,
+        task_id: UUID,
+        action_node_id: UUID,
+        artifacts: Sequence[ArtifactRow],
+    ) -> set[UUID]:
+        invalid = {
+            ref
+            for ref in session.scalars(
+                select(ArtifactRow.supersedes_artifact_id)
+                .join(ResultRow)
+                .where(
+                    ResultRow.action_node_id == action_node_id,
+                    ArtifactRow.supersedes_artifact_id.in_(
+                        [artifact.artifact_id for artifact in artifacts]
+                    ),
+                )
+            )
+            if ref is not None
+        }
+        captures = {
+            artifact.artifact_id: ref
+            for artifact in artifacts
+            if isinstance(artifact.content, dict)
+            and isinstance(capture := artifact.content.get("preflight_capture"), dict)
+            and isinstance(ref := capture.get("capture_ref"), str)
+        }
+        if captures:
+            capture_ref = PermissionEventRow.data["capture_ref"].astext
+            invalidated = set(
+                session.scalars(
+                    select(capture_ref).where(
+                        PermissionEventRow.task_id == task_id,
+                        PermissionEventRow.kind == "PREFLIGHT_EVENT_REVIEW",
+                        PermissionEventRow.data["review"]["reason"].astext == RECAPTURE,
+                        capture_ref.in_(set(captures.values())),
+                    )
+                )
+            )
+            invalid.update(
+                ref for ref, capture in captures.items() if capture in invalidated
+            )
+        permission = session.get(PermissionStateRow, task_id)
+        if permission is not None and (record := permission.state.get("snapshot")):
+            snapshot = Snapshot.model_validate(record)
+            invalid.update(snapshot.revoked_evidence)
+            if snapshot.capture_artifact_id and permission.state.get(
+                "invalidated_snapshot_id"
+            ) == str(snapshot.snapshot_id):
+                invalid.add(snapshot.capture_artifact_id)
+        return invalid
+
+    def _repair_source(
+        self, session: Session, task_id: UUID, action_node_id: UUID, execution_id: UUID
+    ) -> RepairSource:
+        action = self._action(session, action_node_id, task_id, lock=False)
+        ledger = LedgerRepository(session).get(action_node_id)
+        executions = ResultRepository(session).for_action(action_node_id, execution_id)
+        artifacts = ArtifactRepository(session).for_action(action_node_id, execution_id)
+        invalid = self._invalid_artifact_ids(
+            session, task_id, action_node_id, artifacts
+        )
+        audit = session.scalars(
+            select(PermissionEventRow)
+            .where(
+                PermissionEventRow.task_id == task_id,
+                PermissionEventRow.data["repair_execution_id"].astext
+                == str(execution_id),
+                PermissionEventRow.data["action_node_id"].astext == str(action_node_id),
+                PermissionEventRow.kind.in_((RECEIPT_EVENT, CLAIM_ADJUDICATION_EVENT)),
+            )
+            .order_by(PermissionEventRow.sequence)
+        ).all()
+        return RepairSource(
+            action=ActionNode.model_validate(action),
+            ledger=ActionLedger.model_validate(ledger),
+            execution=ResultBlock.model_validate(executions[0]) if executions else None,
+            artifacts=[Artifact.model_validate(artifact) for artifact in artifacts],
+            invalid_artifact_ids=invalid,
+            claim_receipts=[
+                ClaimAuditEvent.model_validate(row, from_attributes=True)
+                for row in audit
+                if row.kind == RECEIPT_EVENT
+            ],
+            claim_adjudications=[
+                ClaimAuditEvent.model_validate(row, from_attributes=True)
+                for row in audit
+                if row.kind == CLAIM_ADJUDICATION_EVENT
+            ],
+        )
+
+    @staticmethod
+    def _append_claim_event(
+        session, task_id, action_node_id, execution_id, kind, event_id, at, data
+    ):
+        # Caller holds the Task lock used by PermissionRuntime's event sequence.
+        sequence = (
+            session.scalar(
+                select(func.max(PermissionEventRow.sequence)).where(
+                    PermissionEventRow.task_id == task_id
+                )
+            )
+            or 0
+        )
+        session.add(
+            PermissionEventRow(
+                event_id=event_id,
+                task_id=task_id,
+                kind=kind,
+                sequence=sequence + 1,
+                occurred_at=at,
+                data={
+                    "repair_execution_id": str(execution_id),
+                    "action_node_id": str(action_node_id),
+                    **data,
+                },
+            )
+        )
+        permission_state = session.get(PermissionStateRow, task_id)
+        if permission_state is not None:
+            permission_state.state = {
+                **permission_state.state,
+                "sequence": sequence + 1,
+            }
+
+    async def read_claim_evidence(
+        self,
+        *,
+        task_id: UUID,
+        action_node_id: UUID,
+        execution_id: UUID,
+        artifact_id: UUID,
+        principal: Principal,
+        tool_call_id: str,
+    ) -> ReadReceiptResponse:
+        """Authenticated application read scoped to a current Investigation execution."""
+        if (
+            principal.actor_id != self.actor_id
+            or principal.role != "INVESTIGATION_AGENT"
+        ):
+            raise PermissionError("Investigation principal required")
+
+        def work(session: Session) -> ReadReceiptResponse:
+            self._task(session, task_id, lock=True)
+            action = self._action(session, action_node_id, task_id, lock=False)
+            if action.latest_execution_id != execution_id or action.action_type not in {
+                "DIAGNOSE",
+                "INVESTIGATE",
+            }:
+                raise ReferenceError("Investigation execution unavailable")
+            rows = ArtifactRepository(session).for_action(
+                action_node_id, execution_id, artifact_ids=(artifact_id,)
+            )
+            if not rows or rows[0].artifact_type not in {"OBSERVATION", "EVIDENCE"}:
+                raise ReferenceError("Investigation evidence unavailable")
+            row = rows[0]
+            receipt_id = uuid4()
+            now = self.clock.utc_now()
+            receipt, response = create_receipt(
+                receipt_id=receipt_id,
+                task_id=task_id,
+                request_id=action_node_id,
+                challenge_id=execution_id,
+                principal=principal,
+                artifact_id=artifact_id,
+                tool_call_id=tool_call_id,
+                created_at=now,
+                source=row.source,
+                content=row.content,
+                kind="TEXT_EXCERPT",
+                secrets=configured_secrets(),
+            )
+            self._append_claim_event(
+                session,
+                task_id,
+                action_node_id,
+                execution_id,
+                RECEIPT_EVENT,
+                receipt_id,
+                now,
+                {
+                    "purpose": CLAIM_RECEIPT_PURPOSE,
+                    "actor": principal.model_dump(mode="json"),
+                    "receipt": receipt.model_dump(mode="json"),
+                },
+            )
+            return response
+
+        return await self._run(work)
+
+    async def _record_claim_adjudication(
+        self,
+        *,
+        task_id: UUID,
+        action_node_id: UUID,
+        adjudication: ClaimAdjudication,
+        expected_source: RepairSource,
+    ) -> UUID:
+        execution_id = adjudication.investigation_execution_id
+        data = adjudication.model_dump(mode="json")
+        event_id = uuid5(execution_id, source_digest(data))
+
+        def work(session: Session) -> UUID:
+            self._task(session, task_id, lock=True)
+            action = self._action(session, action_node_id, task_id, lock=True)
+            ledger = LedgerRepository(session).get(action_node_id)
+            if (
+                action.latest_execution_id != execution_id
+                or ledger.revision != adjudication.ledger_revision
+            ):
+                raise LedgerRevisionConflict(
+                    "Investigation changed before adjudication publication"
+                )
+            current = self._repair_source(
+                session, task_id, action_node_id, execution_id
+            )
+            if current.model_copy(
+                update={"claim_adjudications": []}
+            ) != expected_source.model_copy(update={"claim_adjudications": []}):
+                raise LedgerRevisionConflict(
+                    "Claim evidence changed before adjudication publication"
+                )
+            if session.get(PermissionEventRow, event_id) is None:
+                self._append_claim_event(
+                    session,
+                    task_id,
+                    action_node_id,
+                    execution_id,
+                    CLAIM_ADJUDICATION_EVENT,
+                    event_id,
+                    self.clock.utc_now(),
+                    {"adjudication": data},
+                )
+            return event_id
+
+        return await self._run(work)
+
+    async def _record_prepared_repair(
+        self,
+        *,
+        task_id: UUID,
+        action_node_id: UUID,
+        execution_id: UUID,
+        proposal: dict[str, JsonValue],
+        expected_source: RepairSource,
+        timeout_seconds: float,
+    ) -> UUID:
+        """Store the host's Prepare-only proposal in the append-only audit."""
+        kind = "REPAIR_PROPOSAL_PREPARED"
+        event_id = uuid5(execution_id, f"{kind}:{source_digest(proposal)}")
+
+        def work(session: Session) -> UUID:
+            timeout = f"{max(1, int(timeout_seconds * 1000))}ms"
+            session.execute(
+                text(
+                    "SELECT set_config('lock_timeout', :timeout, true), "
+                    "set_config('statement_timeout', :timeout, true)"
+                ),
+                {"timeout": timeout},
+            )
+            self._task(session, task_id, lock=True)
+            self._action(session, action_node_id, task_id, lock=True)
+            if (
+                self._repair_source(session, task_id, action_node_id, execution_id)
+                != expected_source
+            ):
+                raise LedgerRevisionConflict(
+                    "Investigation changed before proposal publication"
+                )
+            if session.get(PermissionEventRow, event_id) is None:
+                self._append_claim_event(
+                    session,
+                    task_id,
+                    action_node_id,
+                    execution_id,
+                    kind,
+                    event_id,
+                    self.clock.utc_now(),
+                    {"proposal": proposal},
+                )
+            return event_id
+
+        return await self._run(work)
+
     async def list_result_blocks(
         self,
         *,
@@ -751,14 +1071,22 @@ class PostgresRuntime:
         action_node_id: UUID,
         execution_id: UUID | None = None,
         artifact_ids: tuple[UUID, ...] | None = None,
+        valid_only: bool = False,
     ) -> list[Artifact]:
         def work(session: Session) -> list[Artifact]:
             self._action(session, action_node_id, task_id, lock=False)
+            artifacts = ArtifactRepository(session).for_action(
+                action_node_id, execution_id, artifact_ids=artifact_ids
+            )
+            invalid = (
+                self._invalid_artifact_ids(session, task_id, action_node_id, artifacts)
+                if valid_only and artifacts
+                else set()
+            )
             return [
                 Artifact.model_validate(row)
-                for row in ArtifactRepository(session).for_action(
-                    action_node_id, execution_id, artifact_ids=artifact_ids
-                )
+                for row in artifacts
+                if row.artifact_id not in invalid
             ]
 
         return await self._run(work)

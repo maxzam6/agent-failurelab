@@ -101,7 +101,7 @@
 
 ## Stage 1 实际接口
 
-`sandbox.operations.create_test_app` 接收显式 test DB URL、环境 ID 和两份不同的凭据。数据库必须是 loopback 上独立创建的 `af_test_<uuid hex>`。启动及操作路径校验数据库中的 fixture 环境 ID。运行测试时 HTTP 服务绑定 loopback 随机端口。调查应用仍由 `sandbox.main:app` 提供。写身份是受控测试客户端的 Bearer 凭据，Stage 2 才引入策略授权和 Permit。
+`tests/sandbox_write_fixture.py` 中的 `create_test_app` 接收显式 test DB URL、环境 ID 和两份不同的凭据。数据库必须是 loopback 上独立创建的 `af_test_<uuid hex>`。启动及操作路径校验数据库中的 fixture 环境 ID。运行测试时 HTTP 服务绑定 loopback 随机端口。Bearer 写凭据只用于这个测试适配器。调查应用仍由 `sandbox.main:app` 提供。
 
 - `POST /v1/operations` 接收 JSON。业务字段为 `environment_id`、`resource_id`、`action`、`expected_current_version`、`expected_generation`、`target_version`。唯一允许的动作是 `ROLLBACK_DEPLOYMENT`，目标为当前环境的 `order-event-consumer`，由 `consumer-v2` 回切 `consumer-v1`。
 - 请求还包含调用方生成的 `operation_id`、`attempt_id`（均为 UUID）、`idempotency_key`、`payload_hash` 和带时区的 `deadline`。Stage 1 用固定、受限的六个业务字段计算指纹。键按字典序排列、JSON 分隔符为逗号和冒号、无空白，字段仅含受限制的 ASCII 字符串和安全范围内的非负整数，再取 SHA-256 小写十六进制。该编码覆盖 Stage 1 的全部输入类型。Sandbox 重算并核对。截止时间作为独立绑定字段比较，Attempt 只标识物理发送。
@@ -131,6 +131,38 @@ uv run --locked pytest -q tests/test_sandbox_stage1.py --basetemp "$($env:SANDBO
 ```
 
 每个案例保存 `raw.json`、`evidence.json` 和 `assessment.json`。独立数据库快照验证部署和凭据，HTTP 原始记录精确计量请求，恢复窗口来自现有只读指标。实验直接调用 Sandbox。Authority、Permit、Gateway 写派发、Runtime Journal 和自动接管在 Stage 0 报告中保留未埋点。Stage 2 可沿用既有 Operation、Attempt、请求指纹和权威查询作为授权后派发与对账边界。
+
+## Stage 5B 授权交接
+
+`sandbox.main:app` 只注册健康、资源观测、变更事件和 Broker 读取路由。Stage 5B 的 HTTP 业务写路由仅由 Stage 1 测试适配器提供。数据库初始化、模拟 tick、发布和故障注入由受控实验代码调用，未进入 Agent 工具目录。
+
+宿主将 Stage 5A 的可信执行服务绑定到 `AuthorizedWriteGateway`。Gateway 按 Permit 的精确 Action、资源、参数和 Effect Contract 校验请求，并交给原 Permission Runtime 复核审批和当前证据。相同执行标识、相同请求只回读原交接。
+
+Runtime 在同一事务内消费 Permit 并追加 `GATEWAY_EXECUTION_ACCEPTED` 记录。记录以 `PENDING_DISPATCH` 交给后续阶段，包含 Permit、Grant、Proposal 版本、规范请求摘要、接收时间和现有 Operation 绑定。Stage 5B 不注册生产 Sandbox 写路由，也不创建 Sandbox Operation 或物理 Attempt。部署宿主应为 Agent 和只读 Sandbox 单独配置数据库读取权限，保留测试与管理员凭据的隔离。
+
+## Stage 6A 隔离执行
+
+宿主用 Stage 5A 配置的执行服务身份构造 `SandboxDispatcher`。宿主按 Task ID 和 Execution ID 请求派发或查询，Dispatcher 从 Permission 日志回读真实 Gateway 交接。执行适配器要求 Runtime 和 Sandbox 位于同一个 loopback PostgreSQL 测试克隆 `af_test_<uuid hex>`，同时核对数据库中的 fixture 环境。生产 Sandbox HTTP 应用和 Agent 工具目录沿用只读入口。部署真实内部执行服务需要宿主另行接入服务认证和数据库角色隔离。
+
+Dispatcher 持有 Task 行锁时记录唯一派发 Attempt，状态进入 `DISPATCHING`。Sandbox 开始写入前，在同一 Task 锁下独立核对交接、消费记录、人工审批、Grant、Permit、当前证据、参数摘要、目标和 Effect Contract。部署变更、Operation、Receipt、部署 Change Event 和 Runtime 终态在同一个数据库事务提交。Operation ID 等于 Execution ID，沿用现有 Operation 主键与幂等键。重复派发回读当前状态或原终态，Receipt 引用绑定 Operation ID 与内容摘要。
+
+Gateway 接受交接时消耗单次 Grant，状态为 `EXHAUSTED`，原 Grant 撤销入口仅处理 `ACTIVE`。已被接受的交接可以由经宿主认证、拥有该环境权限的人类调用 `cancel_pending`。取消和 Sandbox 写入竞争同一 Task 行锁，先提交取消则禁止写入，先提交业务事务则返回不可取消。执行前发现授权失效或明确无效果时记录 `FAILED`，无法确认事务结果时回读持久化终态，仍无法确认时报告 `UNKNOWN`。进程在认领后退出会留下 `DISPATCHING` 供后续对账，派发重试只返回已有状态。
+
+## Stage 6B 对账与崩溃恢复
+
+Dispatcher 认领和业务事务分开提交。初始认领在 Runtime 日志持久化 Attempt ID 和 5 秒认领期限。执行入口与取消、对账共用 Task 行锁，必须仍匹配当前 Attempt。旧的 6A 认领以记录的开始时间计算期限。持锁的执行事务先提交或回滚，Recovery Worker 获取锁后才检查证据。恢复检查、状态入账和可能的安全重试共用同一个数据库事务。Recovery Worker 自身的认领由 PostgreSQL 事务锁承载，进程退出或连接断开即释放。
+
+宿主可以调用 `SandboxRecoveryWorker.run_once` 对账指定 Task 的有界批次，也可以按 Execution ID 调用 `reconcile`。对账在 Consumer 行锁下核对隔离环境、Operation 身份及请求摘要、Attempt、Receipt、Change Event 和实际部署代次。权威证据允许恢复 `SUCCEEDED` 或确认无副作用的失败。证据缺失或矛盾保留 `UNKNOWN` 和审计细节。重复且相同的对账结果复用已写入的日志。数据库整体不可用时返回不确定结果，待恢复连接后重新对账。
+
+`safe_retry` 是独立的宿主入口。原认领已失效，持锁检查确认不存在 Operation、相关部署事件或状态变化，且历史无冲突证据时，才可用原 Execution ID 和新 Attempt 进入现有执行前授权复核。旧 Worker 的 Attempt 无法通过当前认领检查。未查明的 `UNKNOWN` 不可重试。人工取消仍参与同一 Task 锁顺序，已证实无效果但尚未重试的交接也可取消。恢复日志沿用 Permission 审计，Sandbox 业务变更仍与 Runtime 终态、Operation、Receipt 和 Change Event 一次性提交。
+
+## Stage 7 独立恢复验证
+
+宿主用独立的验证入口重读 Task、审批、Permit、Gateway 交接，以及批准时绑定的 Capture。必需检查来自受信任的 Action Registry 和 Effect Contract，模型的验证建议不改变必需条件。Consumer 回切验证同时检查部署及代次、Consumer 健康、消费 offset 和 lag，以及 Projection 健康和进度。执行成功后，健康恢复需要隔离 Sandbox 的正常工作负载继续推进。
+
+验证器使用 PostgreSQL `REPEATABLE READ READ ONLY` 重新读取 Sandbox。它从 Capture 游标追踪完整的事件窗口，核对 Operation、Attempt、Receipt、部署事件和实际状态，再用受覆盖的变更事件重建下游状态。观察期间变化、过期、存在不可归因事件或覆盖不完整时，保持 `INCONCLUSIVE`。有权威证据显示后置条件失败或存在禁止副作用时返回 `NOT_VERIFIED`。无授权且无交接时返回 `NOT_EXECUTED`。
+
+Runtime 在 Task 行锁下复核独立快照并追加验证记录。记录以证据摘要去重，保留版本、游标、时间、检查明细与历史判定。Sandbox 检查限定于受观测的写路径和覆盖范围。隔离 Sandbox 的直接 SQL 或未建模资源变化超出这项保证。
 
 ## Change Observation V1
 

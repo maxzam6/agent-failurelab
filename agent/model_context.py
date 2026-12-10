@@ -111,7 +111,9 @@ def _last_result(value: object) -> dict[str, object] | None:
     return {
         **_pick(result, "decision_type", "status", "summary"),
         "output": {
-            **_pick(output, "artifact_ref", "cache_ref", "reused"),
+            **_pick(
+                output, "artifact_ref", "cache_ref", "reused", "analysis_artifacts"
+            ),
             "observation": summary,
         },
     }
@@ -135,6 +137,7 @@ def model_context(context: dict[str, object]) -> dict[str, object]:
             "evidence_rules",
             "pending_ledger_repair",
             "schema_feedback",
+            "reviewer_feedback",
             "authorized_service_ids",
             "authorized_group_ids",
         ),
@@ -187,6 +190,7 @@ def model_context(context: dict[str, object]) -> dict[str, object]:
                 "consumer_metrics",
                 "scope",
                 "unresolved_item_ids",
+                "broker_evidence_refs",
             ),
             "log_coverage": [
                 entry

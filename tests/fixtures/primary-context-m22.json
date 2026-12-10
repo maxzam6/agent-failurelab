@@ -1,0 +1,340 @@
+{
+  "input": {
+    "task_goal": "Investigate",
+    "tools": [
+      {
+        "name": "read",
+        "description": "Inspect",
+        "input_schema": {
+          "type": "object"
+        }
+      }
+    ],
+    "constraints": [
+      "READ_ONLY"
+    ],
+    "ledger": {
+      "revision": 1,
+      "items": []
+    },
+    "evidence_rules": "retain observations",
+    "action": {
+      "goal": "inspect"
+    },
+    "context_index": [],
+    "authorized_service_ids": [
+      "projection"
+    ]
+  },
+  "expected": {
+    "task_goal": "Investigate",
+    "action": {
+      "goal": "inspect"
+    },
+    "constraints": [
+      "READ_ONLY"
+    ],
+    "evidence_rules": "retain observations",
+    "authorized_service_ids": [
+      "projection"
+    ],
+    "tools": [
+      {
+        "name": "read",
+        "description": "Inspect",
+        "required": [],
+        "optional": []
+      }
+    ],
+    "ledger": {
+      "revision": 1,
+      "items": []
+    },
+    "context_index": [],
+    "investigation_progress": {
+      "log_coverage": []
+    },
+    "last_result": null
+  },
+  "representative": {
+    "input": {
+      "task_goal": "订单投影落后",
+      "action": {
+        "action_type": "DIAGNOSE",
+        "goal": "订单投影落后",
+        "description": "Read-only alert investigation.",
+        "required_state": {},
+        "preconditions": [],
+        "declared_effects": {},
+        "current_status_snapshot": "RUNNING"
+      },
+      "now": "2026-11-23T07:00:46.399367+00:00",
+      "budget": {
+        "llm_turns": 8,
+        "tool_calls": 0,
+        "context_needs": 24,
+        "seconds": 95.17199999999139
+      },
+      "constraints": [
+        "READ_ONLY",
+        "No rollback or recovery verification in this execution."
+      ],
+      "closing": {
+        "allowed": [
+          "COMPLETE",
+          "YIELD"
+        ],
+        "preferred": "COMPLETE",
+        "instruction": "Use COMPLETE with evidence and open checks when report_ready. Use YIELD only for a real external dependency; include wait_for and reason. Include any corrected ledger_patch in the same decision."
+      },
+      "evidence_rules": "Use log_coverage before requesting logs again. If a preview is truncated and the missing detail matters, request the stored result by cache_ref or ARTIFACTS by artifact ID. Use service_health and deployments_seen for observations already gathered. Leave optional page limit unset unless needed. For a new service, set expansion.item_id from scope.expansion_item_ids and give a short reason. Describe a single snapshot with values and source timestamps, without claiming a trend or stall duration. Keep leading causes conditional and do not rule out untested explanations. Fix a pending evidence-reference error before repeating a read. If a deployment is a candidate cause, check both sides of the change. Use deployments_seen.comparison_window as the log arguments, without a deployment filter. Report readiness is a minimum; prioritize evidence that changes the next safe action. A supported limited report can COMPLETE with unresolved cause. YIELD requires waiting for evidence, access, or dependency recovery.",
+      "pending_ledger_repair": {
+        "patch": {
+          "base_revision": 2,
+          "operations": [
+            {
+              "type": "UPDATE",
+              "item_id": "32c6baa5-baeb-408f-bc8d-b1b717b76908",
+              "changes": {
+                "status": "RESOLVED",
+                "finding": "order-projection DEGRADED, projection_offset=120 at data_as_of 2026-11-23T07:00:19Z; projection data last updated 06:48:39Z (artifact c81b38ca-ae20-4f53-afc9-a74b2403e345). Scope: order-events partition 0 consumed by order-consumers feeding order-projection."
+              }
+            },
+            {
+              "type": "UPDATE",
+              "item_id": "a6569b4d-b581-4784-ae8b-7ac98de3ea95",
+              "changes": {
+                "status": "PARTIAL",
+                "finding": "Consumer-side evidence (artifact 146f97a9-9115-4aca-99c8-601b4ff35028): order-events p0 high_watermark=450, committed_offset=120, lag=330; offset_updated_at=06:48:39Z vs watermark_updated_at=07:00:19Z (offset stale ~700s). Consistent with consumption stall from ~06:48:39Z, not proven. Leading conditional cause: order-event-consumer stall; alternatives not excluded (blocked processing, rebalance, broker connectivity, downstream write stall). Consumer and projection in-window logs COMPLETE with no ERROR rows (cb55f65e/ff02782d/86974860), so cause is not visible as explicit errors in gathered logs."
+              }
+            },
+            {
+              "type": "UPDATE",
+              "item_id": "40b9d22f-4548-4ca6-9fba-094a068bda0f",
+              "changes": {
+                "status": "PARTIAL",
+                "finding": "Deployment consumer-v2 recorded at 2026-11-23T06:48:19Z (artifact 7a8b01a1-4e6e-4c95-8b7a-903107b9a6b4), ~20s before offset last advanced. order-projection deployment_id is null. Temporal correlation only; causality unproven. Unverified: post-deploy consumer behavior, WARN/INFO logs, broker-simulator and order-api side."
+              }
+            }
+          ]
+        },
+        "error": "LEDGER_EVIDENCE_REQUIRED",
+        "details": null,
+        "instruction": "This patch was not committed. Correct the specified fields and submit it again. Keep the new evidence and the rest of the patch."
+      },
+      "ledger": {
+        "revision": 2,
+        "items": [
+          {
+            "item_id": "32c6baa5-baeb-408f-bc8d-b1b717b76908",
+            "question": "What is the symptom, scope and impact of the order-projection lag?",
+            "status": "PARTIAL",
+            "priority": "CORE",
+            "artifact_refs": [
+              "c81b38ca-ae20-4f53-afc9-a74b2403e345"
+            ],
+            "finding": "order-projection health=DEGRADED with projection_offset=120 (units of events/messages) per get_service_health at data_as_of 2026-11-23T07:00:19Z; projection last updated 2026-11-23T06:48:39Z. deployment_id is null (no current deployment recorded for the servic"
+          },
+          {
+            "item_id": "a6569b4d-b581-4784-ae8b-7ac98de3ea95",
+            "question": "Which upstream/consumer component is the source of the projection lag (producer, consumer group offsets, or projection service itself)?",
+            "status": "PARTIAL",
+            "priority": "CORE",
+            "artifact_refs": [
+              "c81b38ca-ae20-4f53-afc9-a74b2403e345"
+            ],
+            "finding": "order-consumers group metrics (artifact 146f97a9-9115-4aca-99c8-601b4ff35028, watermark_updated_at 2026-11-23T07:00:19Z): topic order-events partition 0 high_watermark=450, committed_offset=120, lag=330; offset last updated 2026-11-23T06:48:39Z (~700s before w"
+          },
+          {
+            "item_id": "40b9d22f-4548-4ca6-9fba-094a068bda0f",
+            "question": "Is a recent deployment of order-projection or its upstreams correlated with the lag?",
+            "status": "OPEN",
+            "priority": "FOLLOW_UP",
+            "artifact_refs": [],
+            "finding": "No deployments observed yet; order-projection deployment_id is null. Deployment history not yet read."
+          }
+        ]
+      },
+      "context_index": [
+        {
+          "description": "get_consumer_group_metrics",
+          "cache_ref": "6e58a82e-9e71-4426-8d62-cae58c175954",
+          "artifact_refs": [
+            "7e6946e5-91a3-446d-a4c4-cf4e109c0a69"
+          ]
+        },
+        {
+          "description": "get_consumer_group_metrics",
+          "cache_ref": "dd6aeef6-804d-48cf-b120-3c3f12f15e0e",
+          "artifact_refs": [
+            "146f97a9-9115-4aca-99c8-601b4ff35028"
+          ]
+        },
+        {
+          "description": "get_deployment_history",
+          "cache_ref": "8c22971b-6fd9-4c9a-b3bb-494cf42be003",
+          "artifact_refs": [
+            "7a8b01a1-4e6e-4c95-8b7a-903107b9a6b4"
+          ]
+        },
+        {
+          "description": "get_service_health",
+          "cache_ref": "d2938cc7-fe5b-471f-921e-61fd34e50384",
+          "artifact_refs": [
+            "c81b38ca-ae20-4f53-afc9-a74b2403e345"
+          ]
+        },
+        {
+          "description": "get_service_health",
+          "cache_ref": "c0eb0993-5950-4cbc-aeba-82789cdefed1",
+          "artifact_refs": [
+            "296deb36-c406-4f6e-888e-239b26360d73"
+          ]
+        },
+        {
+          "description": "query_service_logs",
+          "cache_ref": "de135e37-135c-4e72-82b8-2e4d29ead117",
+          "artifact_refs": [
+            "cb55f65e-71e5-4407-bcb7-496fda4ad968"
+          ]
+        },
+        {
+          "description": "query_service_logs",
+          "cache_ref": "b3d29991-5a9d-4a8d-8c89-1b2cdd7d2694",
+          "artifact_refs": [
+            "ff02782d-af05-4a73-aca7-1449acfe8ea5"
+          ]
+        },
+        {
+          "description": "query_service_logs",
+          "cache_ref": "9c8a90d1-30b9-4dfa-8f08-ec30e4faa417",
+          "artifact_refs": [
+            "86974860-0fa9-47c6-8afe-b37bdd9113e0"
+          ]
+        }
+      ],
+      "investigation_progress": {
+        "report_ready": true,
+        "completion_policy": "EVIDENCE_REPORT",
+        "evidence_floor": "NOT_YET_MET",
+        "service_health": [
+          {
+            "service_id": "order-projection",
+            "artifact_ref": "c81b38ca-ae20-4f53-afc9-a74b2403e345",
+            "health": "DEGRADED",
+            "data_as_of": "2026-11-23T07:00:19.558598+00:00",
+            "projection_offset": 120,
+            "deployment_id": null
+          },
+          {
+            "service_id": "order-event-consumer",
+            "artifact_ref": "296deb36-c406-4f6e-888e-239b26360d73",
+            "health": "DEGRADED",
+            "data_as_of": "2026-11-23T07:00:19.558598+00:00",
+            "projection_offset": null,
+            "deployment_id": "consumer-v2"
+          }
+        ],
+        "deployments_seen": [
+          {
+            "artifact_ref": "7a8b01a1-4e6e-4c95-8b7a-903107b9a6b4",
+            "deployment_id": "consumer-v2",
+            "version": "v2",
+            "deployed_at": "2026-11-23T06:48:19.558598+00:00",
+            "comparison_window": {
+              "service_id": "order-event-consumer",
+              "start": "2026-11-23T06:38:19.558598+00:00",
+              "end": "2026-11-23T06:51:19.558598+00:00"
+            }
+          }
+        ],
+        "consumer_metrics": {
+          "artifact_ref": "146f97a9-9115-4aca-99c8-601b4ff35028",
+          "group_id": "order-consumers",
+          "snapshots": [
+            {
+              "topic": "order-events",
+              "partition": 0,
+              "committed_offset": 120,
+              "high_watermark": 450,
+              "lag": 330,
+              "watermark_updated_at": "2026-11-23T07:00:19.558598+00:00",
+              "offset_updated_at": "2026-11-23T06:48:39.558598+00:00",
+              "offset_to_watermark_update_seconds": 700.0
+            }
+          ],
+          "completeness": "COMPLETE"
+        },
+        "scope": {
+          "initial_service_id": "order-projection",
+          "previously_expanded_services": [
+            "order-event-consumer"
+          ],
+          "expansion_item_ids": [
+            "32c6baa5-baeb-408f-bc8d-b1b717b76908",
+            "a6569b4d-b581-4784-ae8b-7ac98de3ea95"
+          ]
+        },
+        "unresolved_item_ids": [
+          "32c6baa5-baeb-408f-bc8d-b1b717b76908",
+          "a6569b4d-b581-4784-ae8b-7ac98de3ea95",
+          "40b9d22f-4548-4ca6-9fba-094a068bda0f"
+        ],
+        "log_coverage": [
+          {
+            "query": {
+              "service_id": "order-event-consumer",
+              "limit": 50,
+              "start": "2026-11-23T06:38:19.558598Z",
+              "end": "2026-11-23T06:51:19.558598Z"
+            },
+            "artifact_ref": "cb55f65e-71e5-4407-bcb7-496fda4ad968",
+            "completeness": "COMPLETE"
+          },
+          {
+            "query": {
+              "service_id": "order-projection",
+              "limit": 50,
+              "start": "2026-11-23T06:38:19.558598Z",
+              "end": "2026-11-23T06:51:19.558598Z"
+            },
+            "artifact_ref": "ff02782d-af05-4a73-aca7-1449acfe8ea5",
+            "completeness": "COMPLETE",
+            "rows": []
+          },
+          {
+            "query": {
+              "service_id": "order-event-consumer",
+              "limit": 50,
+              "start": "2026-11-23T06:50:00Z",
+              "end": "2026-11-23T07:00:37Z",
+              "level": "ERROR"
+            },
+            "artifact_ref": "86974860-0fa9-47c6-8afe-b37bdd9113e0",
+            "completeness": "COMPLETE",
+            "rows": []
+          }
+        ]
+      },
+      "last_result": {
+        "decision_type": "COMPLETE",
+        "status": "REJECTED",
+        "summary": "Reference the evidence for answered parts of a PARTIAL or RESOLVED item. Keep the item OPEN when no evidence answers it yet.",
+        "output": null,
+        "error": {
+          "code": "LEDGER_EVIDENCE_REQUIRED",
+          "message": "Reference the evidence for answered parts of a PARTIAL or RESOLVED item. Keep the item OPEN when no evidence answers it yet.",
+          "retryable": false,
+          "stage": "report_submission",
+          "write_state": "NOT_COMMITTED",
+          "next_action": "CORRECT"
+        }
+      }
+    },
+    "expected_digest": "c324c9a655b16b8d502f8e9b726806b639a6fcbff49a42a51290c023f4168f09"
+  },
+  "investigator_guidance": "27406151a2754cdecacf8cd11d75362777625e151e946b24290dae1e2906132c",
+  "operational_guidance": "555ec131bbb8f9aa5c82669cf60c54f9ff6cd6088da4a701080ef56109131880",
+  "tools_digest": "61d284b114eb7e603f6b739207eef210ec812d940c19cd43ebed6284bcd9855f",
+  "closing_digest": "2e27f5098d1dfb691b5a4641dec1d0d503ad058419a68b8c0afb0151c5c536ee"
+}

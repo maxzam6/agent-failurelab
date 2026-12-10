@@ -18,10 +18,16 @@ from agent.decisions import (
     Complete,
     DecisionEnvelope,
     DecisionResult,
+    ReviewedEnvelope,
     UpdateLedger,
     Yield,
 )
-from agent.nodes.investigate import ModelDecision, investigate
+from agent.nodes.investigate import (
+    MODEL_OUTPUT_TRUNCATED,
+    ModelDecision,
+    TruncatedModelOutput,
+    investigate,
+)
 from agent.nodes.router import route_next
 from agent.orchestrator import DecisionOrchestrator, failure
 from agent.state import AgentState
@@ -69,9 +75,10 @@ class _Loop:
     ) -> None:
         self.agent = orchestrator
         self.model = model
+        self.reviewer = None
         self.bootstrap_data: dict[str, object] = {}
         self.raw: object = None
-        self.validated: DecisionEnvelope | None = None
+        self.validated: DecisionEnvelope | ReviewedEnvelope | None = None
         self.feedback: dict[str, object] | None = None
         self.invalid = 0
         self.last: DecisionResult | None = None
@@ -109,6 +116,11 @@ class _Loop:
         )
         if len(executions) != 1 or executions[0].execution_status != "RUNNING":
             raise RuntimeError("Expected one running execution.")
+        if os.getenv("REVIEWER_ENABLED") == "1":
+            from agent.active_review import ActiveReview
+
+            self.reviewer = ActiveReview()
+            await self.reviewer.load_execution(self.agent)
         self.bootstrap_data = {
             "task_goal": await store.get_task_objective(task_id=scope.task_id),
             "action": action.model_dump(
@@ -219,6 +231,8 @@ class _Loop:
                 ],
                 model_context_projection=projected,
             )
+        if self.reviewer is not None:
+            self.reviewer.prepare_context(context)
         self.raw = await investigate(self.model, context)
         return {"observed_ledger_revision": ledger.revision}
 
@@ -226,12 +240,13 @@ class _Loop:
         try:
             if not isinstance(self.raw, dict):
                 raise TypeError("Expected one decision object.")
-            self.validated = DecisionEnvelope.model_validate_json(
-                json.dumps(self.raw, allow_nan=False)
-            )
+            self.validated = (
+                ReviewedEnvelope if self.reviewer else DecisionEnvelope
+            ).model_validate_json(json.dumps(self.raw, allow_nan=False))
         except (ValidationError, ValueError, TypeError, RecursionError) as exc:
             self.validated = None
             self.invalid += 1
+            raw = self.raw
             rules = []
             if isinstance(exc, ValidationError):
                 rules = [
@@ -246,14 +261,23 @@ class _Loop:
                     )[:8]
                 ]
             self.feedback = {
-                "code": "REQUEST_INVALID",
+                "code": MODEL_OUTPUT_TRUNCATED
+                if isinstance(raw, TruncatedModelOutput)
+                else "REQUEST_INVALID",
                 "stage": "decision_validation",
                 "write_state": "NOT_ATTEMPTED",
                 "next_action": "CORRECT",
                 "rules": rules,
                 "remaining_corrections": MAX_REQUEST_GENERATIONS - self.invalid,
             }
-            if self.invalid >= MAX_REQUEST_GENERATIONS:
+            if isinstance(raw, TruncatedModelOutput):
+                self.feedback["finish_reason"] = raw.finish_reason
+                raw = None  # A partial proposal is unavailable to review or dispatch.
+            if self.reviewer and self.reviewer.invalid_revision(
+                self.agent, raw, "INVALID_PRIMARY_REVISION", validation=rules
+            ):
+                self.stop = "REVIEW_ESCALATED"
+            elif self.invalid >= MAX_REQUEST_GENERATIONS:
                 self.stop = "SCHEMA_BUDGET_EXHAUSTED"
             if self.agent.trace is not None:
                 self.agent.trace.emit(
@@ -284,6 +308,13 @@ class _Loop:
             or isinstance(decision, Complete)
             and not self.close_with_yield
         ):
+            if self.reviewer and self.reviewer.invalid_revision(
+                self.agent,
+                decision.model_dump(mode="json"),
+                "REVISION_OUTSIDE_CLOSING_SCOPE",
+            ):
+                self.stop = "REVIEW_ESCALATED"
+                return {}
             self.last = failure(
                 decision.type,
                 "REJECTED",
@@ -302,7 +333,36 @@ class _Loop:
                     else None,
                 )
             return {}
+        if self.reviewer is not None:
+            outcome, advice = await self._tracked(
+                self.reviewer.before_dispatch(self.agent, decision)
+            )
+            if outcome == "ESCALATE":
+                self.stop = "REVIEW_ESCALATED"
+                return {}
+            if outcome == "REVISE":
+                self.feedback = {"code": "REVIEW_REVISION", "review": advice}
+                return {}
+            # The review can register constraints for this same proposal.
+            feedback = (
+                advice
+                if outcome == "BLOCKED"
+                else await self._tracked(
+                    self.reviewer.constraint_feedback(self.agent, decision)
+                )
+            )
+            if feedback is not None:
+                self.feedback = feedback
+                self.last = failure(
+                    decision.type,
+                    "REJECTED",
+                    "REVIEW_CONSTRAINT",
+                    "Correct the cited constraints or submit a limited handoff.",
+                )
+                return {}
         self.last = await self._tracked(self.agent.dispatch(decision))
+        if self.reviewer is not None:
+            self.reviewer.after_dispatch(self.agent, decision, self.last)
         if self.agent.trace is not None:
             self.agent.trace.emit(
                 "decision_result",
@@ -516,6 +576,7 @@ async def run_agent(
         except Exception:  # noqa: BLE001 - redact errors at the execution boundary
             loop.stop = "AGENT_EXECUTION_FAILED"
         if loop.stop in {
+            "REVIEW_ESCALATED",
             "LLM_BUDGET_EXHAUSTED",
             "SCHEMA_BUDGET_EXHAUSTED",
             "TIME_BUDGET_EXHAUSTED",
@@ -529,7 +590,13 @@ async def run_agent(
             try:
                 async with asyncio.timeout(5):
                     await orchestrator.stop_safely(
-                        loop.stop, pending_ledger_repair=loop.pending_ledger_repair
+                        loop.stop,
+                        pending_ledger_repair=loop.pending_ledger_repair,
+                        **(
+                            {"review": loop.reviewer.handoff}
+                            if loop.reviewer and loop.reviewer.handoff
+                            else {}
+                        ),
                     )
             except ActionWriterConflict:
                 return RunOutcome("LEASE_LOST", loop.last)

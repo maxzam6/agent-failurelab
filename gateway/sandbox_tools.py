@@ -18,6 +18,7 @@ from pydantic import (
 from gateway.contracts import ToolContract, ToolResponse
 from gateway.executor import ToolFailure
 from gateway.registry import RegisteredTool, ToolRegistry
+from sandbox.broker_provenance import BROKER_RECORD_TOOL, read_broker_record
 
 SANDBOX_PRODUCER = "exchange-infrastructure-sandbox"
 SANDBOX_READ = "sandbox:read"
@@ -58,6 +59,13 @@ class MetricsInput(PageInput):
     group_id: ResourceId
     topic: ResourceId | None = None
     partition: Annotated[int, Field(strict=True, ge=0)] | None = None
+
+
+class BrokerRecordInput(Input):
+    service_id: Literal["broker-simulator"]
+    topic: Literal["order-events"]
+    partition: Annotated[int, Field(ge=0)]
+    offset: Annotated[int, Field(ge=0, le=2**63 - 1)]
 
 
 def metrics_query_key(arguments: dict[str, JsonValue]) -> str | None:
@@ -103,7 +111,7 @@ def sandbox_registry(
     registry = ToolRegistry()
 
     def allowed(parameters: BaseModel) -> bool:
-        if isinstance(parameters, ServiceInput):
+        if isinstance(parameters, (ServiceInput, BrokerRecordInput)):
             return parameters.service_id in services
         if isinstance(parameters, AlertInput):
             return parameters.service_id in services
@@ -142,6 +150,14 @@ def sandbox_registry(
                 json.dumps(payload, allow_nan=False)
             except (ValidationError, ValueError, RecursionError):
                 raise ToolFailure("SANDBOX_RESPONSE_INVALID") from None
+            if isinstance(parameters, BrokerRecordInput):
+                record = read_broker_record(payload)
+                if record is None or (
+                    record.identity.topic,
+                    record.identity.partition,
+                    record.identity.offset,
+                ) != (parameters.topic, parameters.partition, parameters.offset):
+                    raise ToolFailure("SANDBOX_BROKER_RECORD_MISMATCH")
             return ToolResponse(
                 execution_id=execution_id,
                 attempt_id=None,
@@ -176,6 +192,15 @@ def sandbox_registry(
             "deployments",
             "Read deployment history and current deployment.",
             ServicePage,
+        ),
+        (
+            BROKER_RECORD_TOOL,
+            "broker-record",
+            (
+                "Read the original Broker record at the investigated offset and obtain independent "
+                "Schema and parser evidence. Provide service_id, topic, partition and offset."
+            ),
+            BrokerRecordInput,
         ),
         (
             "get_consumer_group_metrics",

@@ -5,13 +5,13 @@ import json
 import math
 from collections.abc import Callable
 from dataclasses import dataclass
-from time import perf_counter
 
 from pydantic import JsonValue, ValidationError
 
 from agent.trace import trace_event
 from gateway.contracts import ToolResponse
 from gateway.registry import ToolRegistry
+from runtime.clock import elapsed, monotonic_now
 
 
 class ToolFailure(Exception):
@@ -58,7 +58,7 @@ class ToolExecutor:
         *,
         reserve_attempt: Callable[[], bool],
     ) -> ToolOutcome:
-        started = perf_counter()
+        started = monotonic_now()
 
         def observed(
             outcome: ToolOutcome,
@@ -82,7 +82,7 @@ class ToolExecutor:
                 stage=stage,
                 dispatch_status="DISPATCHED" if outcome.attempts else "NOT_DISPATCHED",
                 retry_count=max(0, outcome.attempts - 1),
-                latency_ms=round((perf_counter() - started) * 1000),
+                latency_ms=round(elapsed(started, monotonic_now()) * 1000),
                 error_code=outcome.code,
                 result_source=outcome.response.source if outcome.response else None,
             )

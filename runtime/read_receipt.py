@@ -224,11 +224,11 @@ def create_receipt(
     )
 
 
-def verify_projection(
+def verified_projection(
     receipt: ReadReceipt, source: str, content: JsonValue
-) -> ReceiptStatus:
+) -> Projection | None:
     if source_digest(content) != receipt.source_digest:
-        return "INVALID"
+        return None
     remaining = receipt.redaction_edits.copy()
     index = 0
 
@@ -255,5 +255,11 @@ def verify_projection(
         or _encode_response(receipt.receipt_id, projected).response_digest
         != receipt.response_digest
     ):
-        return "INVALID"
-    return "VALID"
+        return None
+    return projected
+
+
+def verify_projection(
+    receipt: ReadReceipt, source: str, content: JsonValue
+) -> ReceiptStatus:
+    return "VALID" if verified_projection(receipt, source, content) else "INVALID"

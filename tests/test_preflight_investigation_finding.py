@@ -8,6 +8,7 @@ from uuid import UUID, uuid4
 import pytest
 from clock_timeline import clock_for
 from langchain_core.messages import AIMessage, ToolMessage
+from sandbox_write_fixture import _reserve
 from sqlalchemy import text, update
 from test_preflight_capture import request
 
@@ -22,7 +23,6 @@ from runtime.result_store import ActionDefinition
 from sandbox import preflight_finding_fixture as fixture
 from sandbox.events import PROJECT, Change, append_changes
 from sandbox.models import service_dependencies
-from sandbox.operations import _reserve
 
 
 @pytest.fixture

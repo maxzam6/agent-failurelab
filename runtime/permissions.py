@@ -8,7 +8,7 @@ from typing import NamedTuple, Protocol, overload
 from uuid import UUID, uuid4
 
 from pydantic import AwareDatetime, TypeAdapter, ValidationError
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import NoResultFound, SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -44,6 +44,7 @@ from runtime.permission_models import (
     InvestigationRequest,
     Outcome,
     PermissionState,
+    ProposalAuthorization,
     Result,
     Review,
     Scope,
@@ -68,6 +69,7 @@ from runtime.redaction import configured_secrets
 from runtime.service import PostgresRuntime
 
 _CLOCK = TypeAdapter(AwareDatetime)
+PREPARED_PROPOSAL_EVENT = "REPAIR_PROPOSAL_PREPARED"
 
 
 class EvidenceReader(Protocol):
@@ -203,6 +205,24 @@ class _Transaction:
                     challenge_id=challenge.challenge_id,
                 )
 
+    def sync_permits(self) -> None:
+        for permit in self.state.execution_permits.values():
+            if permit.status != "ISSUED":
+                continue
+            grant = self.state.grants.get(permit.grant_id)
+            if grant is None or grant.status in {"REVOKED", "EXHAUSTED"}:
+                permit.status = "REVOKED"
+            elif grant.status == "EXPIRED" or permit.expires_at <= self.now:
+                permit.status = "EXPIRED"
+            else:
+                continue
+            self.emit(
+                f"EXECUTION_PERMIT_{permit.status}",
+                permit_id=permit.permit_id,
+                grant_id=permit.grant_id,
+                proposal_id=permit.binding.proposal_id,
+            )
+
 
 class PermissionRuntime:
     """Host-owned controller. Methods are routed by the host, never exposed as LLM tools."""
@@ -271,6 +291,7 @@ class PermissionRuntime:
         actor=None,
         require_sample=False,
         run_transaction=None,
+        before_clock: Callable[[Session, PermissionState], None] | None = None,
     ):
         def work(session):
             self._runtime._task(session, task_id, lock=True)
@@ -279,7 +300,14 @@ class PermissionRuntime:
                 PermissionState.model_validate_json(json.dumps(row.state))
                 if row
                 else PermissionState(
-                    investigator=self._investigator, repair=self._repair.principal
+                    investigator=self._investigator,
+                    repair=self._repair.principal,
+                    sequence=session.scalar(
+                        select(func.max(PermissionEventRow.sequence)).where(
+                            PermissionEventRow.task_id == task_id
+                        )
+                    )
+                    or 0,
                 )
             )
             if (
@@ -289,6 +317,8 @@ class PermissionRuntime:
                 raise PermissionError(
                     "Permission task is bound to different principals"
                 )
+            if before_clock is not None:
+                before_clock(session, state)
             sample = self._runtime.clock.utc_sample()
             try:
                 healthy = sample.health == "HEALTHY" and self._runtime.clock.guard(
@@ -326,7 +356,9 @@ class PermissionRuntime:
                 return result, None
             tx = _Transaction(session, task_id, state, sample, actor or self._system)
             tx.expire()
+            tx.sync_permits()
             result = operation(tx)
+            tx.sync_permits()
             if tx.event_review_ref:
                 if isinstance(result, Result):
                     outcome, reason, request_id = (
@@ -552,7 +584,11 @@ class PermissionRuntime:
         return None
 
     def _gate(
-        self, tx: _Transaction, decision: AuthorityDecision
+        self,
+        tx: _Transaction,
+        decision: AuthorityDecision,
+        *,
+        human_approved: bool = False,
     ) -> tuple[Outcome, str] | None:
         if (
             decision.disposition == "DENIED"
@@ -573,7 +609,20 @@ class PermissionRuntime:
         ceiling = self._ceiling(decision)
         if ceiling is None:
             return "REJECTED", "HARD_CEILING_EXCEEDED"
-        requires_human = decision.risk == "R3" and not self._policy.allow_r3
+        if decision.required_authorization == "HUMAN_APPROVAL" and not human_approved:
+            prepared = tx.session.scalar(
+                select(PermissionEventRow.event_id)
+                .where(
+                    PermissionEventRow.task_id == tx.task,
+                    PermissionEventRow.kind == PREPARED_PROPOSAL_EVENT,
+                )
+                .limit(1)
+            )
+            if prepared:
+                return "HUMAN_ESCALATION", "PREPARED_PROPOSAL_REQUIRES_HUMAN_APPROVAL"
+        requires_human = (
+            decision.risk == "R3" and not self._policy.allow_r3 and not human_approved
+        )
         if decision.risk > ceiling.max_risk or (
             requires_human and not self._finding_source
         ):
@@ -914,6 +963,9 @@ class PermissionRuntime:
         refs,
         challenge: Challenge | None = None,
         review_ref: UUID | None = None,
+        *,
+        human: ProposalAuthorization | None = None,
+        action_id: str | None = None,
     ) -> Grant:
         ceiling = self._ceiling(decision)
         assert (
@@ -923,8 +975,7 @@ class PermissionRuntime:
             and decision.operation
             and decision.payload_hash
         )
-        initial = tx.state.initial
-        assert initial and tx.state.snapshot
+        assert (tx.state.initial or human) and tx.state.snapshot
         tx.state.boundary_version += 1
         ids = {
             "request_id": challenge.request_id if challenge else None,
@@ -936,7 +987,9 @@ class PermissionRuntime:
             **ids,
             outcome="APPROVED",
             grant_id=grant_id,
-            reason="VALIDATED_AUTONOMY_AND_EVIDENCE",
+            reason="VALIDATED_HUMAN_APPROVAL_AND_EVIDENCE"
+            if human
+            else "VALIDATED_AUTONOMY_AND_EVIDENCE",
             risk=decision.risk,
             authority=decision.model_dump(mode="json"),
             evidence_refs=list(refs),
@@ -976,6 +1029,10 @@ class PermissionRuntime:
             boundary_version=tx.state.boundary_version,
             valid_from=tx.now,
             expires_at=deadline,
+            human_approval_id=human.approval_id if human else None,
+            repair_proposal=human.binding if human else None,
+            action_id=action_id,
+            effect_contract=decision.effect_contract if human else None,
         )
         tx.state.grants[grant_id] = grant
         tx.emit(
@@ -1186,7 +1243,8 @@ class PermissionRuntime:
         related = [
             g
             for g in tx.state.grants.values()
-            if g.fingerprint == decision.payload_hash
+            if g.human_approval_id is None
+            and g.fingerprint == decision.payload_hash
             and (
                 not tx.state.snapshot
                 or not tx.state.snapshot.capture
@@ -1468,6 +1526,8 @@ class PermissionRuntime:
             challenge = tx.state.challenges.get(request_id)
             if not challenge:
                 return tx.deny("REJECTED", "CHALLENGE_NOT_FOUND")
+            if challenge.violation == "HUMAN_APPROVAL_REQUIRED":
+                return tx.deny("HUMAN_ESCALATION", "HUMAN_OPERATOR_REQUIRED", challenge)
             if challenge.result:
                 return self._replay_review(tx, challenge)
             if challenge.status != "PENDING":

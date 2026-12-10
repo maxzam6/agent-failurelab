@@ -1,0 +1,48 @@
+"""Mount only behind the application's configured human authentication boundary."""
+
+from typing import Annotated
+from uuid import UUID
+
+from fastapi import APIRouter, Header, HTTPException
+from sqlalchemy.exc import NoResultFound
+
+from agent.repair_authorization import AuthorizationBlocked, RepairAuthorization
+from runtime.permission_models import HumanDecision
+
+
+def repair_approval_router(authorization: RepairAuthorization) -> APIRouter:
+    router = APIRouter(prefix="/tasks/{task_id}/repair-proposals")
+
+    @router.get("/{proposal_id}")
+    async def inspect(
+        task_id: UUID,
+        proposal_id: UUID,
+        credential: Annotated[str, Header(alias="Authorization")] = "",
+    ) -> dict:
+        try:
+            return await authorization.inspect_proposal(
+                task_id, proposal_id, credential=credential
+            )
+        except (AuthorizationBlocked, NoResultFound) as exc:
+            raise HTTPException(404, "Repair proposal unavailable") from exc
+        except PermissionError as exc:
+            raise HTTPException(403, "Authenticated human operator required") from exc
+
+    @router.post("/{proposal_id}/decision")
+    async def decide(
+        task_id: UUID,
+        proposal_id: UUID,
+        command: HumanDecision,
+        credential: Annotated[str, Header(alias="Authorization")] = "",
+    ) -> dict:
+        try:
+            result = await authorization.decide(
+                task_id, proposal_id, command, credential=credential
+            )
+            return result.model_dump(mode="json")
+        except NoResultFound as exc:
+            raise HTTPException(404, "Repair proposal unavailable") from exc
+        except PermissionError as exc:
+            raise HTTPException(403, "Authenticated human operator required") from exc
+
+    return router

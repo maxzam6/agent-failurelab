@@ -12,6 +12,7 @@ from agent.context_models import (
     FreshnessRequirement,
     NeedType,
 )
+from runtime.repair_claims import RepairClaim
 
 Name = Annotated[str, Field(min_length=1, max_length=100, pattern=r"^[a-zA-Z0-9_-]+$")]
 ShortText = Annotated[str, Field(min_length=1, max_length=300, pattern=r"\S")]
@@ -146,6 +147,9 @@ class RepairHandoff(Proposal):
     action_type: Name | None = None
     target: ShortText | None = None
     finding_refs: Refs = Field(default_factory=list)
+    claims: list[RepairClaim] = Field(
+        default_factory=list, max_length=24, exclude_if=lambda value: not value
+    )
     evidence_refs: Refs = Field(default_factory=list)
     preconditions: list[RepairPrecondition] = Field(default_factory=list, max_length=8)
     risk: Literal["LOW_REVERSIBLE", "MODERATE", "HIGH_OR_IRREVERSIBLE", "UNKNOWN"] = (

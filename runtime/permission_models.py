@@ -8,6 +8,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, JsonValue
 from runtime.authority import (
     AuthorityDecision,
     Effect,
+    EffectContract,
     OperationProposal,
     Principal,
     Risk,
@@ -16,6 +17,7 @@ from runtime.investigation_finding import Attestation, EvidenceRequest, Finding
 from runtime.preflight_capture import PreflightCapture
 
 Text = Annotated[str, Field(min_length=1, max_length=3000)]
+ProposalVersion = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
 Refs = Annotated[list[UUID], Field(max_length=24)]
 Count = Annotated[int, Field(strict=True, ge=1, le=100)]
 Seconds = Annotated[int, Field(strict=True, ge=1, le=3600)]
@@ -171,6 +173,27 @@ class Challenge(Record):
     result: Result | None = None
 
 
+class ProposalBinding(Record):
+    proposal_id: UUID
+    version: ProposalVersion
+
+
+class HumanDecision(Record):
+    version: ProposalVersion
+    decision: Literal["APPROVED", "REJECTED"]
+    reason: Annotated[str, Field(min_length=1, max_length=1000, pattern=r"\S")]
+
+
+class ProposalAuthorization(Record):
+    binding: ProposalBinding
+    status: Literal["PREPARED", "APPROVED", "REJECTED", "INVALIDATED"] = "PREPARED"
+    approval_id: UUID | None = None
+    decision: HumanDecision | None = None
+    approver: Principal | None = None
+    decided_at: AwareDatetime | None = None
+    grant_id: UUID | None = None
+
+
 class Grant(Record):
     snapshot_id: UUID | None = None
     clock_epoch: int | None = None
@@ -192,7 +215,37 @@ class Grant(Record):
     valid_from: AwareDatetime
     expires_at: AwareDatetime
     used: int = 0
-    status: Literal["ACTIVE", "EXPIRED", "REVOKED"] = "ACTIVE"
+    status: Literal["ACTIVE", "EXPIRED", "REVOKED", "EXHAUSTED"] = "ACTIVE"
+    human_approval_id: UUID | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    repair_proposal: ProposalBinding | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    action_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    effect_contract: EffectContract | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+
+class ExecutionPermit(Record):
+    permit_id: UUID
+    execution_id: UUID
+    grant_id: UUID
+    task_id: UUID
+    approval_id: UUID
+    binding: ProposalBinding
+    action_id: str
+    operation: OperationProposal
+    effect_contract: EffectContract
+    issued_at: AwareDatetime
+    expires_at: AwareDatetime
+    status: Literal["ISSUED", "CONSUMED", "REVOKED", "EXPIRED"] = "ISSUED"
+
+
+class AuthorizationResult(Result):
+    approval: ProposalAuthorization | None = None
+    permit: ExecutionPermit | None = None
 
 
 class AttemptRecord(Record):
@@ -215,3 +268,9 @@ class PermissionState(Record):
     challenges: dict[UUID, Challenge] = Field(default_factory=dict)
     grants: dict[UUID, Grant] = Field(default_factory=dict)
     attempts: dict[UUID, AttemptRecord] = Field(default_factory=dict)
+    proposal_authorizations: dict[UUID, ProposalAuthorization] = Field(
+        default_factory=dict, exclude_if=lambda value: not value
+    )
+    execution_permits: dict[UUID, ExecutionPermit] = Field(
+        default_factory=dict, exclude_if=lambda value: not value
+    )

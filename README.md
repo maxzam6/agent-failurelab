@@ -147,4 +147,10 @@ Remove-Item Env:RUNTIME_TEST_DATABASE_URL
 
 ## Runtime 与 Context Service
 
+Sandbox Change Observation V1 提供只读事件流和覆盖清单。部署回切、消费和投影推进、模拟发布的资源变化随业务事务提交。Stage 0 可以从事件、权威凭据和数据库快照验证观测与对账。见 [Sandbox 契约](docs/SANDBOX_CONTRACT.md#change-observation-v1)。
+
+Stage 0 执行可靠性评价提供独立的离线入口，分别报告 P0 安全门槛、执行质量、用量和成本。运行方法与模拟样本见[评价 CLI](evaluation/README.md#执行可靠性-stage-0)，判定规则见[评价规范](docs/EVALUATION_SPEC.md#执行可靠性-stage-0)。
+
+Operational Reviewer 已冻结为默认关闭的实验模块。Shadow 回放、Active 配置和配对实验结论见[冻结说明](docs/REVIEWER_FREEZE.md)。
+
 本地数据库迁移及 PostgreSQL 测试步骤见[迁移说明](migrations/README.md)，物理结构见 [Schema 设计](docs/SCHEMA_DESIGN.md)。进程内 `ContextService.build_context(scope, request)` 按可信 Scope 读取行动状态、Ledger、执行历史及 Artifact。临时结果保留来源、观察时间和新鲜度评估。调用契约、Freshness 与重试边界见 [M1.2 Context Service](docs/ARCHITECTURE.md#m12-context-service)。

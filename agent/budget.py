@@ -2,7 +2,8 @@
 
 import math
 from dataclasses import dataclass
-from time import monotonic
+
+from runtime.clock import elapsed, monotonic_now
 
 CLOSING_TURNS = 2
 CLOSING_SECONDS = 15
@@ -27,10 +28,10 @@ class ExecutionBudget:
     def __init__(self, limits: ExecutionLimits) -> None:
         self.limits = limits
         self.llm_turns = self.tool_calls = self.context_needs = 0
-        self.deadline = monotonic() + limits.seconds
+        self._start = monotonic_now()
 
     def remaining_seconds(self) -> float:
-        return max(0.0, self.deadline - monotonic())
+        return max(0.0, self.limits.seconds - elapsed(self._start, monotonic_now()))
 
     def reserve_tool(self) -> bool:
         if self.tool_calls >= self.limits.tool_calls or self.remaining_seconds() == 0:

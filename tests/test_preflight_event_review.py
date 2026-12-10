@@ -8,6 +8,7 @@ from uuid import uuid4
 
 import pytest
 from clock_timeline import clock_for
+from sandbox_write_fixture import _reserve
 from sqlalchemy import text, update
 from test_preflight_capture import request, submit
 
@@ -21,7 +22,6 @@ from runtime.preflight_review import UNRESOLVED
 from sandbox import events, preflight_review
 from sandbox.events import PROJECT, Change, append_changes
 from sandbox.models import operations, services
-from sandbox.operations import _reserve
 from sandbox.scenario import ORDER_API, PROJECTION
 
 pytestmark = pytest.mark.anyio
