@@ -11,7 +11,12 @@ from sqlalchemy import select
 from sqlalchemy.exc import NoResultFound
 from sqlalchemy.orm import Session
 
-from agent.repair import ROLLBACK_PREPARE_CONTRACT, preview_repair_evidence
+from agent.repair import ROLLBACK_PREPARE_CONTRACT
+from agent.repair_host_bridge import (
+    BridgeRejection,
+    CaptureBinding,
+    revalidate_prepared_in_session,
+)
 from agent.repair_planner import RepairProposal, registered_action_id
 from runtime.authority import AuthorityDecision, OperationProposal, Principal
 from runtime.models import ActionRow, PermissionEventRow, PlanRow
@@ -88,6 +93,7 @@ class RepairAuthorization:
         authenticate_operator: OperatorAuthentication,
         operators: frozenset[Principal],
         executor: Principal,
+        confirmation_agent: Principal | None = None,
         limits: AuthorizationLimits = DEFAULT_LIMITS,
     ) -> None:
         service_ids = {
@@ -95,6 +101,15 @@ class RepairAuthorization:
             permission._investigator.actor_id,
             permission._system.actor_id,
         }
+        if confirmation_agent is not None:
+            if (
+                confirmation_agent.role != "INVESTIGATION_AGENT"
+                or confirmation_agent.actor_id in service_ids
+            ):
+                raise ValueError(
+                    "A distinct trusted confirmation agent principal is required"
+                )
+            service_ids.add(confirmation_agent.actor_id)
         if executor.role != "SYSTEM_SERVICE" or executor.actor_id in service_ids:
             raise ValueError(
                 "A distinct trusted execution service principal is required"
@@ -109,6 +124,7 @@ class RepairAuthorization:
         self._authenticate_operator = authenticate_operator
         self._operators = operators
         self._executor = executor
+        self._confirmation_agent = confirmation_agent
         self._limits = limits
 
     async def _operator(self, credential: str) -> Principal:
@@ -226,7 +242,7 @@ class RepairAuthorization:
         tx: _Transaction,
         published: PublishedProposal,
         row: PermissionEventRow,
-    ) -> tuple[AuthorityDecision, list[UUID]]:
+    ) -> tuple[AuthorityDecision, list[UUID], CaptureBinding]:
         self._current_version(tx, published, row)
         proposal = published.proposal
         saved = proposal.preparation
@@ -264,14 +280,24 @@ class RepairAuthorization:
             raise AuthorizationBlocked(
                 "PREPARED_PLAN_NO_LONGER_ACTIVE", invalidated=True
             )
-        current = preview_repair_evidence(
-            source,
-            request,
-            decision,
-            trusted_sources=frozenset(self._permission._policy.trusted_sources),
-        )
+        try:
+            current, capture_binding, _, _ = revalidate_prepared_in_session(
+                tx.session,
+                runtime,
+                request,
+                decision,
+                source,
+                trusted_sources=frozenset(self._permission._policy.trusted_sources),
+                confirmation_batch_id=proposal.confirmation_batch_id,
+            )
+        except BridgeRejection:
+            raise AuthorizationBlocked(
+                "PREPARED_EVIDENCE_CHANGED", invalidated=True
+            ) from None
         if (
             current.blockers
+            or current.preparation_result != "PREPARED"
+            or capture_binding is None
             or not current.claim_adjudication_id
             or current.claim_adjudication_id != saved.claim_adjudication_id
             or current.claim_verdicts != saved.claim_verdicts
@@ -280,6 +306,11 @@ class RepairAuthorization:
             or not current.verified_evidence_refs
         ):
             raise AuthorizationBlocked("PREPARED_EVIDENCE_CHANGED", invalidated=True)
+        if (
+            proposal.capture_binding is not None
+            and proposal.capture_binding != capture_binding
+        ):
+            raise AuthorizationBlocked("CAPTURE_BINDING_MISMATCH", invalidated=True)
         evidence = set(current.verified_evidence_refs)
         evidence.update(
             citation.provenance_artifact_id
@@ -294,25 +325,22 @@ class RepairAuthorization:
         ):
             raise AuthorizationBlocked("PREPARED_EVIDENCE_EXPIRED", invalidated=True)
         snapshot = tx.state.snapshot
-        captures = next(
-            (
-                check.evidence_refs
-                for check in current.preconditions
-                if check.check == "ROLLBACK_PREFLIGHT_CAPTURE_REQUIRED"
-                and check.state == "MET"
-            ),
-            [],
-        )
         if (
             not snapshot
             or snapshot.capture is None
-            or snapshot.capture_artifact_id not in captures
+            or snapshot.capture_artifact_id != capture_binding.capture_artifact_id
+            or snapshot.capture.capture_ref != capture_binding.capture_ref
+            or source_digest(snapshot.capture.model_dump(mode="json"))
+            != capture_binding.capture_digest
+            or snapshot.environment_id != capture_binding.environment_id
+            or snapshot.capture.operation_fingerprint
+            != capture_binding.operation_fingerprint
         ):
             raise AuthorizationBlocked("MATCHING_PERMISSION_SNAPSHOT_REQUIRED")
         if issue := self._permission._gate(tx, decision, human_approved=True):
             tx.refresh = None
             raise AuthorizationBlocked(issue[1], invalidated=True)
-        return decision, sorted(evidence)
+        return decision, sorted(evidence), capture_binding
 
     def _invalidate(
         self,
@@ -444,7 +472,7 @@ class RepairAuthorization:
                     return self._result(tx, "APPROVAL_DECISION_CONFLICT", state=state)
                 if command.decision == "REJECTED":
                     return self._reject(tx, published.binding, command, actor)
-                decision, refs = self._revalidate(tx, published, row)
+                decision, refs, capture_binding = self._revalidate(tx, published, row)
             except AuthorizationBlocked as exc:
                 if exc.invalidated or state is not None:
                     state = self._invalidate(tx, published.binding, exc.reason)
@@ -462,7 +490,9 @@ class RepairAuthorization:
                 return self._result(
                     tx, "HUMAN_APPROVED", approved=True, state=state, replayed=True
                 )
-            return self._approve(tx, published, command, actor, decision, refs)
+            return self._approve(
+                tx, published, command, actor, decision, refs, capture_binding
+            )
 
         return await self._permission._run(
             task_id,
@@ -512,6 +542,46 @@ class RepairAuthorization:
         state = self._record_decision(tx, binding, command, actor)
         return self._result(tx, "HUMAN_REJECTED", state=state)
 
+    async def revoke_approval(
+        self,
+        task_id: UUID,
+        proposal_id: UUID,
+        *,
+        reason: str,
+        credential: str,
+    ) -> Result:
+        """Authenticated human operator revokes an approved Proposal, its Grant, and Permits."""
+        actor = await self._operator(credential)
+        safe_reason = redact_v2(reason, configured_secrets()).strip() or "HUMAN_REVOKED"
+
+        def work(tx: _Transaction) -> AuthorizationResult:
+            try:
+                published, _ = self._published(tx, proposal_id)
+            except AuthorizationBlocked as exc:
+                return self._result(tx, exc.reason)
+            if (
+                published.proposal.preparation.request.candidate.target.environment_id
+                not in actor.environments
+            ):
+                raise PermissionError("Operator environment is outside scope")
+            state = tx.state.proposal_authorizations.get(proposal_id)
+            if state is None or state.status != "APPROVED":
+                return self._result(tx, "PROPOSAL_APPROVAL_NOT_ACTIVE", state=state)
+            invalidated = self._invalidate(tx, published.binding, safe_reason)
+            tx.sync_permits()
+            return self._result(
+                tx, "HUMAN_APPROVAL_REVOKED", approved=True, state=invalidated
+            )
+
+        return await self._permission._run(
+            task_id,
+            work,
+            actor=actor,
+            before_clock=lambda session, _: self._lock_source(
+                session, task_id, proposal_id
+            ),
+        )
+
     def _approve(
         self,
         tx: _Transaction,
@@ -520,6 +590,7 @@ class RepairAuthorization:
         actor: Principal,
         decision: AuthorityDecision,
         refs: list[UUID],
+        capture_binding: CaptureBinding,
     ) -> AuthorizationResult:
         permission = self._permission
         proposal = published.proposal
@@ -592,6 +663,8 @@ class RepairAuthorization:
             challenge,
             human=state,
             action_id=action_id,
+            capture_artifact_id=capture_binding.capture_artifact_id,
+            capture_digest=capture_binding.capture_digest,
         )
         state.grant_id = grant.grant_id
         challenge.status = "FINAL"
@@ -632,7 +705,7 @@ class RepairAuthorization:
         self,
         tx: _Transaction,
         grant_id: UUID,
-    ) -> tuple[Grant, ProposalAuthorization, AuthorityDecision]:
+    ) -> tuple[Grant, ProposalAuthorization, AuthorityDecision, CaptureBinding]:
         grant = tx.state.grants.get(grant_id)
         if not grant or grant.task_id != tx.task or not grant.repair_proposal:
             raise AuthorizationBlocked("HUMAN_GRANT_REQUIRED")
@@ -649,16 +722,17 @@ class RepairAuthorization:
             raise AuthorizationBlocked(
                 f"GRANT_{grant.status if grant.status != 'ACTIVE' else 'EXHAUSTED'}"
             )
-        return grant, state, self._revalidate_grant(tx, grant, binding)
+        decision, capture_binding = self._revalidate_grant(tx, grant, binding)
+        return grant, state, decision, capture_binding
 
     def _revalidate_grant(
         self, tx: _Transaction, grant: Grant, binding: ProposalBinding
-    ) -> AuthorityDecision:
+    ) -> tuple[AuthorityDecision, CaptureBinding]:
         try:
             published, row = self._published(
                 tx, binding.proposal_id, version=binding.version
             )
-            decision, refs = self._revalidate(tx, published, row)
+            decision, refs, capture_binding = self._revalidate(tx, published, row)
             snapshot = tx.state.snapshot
             if (
                 not snapshot
@@ -671,13 +745,22 @@ class RepairAuthorization:
                 or grant.effect_contract != decision.effect_contract
                 or set(grant.evidence_refs) != set(refs)
                 or grant.action_id != published.proposal.draft.candidate.action_id
+                or (
+                    grant.capture_artifact_id is not None
+                    and grant.capture_artifact_id
+                    != capture_binding.capture_artifact_id
+                )
+                or (
+                    grant.capture_digest is not None
+                    and grant.capture_digest != capture_binding.capture_digest
+                )
                 or self._permission._repair.assess(grant.scope.proposal) != decision
             ):
                 raise AuthorizationBlocked("GRANT_BINDING_CHANGED", invalidated=True)
         except AuthorizationBlocked as exc:
             self._invalidate(tx, binding, exc.reason)
             raise
-        return decision
+        return decision, capture_binding
 
     @staticmethod
     def _permit_matches(
@@ -687,6 +770,7 @@ class RepairAuthorization:
         state: ProposalAuthorization,
         decision: AuthorityDecision,
         principal: Principal,
+        capture_binding: CaptureBinding,
     ) -> bool:
         event = tx.session.get(PermissionEventRow, permit.permit_id)
         return bool(
@@ -695,6 +779,15 @@ class RepairAuthorization:
             and event.kind == ISSUED_EVENT
             and event.data.get("actor") == principal.model_dump(mode="json")
             and event.data.get("permit") == permit.model_dump(mode="json")
+            and (permit.executor is None or permit.executor == principal)
+            and (
+                permit.capture_artifact_id is None
+                or permit.capture_artifact_id == capture_binding.capture_artifact_id
+            )
+            and (
+                permit.capture_digest is None
+                or permit.capture_digest == capture_binding.capture_digest
+            )
             and permit.operation == grant.scope.proposal
             and permit.approval_id == state.approval_id
             and permit.binding == state.binding
@@ -710,7 +803,7 @@ class RepairAuthorization:
 
         def work(tx: _Transaction) -> AuthorizationResult:
             try:
-                grant, state, decision = self._authorized(tx, grant_id)
+                grant, state, decision, capture_binding = self._authorized(tx, grant_id)
             except AuthorizationBlocked as exc:
                 return self._result(tx, exc.reason)
             if grant.scope.proposal.target.environment_id not in principal.environments:
@@ -719,7 +812,7 @@ class RepairAuthorization:
             previous = tx.state.execution_permits.get(permit_id)
             if previous is not None:
                 if previous.status == "ISSUED" and not self._permit_matches(
-                    tx, previous, grant, state, decision, principal
+                    tx, previous, grant, state, decision, principal, capture_binding
                 ):
                     self._invalidate(tx, state.binding, "PERMIT_BINDING_CHANGED")
                     tx.sync_permits()
@@ -750,6 +843,9 @@ class RepairAuthorization:
                     grant.expires_at,
                     tx.now + timedelta(seconds=self._limits.permit_seconds),
                 ),
+                executor=principal,
+                capture_artifact_id=capture_binding.capture_artifact_id,
+                capture_digest=capture_binding.capture_digest,
             )
             tx.state.execution_permits[permit_id] = permit
             tx.emit(
@@ -829,11 +925,15 @@ class RepairAuthorization:
         if tx.session.get(PermissionEventRow, consumption_id) is not None:
             return self._result(tx, "PERMIT_CONSUMED", replayed=consume)
         try:
-            grant, state, decision = self._authorized(tx, permit.grant_id)
+            grant, state, decision, capture_binding = self._authorized(
+                tx, permit.grant_id
+            )
         except AuthorizationBlocked as exc:
             tx.sync_permits()
             return self._result(tx, exc.reason, permit=permit)
-        if not self._permit_matches(tx, permit, grant, state, decision, principal):
+        if not self._permit_matches(
+            tx, permit, grant, state, decision, principal, capture_binding
+        ):
             self._invalidate(tx, state.binding, "PERMIT_BINDING_CHANGED")
             tx.sync_permits()
             return self._result(

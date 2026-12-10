@@ -48,7 +48,8 @@ from agent.diagnosis import (
     verify_consumer_regression,
 )
 from agent.model_context import log_message_preview
-from agent.repair import assess_repair, decision_state
+from agent.repair import assess_repair
+from agent.review_context import decision_state
 from agent.skill_registry import Skill, SkillRegistry
 from agent.state import AgentState
 from agent.trace import ExecutionTrace, content_digest, trace_event

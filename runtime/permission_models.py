@@ -226,6 +226,12 @@ class Grant(Record):
     effect_contract: EffectContract | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+    capture_artifact_id: UUID | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    capture_digest: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class ExecutionPermit(Record):
@@ -241,6 +247,15 @@ class ExecutionPermit(Record):
     issued_at: AwareDatetime
     expires_at: AwareDatetime
     status: Literal["ISSUED", "CONSUMED", "REVOKED", "EXPIRED"] = "ISSUED"
+    executor: Principal | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    capture_artifact_id: UUID | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    capture_digest: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class AuthorizationResult(Result):

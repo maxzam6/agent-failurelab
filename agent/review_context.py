@@ -3,8 +3,52 @@
 import json
 from pathlib import Path
 
-from agent.repair import decision_state
 from agent.trace import _configured_secrets, _redact, content_digest
+
+
+def decision_state(proposal):
+    repair = proposal.get("repair") or {}
+    intended = proposal.get("disposition")
+    ready = repair.get("readiness") == "READY"
+    requirements = [
+        "action_type",
+        "target",
+        "preconditions",
+        "evidence_refs",
+        "verification_plan",
+        "expected_effects",
+    ]
+    valid = (
+        all(repair.get(k) for k in requirements)
+        and all(
+            p.get("state") == "MET" and p.get("evidence_refs")
+            for p in repair.get("preconditions", [])
+        )
+        and repair.get("risk") not in {None, "UNKNOWN"}
+        and repair.get("approval_required") is False
+        and not repair.get("unresolved_risks")
+        and bool(proposal.get("mitigation"))
+        and bool(proposal.get("operation_scope"))
+    )
+    disposition = intended or {"YIELD": "ESCALATE", "COMPLETE": "DIAGNOSIS_ONLY"}.get(
+        proposal["type"], "CONTINUE"
+    )
+    if ready and valid and not intended:
+        disposition = "REPAIR_READY"
+    consistent = not (
+        disposition == "CONTINUE" and proposal["type"] in {"COMPLETE", "YIELD"}
+    ) and not (ready and disposition != "REPAIR_READY")
+    return {
+        "disposition": disposition,
+        "repair_readiness": "READY"
+        if ready and valid
+        else "NOT_READY"
+        if repair or intended == "REPAIR_READY"
+        else "NOT_ASSESSED",
+        "recovery_verification": "NOT_STARTED",
+        "proposal_valid": consistent
+        and (not (ready or intended == "REPAIR_READY") or bool(valid and ready)),
+    }
 
 
 def timeline(events):

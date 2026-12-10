@@ -21,6 +21,7 @@ from agent.repair import (
     prepare_repair,
     preview_repair_evidence,
 )
+from agent.repair_host_bridge import CaptureBinding
 from runtime.authority import (
     EffectContract,
     OperationAuthority,
@@ -141,6 +142,12 @@ class RepairProposal(Proposal):
     draft: ProposeRepair
     preparation: RepairPreparation
     alternative_action_ids: list[str]
+    confirmation_batch_id: UUID | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    capture_binding: CaptureBinding | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     execution_authorization: Literal["NOT_GRANTED"] = "NOT_GRANTED"
 
 

@@ -966,6 +966,8 @@ class PermissionRuntime:
         *,
         human: ProposalAuthorization | None = None,
         action_id: str | None = None,
+        capture_artifact_id: UUID | None = None,
+        capture_digest: str | None = None,
     ) -> Grant:
         ceiling = self._ceiling(decision)
         assert (
@@ -1033,6 +1035,8 @@ class PermissionRuntime:
             repair_proposal=human.binding if human else None,
             action_id=action_id,
             effect_contract=decision.effect_contract if human else None,
+            capture_artifact_id=capture_artifact_id,
+            capture_digest=capture_digest,
         )
         tx.state.grants[grant_id] = grant
         tx.emit(

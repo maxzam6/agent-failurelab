@@ -3,8 +3,8 @@
 from uuid import UUID
 
 from agent.decisions import Complete, Yield
-from agent.repair import decision_state
 from agent.review_context import build as review_context
+from agent.review_context import decision_state
 from agent.reviewer import Reviewer
 from agent.trace import content_digest
 
