@@ -276,6 +276,55 @@ class RecordedReceipt:
     replayed: bool
 
 
+def validate_execution_receipt_binding(
+    receipt: ExecutionReceipt,
+    *,
+    task_id: UUID,
+    plan_version_id: UUID,
+    action_node_id: UUID,
+    investigation_execution_id: UUID,
+    checkpoint_id: UUID,
+    proposal_id: UUID,
+    proposal_version: str | None,
+    grant_id: UUID,
+    permit_id: UUID,
+    execution_id: UUID,
+    operation_fingerprint: str,
+    capture_artifact_id: UUID,
+    capture_digest: str,
+    ledger_revision: int,
+    executor: Principal,
+) -> None:
+    """Verify full Digest and every cross-entity binding field; fail-closed on any mismatch."""
+    if not receipt.digest_valid():
+        raise ReceiptConflictError("EXECUTION_RECEIPT_DIGEST_INVALID")
+    if (
+        receipt.receipt_kind != "EXECUTION_RECEIPT"
+        or receipt.task_id != task_id
+        or receipt.plan_version_id != plan_version_id
+        or receipt.action_node_id != action_node_id
+        or receipt.investigation_execution_id != investigation_execution_id
+        or receipt.checkpoint_id != checkpoint_id
+        or receipt.proposal_id != proposal_id
+        or (
+            proposal_version is not None
+            and receipt.proposal_version != proposal_version
+        )
+        or receipt.grant_id != grant_id
+        or receipt.permit_id != permit_id
+        or receipt.execution_id != execution_id
+        or receipt.operation_fingerprint != operation_fingerprint
+        or receipt.capture_artifact_id != capture_artifact_id
+        or receipt.capture_digest != capture_digest
+        or receipt.ledger_revision != ledger_revision
+        or receipt.executor != executor
+    ):
+        raise ReceiptConflictError(
+            "EXECUTION_RECEIPT_BINDING_MISMATCH",
+            "Persisted ExecutionReceipt binding does not match Task/Checkpoint/Execution/Proposal/Permit",
+        )
+
+
 class ExecutionReceiptStore:
     """Append-only PostgreSQL persistence for immutable ExecutionReceipts."""
 
@@ -290,72 +339,77 @@ class ExecutionReceiptStore:
             raise ReceiptConflictError("EXECUTION_RECEIPT_DIGEST_INVALID")
         return receipt
 
-    async def record(self, receipt: ExecutionReceipt) -> RecordedReceipt:
-        """Persist an ExecutionReceipt append-only; reject conflicting duplicates."""
+    def record_in_session(
+        self, session: Session, receipt: ExecutionReceipt
+    ) -> RecordedReceipt:
+        """Persist an ExecutionReceipt inside a caller-owned PostgreSQL transaction."""
         if not receipt.digest_valid():
             raise ReceiptConflictError("EXECUTION_RECEIPT_DIGEST_INVALID")
-
-        def work(session: Session) -> RecordedReceipt:
-            self._runtime._task(session, receipt.task_id, lock=True)
-            self._runtime._action(
-                session, receipt.action_node_id, receipt.task_id, lock=False
-            )
-            existing_row = session.get(PermissionEventRow, receipt.receipt_id)
-            if existing_row is not None:
-                if (
-                    existing_row.task_id != receipt.task_id
-                    or existing_row.kind != EXECUTION_RECEIPT_EVENT
-                ):
-                    raise ReceiptConflictError("EXECUTION_RECEIPT_ID_COLLISION")
-                existing = self._decode(existing_row)
-                if existing.receipt_digest != receipt.receipt_digest:
-                    raise ReceiptConflictError(
-                        "EXECUTION_RECEIPT_IMMUTABLE",
-                        "Duplicate receipt cannot overwrite original execution facts",
-                    )
-                return RecordedReceipt(receipt=existing, replayed=True)
-
-            # Guard against a different receipt_id trying to overwrite the same attempt.
-            prior_same_attempt = session.scalar(
-                select(PermissionEventRow).where(
-                    PermissionEventRow.task_id == receipt.task_id,
-                    PermissionEventRow.kind == EXECUTION_RECEIPT_EVENT,
-                    PermissionEventRow.data["receipt"]["execution_id"].astext
-                    == str(receipt.execution_id),
-                    PermissionEventRow.data["receipt"]["attempt_id"].astext
-                    == str(receipt.attempt_id),
-                )
-            )
-            if prior_same_attempt is not None:
-                existing = self._decode(prior_same_attempt)
-                if existing.receipt_digest == receipt.receipt_digest:
-                    return RecordedReceipt(receipt=existing, replayed=True)
+        self._runtime._task(session, receipt.task_id, lock=True)
+        self._runtime._action(
+            session, receipt.action_node_id, receipt.task_id, lock=False
+        )
+        existing_row = session.get(PermissionEventRow, receipt.receipt_id)
+        if existing_row is not None:
+            if (
+                existing_row.task_id != receipt.task_id
+                or existing_row.kind != EXECUTION_RECEIPT_EVENT
+            ):
+                raise ReceiptConflictError("EXECUTION_RECEIPT_ID_COLLISION")
+            existing = self._decode(existing_row)
+            if existing.receipt_digest != receipt.receipt_digest:
                 raise ReceiptConflictError(
-                    "EXECUTION_RECEIPT_ATTEMPT_IMMUTABLE",
-                    "Cannot record conflicting receipt for an already-recorded attempt",
+                    "EXECUTION_RECEIPT_IMMUTABLE",
+                    "Duplicate receipt cannot overwrite original execution facts",
                 )
+            return RecordedReceipt(receipt=existing, replayed=True)
 
-            now = self._runtime.clock.utc_now()
-            self._runtime._append_claim_event(
-                session,
-                receipt.task_id,
-                receipt.action_node_id,
-                receipt.investigation_execution_id,
-                EXECUTION_RECEIPT_EVENT,
-                receipt.receipt_id,
-                now,
-                {
-                    "receipt_kind": receipt.receipt_kind,
-                    "checkpoint_id": str(receipt.checkpoint_id),
-                    "execution_id": str(receipt.execution_id),
-                    "attempt_id": str(receipt.attempt_id),
-                    "executor": receipt.executor.model_dump(mode="json"),
-                    "receipt": receipt.model_dump(mode="json"),
-                },
+        # Guard against a different receipt_id trying to overwrite the same attempt.
+        prior_same_attempt = session.scalar(
+            select(PermissionEventRow).where(
+                PermissionEventRow.task_id == receipt.task_id,
+                PermissionEventRow.kind == EXECUTION_RECEIPT_EVENT,
+                PermissionEventRow.data["receipt"]["execution_id"].astext
+                == str(receipt.execution_id),
+                PermissionEventRow.data["receipt"]["attempt_id"].astext
+                == str(receipt.attempt_id),
             )
-            return RecordedReceipt(receipt=receipt, replayed=False)
+        )
+        if prior_same_attempt is not None:
+            existing = self._decode(prior_same_attempt)
+            if existing.receipt_digest == receipt.receipt_digest:
+                return RecordedReceipt(receipt=existing, replayed=True)
+            raise ReceiptConflictError(
+                "EXECUTION_RECEIPT_ATTEMPT_IMMUTABLE",
+                "Cannot record conflicting receipt for an already-recorded attempt",
+            )
 
-        return await self._runtime._run(work)
+        now = self._runtime.clock.utc_now()
+        self._runtime._append_claim_event(
+            session,
+            receipt.task_id,
+            receipt.action_node_id,
+            receipt.investigation_execution_id,
+            EXECUTION_RECEIPT_EVENT,
+            receipt.receipt_id,
+            now,
+            {
+                "receipt_kind": receipt.receipt_kind,
+                "checkpoint_id": str(receipt.checkpoint_id),
+                "execution_id": str(receipt.execution_id),
+                "attempt_id": str(receipt.attempt_id),
+                "executor": receipt.executor.model_dump(mode="json"),
+                "receipt": receipt.model_dump(mode="json"),
+            },
+        )
+        session.flush()
+        return RecordedReceipt(receipt=receipt, replayed=False)
+
+    async def record(self, receipt: ExecutionReceipt) -> RecordedReceipt:
+        """Persist an ExecutionReceipt append-only; reject conflicting duplicates."""
+        return await self._runtime._run(
+            lambda session: self.record_in_session(session, receipt)
+        )
 
     async def get(self, task_id: UUID, receipt_id: UUID) -> ExecutionReceipt:
         def work(session: Session) -> ExecutionReceipt:
@@ -368,6 +422,33 @@ class ExecutionReceiptStore:
             ):
                 raise ReceiptNotFoundError("EXECUTION_RECEIPT_NOT_FOUND")
             return self._decode(row)
+
+        return await self._runtime._run(work)
+
+    async def find_for_attempt(
+        self, task_id: UUID, execution_id: UUID, attempt_id: UUID
+    ) -> ExecutionReceipt | None:
+        """Look up an already-persisted ExecutionReceipt by (task_id, execution_id, attempt_id)."""
+
+        def work(session: Session) -> ExecutionReceipt | None:
+            self._runtime._task(session, task_id, lock=False)
+            rows = session.scalars(
+                select(PermissionEventRow)
+                .where(
+                    PermissionEventRow.task_id == task_id,
+                    PermissionEventRow.kind == EXECUTION_RECEIPT_EVENT,
+                    PermissionEventRow.data["receipt"]["execution_id"].astext
+                    == str(execution_id),
+                    PermissionEventRow.data["receipt"]["attempt_id"].astext
+                    == str(attempt_id),
+                )
+                .order_by(PermissionEventRow.sequence.asc())
+            ).all()
+            if not rows:
+                return None
+            if len(rows) > 1:
+                raise ReceiptConflictError("EXECUTION_RECEIPT_MULTIPLE_FOR_ATTEMPT")
+            return self._decode(rows[0])
 
         return await self._runtime._run(work)
 

@@ -21,6 +21,7 @@ from typing import Literal, Protocol
 from uuid import UUID, uuid5
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, model_validator
+from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from agent.repair_authorization import RepairAuthorization
@@ -383,6 +384,73 @@ class IndependentExecutionVerifier:
             raise VerificationError("CAPTURE_DIGEST_TAMPERED")
         return capture, assessed.effect_contract, permit.operation
 
+    @staticmethod
+    def _decode_receipt(row: PermissionEventRow) -> VerificationReceipt:
+        decoded = VerificationReceipt.model_validate_json(
+            json.dumps(row.data.get("receipt"))
+        )
+        if not decoded.digest_valid() or decoded.verification_id != row.event_id:
+            raise VerificationError("VERIFICATION_RECEIPT_DIGEST_INVALID")
+        return decoded
+
+    @staticmethod
+    def _validate_receipt_binding(
+        receipt: VerificationReceipt,
+        *,
+        checkpoint: ExecutionCheckpoint,
+        exec_receipt: ExecutionReceipt,
+        principal: Principal,
+    ) -> None:
+        if not receipt.digest_valid():
+            raise VerificationError("VERIFICATION_RECEIPT_DIGEST_INVALID")
+        if (
+            receipt.receipt_kind != "VERIFICATION_RECEIPT"
+            or receipt.verifier != principal
+            or receipt.executor_actor_id != exec_receipt.executor.actor_id
+            or receipt.verifier.actor_id == exec_receipt.executor.actor_id
+            or receipt.task_id != checkpoint.task_id
+            or receipt.plan_version_id != checkpoint.plan_version_id
+            or receipt.action_node_id != checkpoint.action_node_id
+            or receipt.investigation_execution_id != checkpoint.investigation_execution_id
+            or receipt.checkpoint_id != checkpoint.checkpoint_id
+            or receipt.execution_receipt_id != exec_receipt.receipt_id
+            or receipt.execution_id != checkpoint.execution_id
+            or receipt.proposal_id != exec_receipt.proposal_id
+            or receipt.grant_id != exec_receipt.grant_id
+            or receipt.permit_id != exec_receipt.permit_id
+            or receipt.operation_fingerprint != checkpoint.operation_fingerprint
+            or receipt.capture_artifact_id != checkpoint.capture_artifact_id
+            or receipt.capture_digest != checkpoint.capture_digest
+            or (
+                receipt.verdict != "INCONCLUSIVE"
+                and receipt.observation_digest is None
+            )
+        ):
+            raise VerificationError("VERIFICATION_RECEIPT_BINDING_MISMATCH")
+
+    def _find_existing_receipts_sync(
+        self,
+        session: Session,
+        task_id: UUID,
+        checkpoint_id: UUID,
+        execution_receipt_id: UUID,
+    ) -> list[VerificationReceipt]:
+        self._runtime._task(session, task_id, lock=False)
+        rows = session.scalars(
+            select(PermissionEventRow)
+            .where(
+                PermissionEventRow.task_id == task_id,
+                PermissionEventRow.kind == VERIFICATION_RECEIPT_EVENT,
+                or_(
+                    PermissionEventRow.data["checkpoint_id"].astext == str(checkpoint_id),
+                    PermissionEventRow.data["execution_receipt_id"].astext
+                    == str(execution_receipt_id),
+                ),
+            )
+            .order_by(PermissionEventRow.sequence.asc())
+        ).all()
+        return [self._decode_receipt(row) for row in rows]
+
     def _persist_receipt_sync(
         self, session: Session, receipt: VerificationReceipt
     ) -> VerificationReceipt:
@@ -394,12 +462,34 @@ class IndependentExecutionVerifier:
                 or existing.kind != VERIFICATION_RECEIPT_EVENT
             ):
                 raise VerificationError("VERIFICATION_RECEIPT_ID_COLLISION")
-            decoded = VerificationReceipt.model_validate_json(
-                json.dumps(existing.data.get("receipt"))
-            )
+            decoded = self._decode_receipt(existing)
             if decoded.verification_digest != receipt.verification_digest:
                 raise VerificationError("VERIFICATION_RECEIPT_IMMUTABLE")
             return decoded
+
+        prior_rows = session.scalars(
+            select(PermissionEventRow)
+            .where(
+                PermissionEventRow.task_id == receipt.task_id,
+                PermissionEventRow.kind == VERIFICATION_RECEIPT_EVENT,
+                or_(
+                    PermissionEventRow.data["checkpoint_id"].astext
+                    == str(receipt.checkpoint_id),
+                    PermissionEventRow.data["execution_receipt_id"].astext
+                    == str(receipt.execution_receipt_id),
+                ),
+            )
+            .order_by(PermissionEventRow.sequence.asc())
+        ).all()
+        if prior_rows:
+            decoded_list = [self._decode_receipt(row) for row in prior_rows]
+            if len(decoded_list) > 1 or any(
+                item.verification_digest != receipt.verification_digest
+                for item in decoded_list
+            ):
+                raise VerificationError("CONFLICTING_VERIFICATION_RECEIPTS")
+            return decoded_list[0]
+
         self._runtime._append_claim_event(
             session,
             receipt.task_id,
@@ -416,7 +506,21 @@ class IndependentExecutionVerifier:
                 "receipt": receipt.model_dump(mode="json"),
             },
         )
+        session.flush()
         return receipt
+
+    @staticmethod
+    def _stage_and_position(
+        verdict: Verdict, *, simulated: bool
+    ) -> tuple[Literal["VERIFIED", "FAILED", "MANUAL_ESCALATION"], str]:
+        if verdict == "VERIFIED":
+            return (
+                "VERIFIED",
+                "verified_infrastructure_ready" if simulated else "verified",
+            )
+        if verdict == "NOT_VERIFIED":
+            return "FAILED", "verification_failed"
+        return "MANUAL_ESCALATION", "verification_inconclusive_escalation"
 
     async def get_receipt(
         self, task_id: UUID, verification_id: UUID
@@ -430,12 +534,26 @@ class IndependentExecutionVerifier:
                 or row.kind != VERIFICATION_RECEIPT_EVENT
             ):
                 raise VerificationError("VERIFICATION_RECEIPT_NOT_FOUND")
-            decoded = VerificationReceipt.model_validate_json(
-                json.dumps(row.data.get("receipt"))
-            )
-            if not decoded.digest_valid():
-                raise VerificationError("VERIFICATION_RECEIPT_DIGEST_INVALID")
-            return decoded
+            return self._decode_receipt(row)
+
+        return await self._runtime._run(work)
+
+    async def list_receipts_for_checkpoint(
+        self, task_id: UUID, checkpoint_id: UUID
+    ) -> list[VerificationReceipt]:
+        def work(session: Session) -> list[VerificationReceipt]:
+            self._runtime._task(session, task_id, lock=False)
+            rows = session.scalars(
+                select(PermissionEventRow)
+                .where(
+                    PermissionEventRow.task_id == task_id,
+                    PermissionEventRow.kind == VERIFICATION_RECEIPT_EVENT,
+                    PermissionEventRow.data["checkpoint_id"].astext
+                    == str(checkpoint_id),
+                )
+                .order_by(PermissionEventRow.sequence.asc())
+            ).all()
+            return [self._decode_receipt(row) for row in rows]
 
         return await self._runtime._run(work)
 
@@ -457,10 +575,21 @@ class IndependentExecutionVerifier:
         )
         try:
             checkpoint = await self._checkpoints.get(task_id, checkpoint_id)
-            if checkpoint.stage == "VERIFIED" and checkpoint.verification_id is not None:
+            if (
+                checkpoint.stage in {"VERIFIED", "FAILED", "MANUAL_ESCALATION"}
+                and checkpoint.verification_id is not None
+            ):
                 existing_receipt = await self.get_receipt(
                     task_id, checkpoint.verification_id
                 )
+                if checkpoint.receipt_id is not None:
+                    exec_receipt = await self._receipts.get(task_id, checkpoint.receipt_id)
+                    self._validate_receipt_binding(
+                        existing_receipt,
+                        checkpoint=checkpoint,
+                        exec_receipt=exec_receipt,
+                        principal=principal,
+                    )
                 return VerificationOutcome(
                     verdict=existing_receipt.verdict,
                     reason=existing_receipt.reason,
@@ -491,6 +620,47 @@ class IndependentExecutionVerifier:
             )
             if operation.target.environment_id not in principal.environments:
                 raise PermissionError("VERIFIER_ENVIRONMENT_OUT_OF_SCOPE")
+
+            # Crash-recovery check: if a VerificationReceipt was already persisted before
+            # checkpoint.verification_id was bound, validate and reuse it atomically without
+            # regenerating or modifying the original receipt.
+            existing_receipts = await self._runtime._run(
+                lambda session: self._find_existing_receipts_sync(
+                    session, task_id, checkpoint.checkpoint_id, exec_receipt.receipt_id
+                )
+            )
+            if len(existing_receipts) > 1:
+                raise VerificationError("CONFLICTING_VERIFICATION_RECEIPTS")
+            if len(existing_receipts) == 1:
+                reused = existing_receipts[0]
+                self._validate_receipt_binding(
+                    reused,
+                    checkpoint=checkpoint,
+                    exec_receipt=exec_receipt,
+                    principal=principal,
+                )
+                target_stage, position = self._stage_and_position(
+                    reused.verdict, simulated=reused.simulated
+                )
+                updated_cp = await self._checkpoints.advance(
+                    task_id=task_id,
+                    checkpoint_id=checkpoint_id,
+                    expected_version=checkpoint.version,
+                    to_stage=target_stage,
+                    execution_position=position,
+                    lease=lease,
+                    require_lease=True,
+                    check_ledger_revision=False,
+                    verification_id=reused.verification_id,
+                    reason=reused.reason,
+                )
+                return VerificationOutcome(
+                    verdict=reused.verdict,
+                    reason=reused.reason,
+                    checkpoint=updated_cp,
+                    receipt=reused,
+                    infrastructure_status=reused.infrastructure_status,
+                )
 
             # Independently read authoritative external state — NEVER trust Executor's claim alone.
             obs_response = await self._observer.observe(
@@ -556,41 +726,44 @@ class IndependentExecutionVerifier:
                 verified_at=now,
                 simulated=obs_response.simulated,
             )
-            persisted = await self._runtime._run(
-                lambda session: self._persist_receipt_sync(session, receipt)
+            target_stage, position = self._stage_and_position(
+                verdict, simulated=obs_response.simulated
             )
 
-            target_stage = (
-                "VERIFIED"
-                if verdict == "VERIFIED"
-                else "FAILED"
-                if verdict == "NOT_VERIFIED"
-                else "MANUAL_ESCALATION"
-            )
-            position = (
-                "verified_infrastructure_ready"
-                if verdict == "VERIFIED" and obs_response.simulated
-                else "verified"
-                if verdict == "VERIFIED"
-                else "verification_failed"
-                if verdict == "NOT_VERIFIED"
-                else "verification_inconclusive_escalation"
-            )
-            checkpoint = await self._checkpoints.advance(
-                task_id=task_id,
-                checkpoint_id=checkpoint_id,
-                expected_version=checkpoint.version,
-                to_stage=target_stage,  # type: ignore[arg-type]
-                execution_position=position,
-                lease=lease,
-                require_lease=True,
-                check_ledger_revision=False,
-                verification_id=persisted.verification_id,
-                reason=reason,
-            )
+            # Atomically persist VerificationReceipt AND bind checkpoint.verification_id
+            # in a single PostgreSQL transaction.
+            def commit_atomic(
+                session: Session,
+            ) -> tuple[VerificationReceipt, ExecutionCheckpoint]:
+                persisted = self._persist_receipt_sync(session, receipt)
+                self._validate_receipt_binding(
+                    persisted,
+                    checkpoint=checkpoint,
+                    exec_receipt=exec_receipt,
+                    principal=principal,
+                )
+                bound_stage, bound_pos = self._stage_and_position(
+                    persisted.verdict, simulated=persisted.simulated
+                )
+                advanced = self._checkpoints.advance_in_session(
+                    session,
+                    task_id=task_id,
+                    checkpoint_id=checkpoint_id,
+                    expected_version=checkpoint.version,
+                    to_stage=bound_stage,
+                    execution_position=bound_pos,
+                    lease=lease,
+                    require_lease=True,
+                    check_ledger_revision=False,
+                    verification_id=persisted.verification_id,
+                    reason=persisted.reason,
+                )
+                return persisted, advanced
+
+            persisted, checkpoint = await self._runtime._run(commit_atomic)
             return VerificationOutcome(
-                verdict=verdict,
-                reason=reason,
+                verdict=persisted.verdict,
+                reason=persisted.reason,
                 checkpoint=checkpoint,
                 receipt=persisted,
                 infrastructure_status=persisted.infrastructure_status,

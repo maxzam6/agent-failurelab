@@ -20,7 +20,7 @@ from pydantic import BaseModel, ConfigDict, JsonValue
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from agent.repair_authorization import RepairAuthorization
+from agent.repair_authorization import AuthorizationBlocked, RepairAuthorization
 from agent.repair_planner import RepairProposal, registered_action_id
 from gateway.execution_receipts import (
     ExecutionOutcomeStatus,
@@ -36,6 +36,7 @@ from runtime.checkpoints import (
     CheckpointLease,
     CheckpointStore,
     ExecutionCheckpoint,
+    ExecutionStage,
 )
 from runtime.models import (
     ActionRow,
@@ -43,8 +44,8 @@ from runtime.models import (
     PermissionEventRow,
     PermissionStateRow,
 )
-from runtime.permission_models import ExecutionPermit, PermissionState
-from runtime.permissions import PREPARED_PROPOSAL_EVENT
+from runtime.permission_models import ExecutionPermit, PermissionState, Result
+from runtime.permissions import PREPARED_PROPOSAL_EVENT, _Transaction
 from runtime.read_receipt import Digest
 
 SimulatedFaultMode = Literal[
@@ -499,6 +500,140 @@ class RepairExecutionDispatcher:
             evidence_refs=refs[:64],
         )
 
+    async def verify_consumed_permit_for_recovery(
+        self,
+        *,
+        checkpoint: ExecutionCheckpoint,
+        operation: OperationProposal,
+        principal: Principal,
+    ) -> Result:
+        """Strictly verify an already-CONSUMED Permit for recovering the exact same execution.
+
+        Never consumes the Grant again and never permits any other execution_id,
+        operation, proposal, or task to reuse a consumed Permit. Fails closed on
+        revoked approval, expired deadline, ledger/capture/fingerprint drift, or
+        missing/mismatched consumption audit event.
+        """
+        self._authorization._execution_actor(principal)
+        if checkpoint.permit_id is None or checkpoint.execution_id is None:
+            raise ValueError("CHECKPOINT_PERMIT_MISSING")
+        permit_id = checkpoint.permit_id
+        execution_id = checkpoint.execution_id
+        operation = operation.model_copy(deep=True)
+
+        def work(tx: _Transaction) -> Result:
+            permit = tx.state.execution_permits.get(permit_id)
+            if (
+                permit is None
+                or permit.task_id != tx.task
+                or permit.execution_id != execution_id
+                or permit.grant_id != checkpoint.grant_id
+                or permit.binding.proposal_id != checkpoint.proposal_id
+                or (
+                    checkpoint.proposal_version is not None
+                    and permit.binding.version != checkpoint.proposal_version
+                )
+                or permit.operation != operation
+                or operation.target.environment_id not in principal.environments
+            ):
+                return self._authorization._result(tx, "CONSUMED_PERMIT_SCOPE_MISMATCH")
+            if permit.status != "CONSUMED":
+                return self._authorization._result(
+                    tx, f"PERMIT_{permit.status}", permit=permit
+                )
+            consumed_event = tx.session.get(
+                PermissionEventRow, uuid5(permit.permit_id, "consumption-v1")
+            )
+            if (
+                consumed_event is None
+                or consumed_event.task_id != tx.task
+                or consumed_event.kind != "EXECUTION_PERMIT_CONSUMED"
+                or consumed_event.data.get("actor") != principal.model_dump(mode="json")
+                or consumed_event.data.get("permit_id") != str(permit.permit_id)
+                or consumed_event.data.get("execution_id") != str(execution_id)
+                or consumed_event.data.get("grant_id") != str(permit.grant_id)
+            ):
+                return self._authorization._result(
+                    tx, "PERMIT_CONSUMPTION_UNVERIFIED", permit=permit
+                )
+            grant = tx.state.grants.get(permit.grant_id)
+            if (
+                grant is None
+                or grant.task_id != tx.task
+                or grant.status != "EXHAUSTED"
+                or grant.used != 1
+                or grant.scope.max_uses != 1
+            ):
+                return self._authorization._result(
+                    tx, "CONSUMED_GRANT_UNAVAILABLE", permit=permit
+                )
+            if not tx.now < min(grant.expires_at, permit.expires_at):
+                return self._authorization._result(
+                    tx, "PERMIT_EXPIRED", permit=permit
+                )
+            state = tx.state.proposal_authorizations.get(permit.binding.proposal_id)
+            if (
+                state is None
+                or state.approver not in self._authorization._operators
+                or not self._authorization._approval_matches(tx, grant, state)
+            ):
+                return self._authorization._result(
+                    tx, "HUMAN_APPROVAL_REVOKED_OR_UNVERIFIED", state=state, permit=permit
+                )
+            try:
+                decision, capture_binding = self._authorization._revalidate_grant(
+                    tx, grant, permit.binding
+                )
+            except AuthorizationBlocked as exc:
+                tx.sync_permits()
+                return self._authorization._result(
+                    tx, exc.reason, state=state, permit=permit
+                )
+            if (
+                decision.payload_hash != checkpoint.operation_fingerprint
+                or grant.fingerprint != checkpoint.operation_fingerprint
+            ):
+                return self._authorization._result(
+                    tx, "OPERATION_FINGERPRINT_CHANGED", state=state, permit=permit
+                )
+            if (
+                capture_binding.capture_artifact_id != checkpoint.capture_artifact_id
+                or capture_binding.capture_digest != checkpoint.capture_digest
+            ):
+                return self._authorization._result(
+                    tx, "CAPTURE_BINDING_CHANGED", state=state, permit=permit
+                )
+            if not self._authorization._permit_matches(
+                tx,
+                permit.model_copy(update={"status": "ISSUED"}),
+                grant,
+                state,
+                decision,
+                principal,
+                capture_binding,
+            ):
+                return self._authorization._result(
+                    tx, "PERMIT_BINDING_CHANGED", state=state, permit=permit
+                )
+            tx.emit(
+                "EXECUTION_PERMIT_RECOVERY_VERIFIED",
+                permit_id=permit.permit_id,
+                execution_id=execution_id,
+                grant_id=grant.grant_id,
+                checkpoint_id=checkpoint.checkpoint_id,
+            )
+            return self._authorization._result(
+                tx,
+                "CONSUMED_PERMIT_RECOVERY_VALID",
+                approved=True,
+                state=state,
+                permit=permit,
+            )
+
+        return await self._authorization._permit_transaction(
+            checkpoint.task_id, permit_id, principal=principal, work=work
+        )
+
     async def prepare_dispatch(
         self,
         *,
@@ -753,14 +888,34 @@ class RepairExecutionDispatcher:
                 )
 
             # Full live authorization check (Grant, Approval, Permit, CaptureBinding, Ledger, Plan B).
-            permit_result = await self._authorization.check_permit(
-                task_id,
-                ctx.permit.permit_id,
-                ctx.permit.execution_id,
-                operation,
-                principal=principal,
-                consume=self._consume_permit,
-            )
+            # If this is a Recovery Worker retry of the exact same already-consumed execution
+            # (`RETRY_PENDING` + `recovered=True` + `permit.status == "CONSUMED"`), verify the
+            # consumed Permit's full binding without re-consuming the single-use Grant.
+            # Fresh DISPATCH_READY dispatches NEVER bypass PERMIT_CONSUMED.
+            permit_consumed_this_dispatch = False
+            if (
+                checkpoint.stage == "RETRY_PENDING"
+                and recovered
+                and ctx.permit.status == "CONSUMED"
+            ):
+                permit_result = await self.verify_consumed_permit_for_recovery(
+                    checkpoint=checkpoint,
+                    operation=operation,
+                    principal=principal,
+                )
+                permit_consumed_this_dispatch = True
+            else:
+                permit_result = await self._authorization.check_permit(
+                    task_id,
+                    ctx.permit.permit_id,
+                    ctx.permit.execution_id,
+                    operation,
+                    principal=principal,
+                    consume=self._consume_permit,
+                )
+                permit_consumed_this_dispatch = (
+                    self._consume_permit and permit_result.outcome == "APPROVED"
+                )
             if permit_result.outcome != "APPROVED":
                 checkpoint = await self._checkpoints.advance(
                     task_id=task_id,
@@ -824,60 +979,73 @@ class RepairExecutionDispatcher:
                     unknown_outcome=False,
                     simulated=pre_inspect.simulated,
                 )
-                recorded = await self._receipts.record(receipt)
-                checkpoint = await self._checkpoints.advance(
-                    task_id=task_id,
-                    checkpoint_id=checkpoint_id,
-                    expected_version=checkpoint.version,
-                    to_stage="EXECUTION_PENDING",
-                    execution_position="converging_external_commit",
-                    lease=active_lease,
-                    require_lease=True,
-                    expected_operation_fingerprint=ctx.operation_fingerprint,
-                    attempt_id=attempt_id,
-                    reason="EXTERNAL_ALREADY_COMMITTED",
-                )
-                checkpoint = await self._checkpoints.advance(
-                    task_id=task_id,
-                    checkpoint_id=checkpoint_id,
-                    expected_version=checkpoint.version,
-                    to_stage="EXECUTING",
-                    execution_position="external_commit_observed",
-                    lease=active_lease,
-                    require_lease=True,
-                    expected_operation_fingerprint=ctx.operation_fingerprint,
-                    reason="EXTERNAL_ALREADY_COMMITTED",
-                )
-                checkpoint = await self._checkpoints.advance(
-                    task_id=task_id,
-                    checkpoint_id=checkpoint_id,
-                    expected_version=checkpoint.version,
-                    to_stage="EXECUTION_RECEIPT_RECORDED",
-                    execution_position="receipt_recorded",
-                    lease=active_lease,
-                    require_lease=True,
-                    expected_operation_fingerprint=ctx.operation_fingerprint,
-                    receipt_id=recorded.receipt.receipt_id,
-                    reason="EXTERNAL_ALREADY_COMMITTED",
-                )
-                checkpoint = await self._checkpoints.advance(
-                    task_id=task_id,
-                    checkpoint_id=checkpoint_id,
-                    expected_version=checkpoint.version,
-                    to_stage="VERIFICATION_PENDING",
-                    execution_position="awaiting_independent_verification",
-                    lease=active_lease,
-                    require_lease=True,
-                    expected_operation_fingerprint=ctx.operation_fingerprint,
-                    reason="AWAITING_INDEPENDENT_VERIFICATION",
+
+                def converge_pre_committed(
+                    session: Session,
+                ) -> tuple[ExecutionReceipt, ExecutionCheckpoint]:
+                    rec = self._receipts.record_in_session(session, receipt)
+                    cp = self._checkpoints.advance_in_session(
+                        session,
+                        task_id=task_id,
+                        checkpoint_id=checkpoint_id,
+                        expected_version=checkpoint.version,
+                        to_stage="EXECUTION_PENDING",
+                        execution_position="converging_external_commit",
+                        lease=active_lease,
+                        require_lease=True,
+                        expected_operation_fingerprint=ctx.operation_fingerprint,
+                        attempt_id=attempt_id,
+                        reason="EXTERNAL_ALREADY_COMMITTED",
+                    )
+                    cp = self._checkpoints.advance_in_session(
+                        session,
+                        task_id=task_id,
+                        checkpoint_id=checkpoint_id,
+                        expected_version=cp.version,
+                        to_stage="EXECUTING",
+                        execution_position="external_commit_observed",
+                        lease=active_lease,
+                        require_lease=True,
+                        expected_operation_fingerprint=ctx.operation_fingerprint,
+                        reason="EXTERNAL_ALREADY_COMMITTED",
+                    )
+                    cp = self._checkpoints.advance_in_session(
+                        session,
+                        task_id=task_id,
+                        checkpoint_id=checkpoint_id,
+                        expected_version=cp.version,
+                        to_stage="EXECUTION_RECEIPT_RECORDED",
+                        execution_position="receipt_recorded",
+                        lease=active_lease,
+                        require_lease=True,
+                        expected_operation_fingerprint=ctx.operation_fingerprint,
+                        receipt_id=rec.receipt.receipt_id,
+                        reason="EXTERNAL_ALREADY_COMMITTED",
+                    )
+                    cp = self._checkpoints.advance_in_session(
+                        session,
+                        task_id=task_id,
+                        checkpoint_id=checkpoint_id,
+                        expected_version=cp.version,
+                        to_stage="VERIFICATION_PENDING",
+                        execution_position="awaiting_independent_verification",
+                        lease=active_lease,
+                        require_lease=True,
+                        expected_operation_fingerprint=ctx.operation_fingerprint,
+                        reason="AWAITING_INDEPENDENT_VERIFICATION",
+                    )
+                    return rec.receipt, cp
+
+                persisted_receipt, checkpoint = await self._runtime._run(
+                    converge_pre_committed
                 )
                 return DispatchResult(
                     status="VERIFICATION_PENDING",
                     reason="EXTERNAL_ALREADY_COMMITTED",
                     checkpoint=checkpoint,
-                    receipt=recorded.receipt,
+                    receipt=persisted_receipt,
                     deduplicated=True,
-                    permit_consumed=self._consume_permit,
+                    permit_consumed=permit_consumed_this_dispatch,
                 )
 
             attempt_id = uuid4()
@@ -1023,100 +1191,79 @@ class RepairExecutionDispatcher:
                 or outcome.outcome_status in {"TIMEOUT", "UNKNOWN_OUTCOME"},
                 simulated=outcome.external_authority.simulated,
             )
-            recorded = await self._receipts.record(receipt)
-
-            # Always record EXECUTION_RECEIPT_RECORDED first so receipt_id is bound atomically.
-            checkpoint = await self._checkpoints.advance(
-                task_id=task_id,
-                checkpoint_id=checkpoint_id,
-                expected_version=checkpoint.version,
-                to_stage="EXECUTION_RECEIPT_RECORDED",
-                execution_position="execution_receipt_recorded",
-                lease=active_lease,
-                require_lease=True,
-                check_ledger_revision=False,
-                receipt_id=recorded.receipt.receipt_id,
-                reason=outcome.reason or outcome.outcome_status,
-            )
-
+            next_stage: ExecutionStage
+            next_position: str
+            next_reason: str
+            result_status: Literal[
+                "VERIFICATION_PENDING",
+                "MANUAL_ESCALATION",
+                "UNKNOWN_OUTCOME",
+                "FAILED",
+            ]
             if outcome.outcome_status == "SUCCEEDED":
                 # NEVER mark VERIFIED on handler success; independent verification is mandatory.
-                checkpoint = await self._checkpoints.advance(
+                next_stage = "VERIFICATION_PENDING"
+                next_position = "awaiting_independent_verification"
+                next_reason = "AWAITING_INDEPENDENT_VERIFICATION"
+                result_status = "VERIFICATION_PENDING"
+            elif outcome.outcome_status == "PARTIAL" or outcome.partial_execution:
+                next_stage = "MANUAL_ESCALATION"
+                next_position = "partial_execution_escalation"
+                next_reason = outcome.reason or "PARTIAL_EXECUTION_REQUIRES_HUMAN"
+                result_status = "MANUAL_ESCALATION"
+            elif outcome.outcome_status in {"TIMEOUT", "UNKNOWN_OUTCOME"} or outcome.unknown_outcome:
+                next_stage = "UNKNOWN_OUTCOME"
+                next_position = "unknown_outcome_awaiting_recovery"
+                next_reason = outcome.reason or "UNKNOWN_EXECUTION_OUTCOME"
+                result_status = "UNKNOWN_OUTCOME"
+            else:
+                next_stage = "FAILED"
+                next_position = "execution_failed"
+                next_reason = outcome.reason or "EXECUTION_FAILED"
+                result_status = "FAILED"
+
+            # Atomically persist immutable ExecutionReceipt AND bind checkpoint.receipt_id
+            # plus transition to the post-receipt stage inside ONE PostgreSQL transaction.
+            def commit_receipt_and_checkpoint(
+                session: Session,
+            ) -> tuple[ExecutionReceipt, ExecutionCheckpoint]:
+                rec = self._receipts.record_in_session(session, receipt)
+                cp = self._checkpoints.advance_in_session(
+                    session,
                     task_id=task_id,
                     checkpoint_id=checkpoint_id,
                     expected_version=checkpoint.version,
-                    to_stage="VERIFICATION_PENDING",
-                    execution_position="awaiting_independent_verification",
+                    to_stage="EXECUTION_RECEIPT_RECORDED",
+                    execution_position="execution_receipt_recorded",
                     lease=active_lease,
                     require_lease=True,
                     check_ledger_revision=False,
-                    reason="AWAITING_INDEPENDENT_VERIFICATION",
+                    receipt_id=rec.receipt.receipt_id,
+                    reason=outcome.reason or outcome.outcome_status,
                 )
-                return DispatchResult(
-                    status="VERIFICATION_PENDING",
-                    reason="AWAITING_INDEPENDENT_VERIFICATION",
-                    checkpoint=checkpoint,
-                    receipt=recorded.receipt,
-                    permit_consumed=self._consume_permit,
-                )
-
-            if outcome.outcome_status == "PARTIAL" or outcome.partial_execution:
-                checkpoint = await self._checkpoints.advance(
+                cp = self._checkpoints.advance_in_session(
+                    session,
                     task_id=task_id,
                     checkpoint_id=checkpoint_id,
-                    expected_version=checkpoint.version,
-                    to_stage="MANUAL_ESCALATION",
-                    execution_position="partial_execution_escalation",
+                    expected_version=cp.version,
+                    to_stage=next_stage,
+                    execution_position=next_position,
                     lease=active_lease,
                     require_lease=True,
                     check_ledger_revision=False,
-                    reason=outcome.reason or "PARTIAL_EXECUTION_REQUIRES_HUMAN",
+                    reason=next_reason,
                 )
-                return DispatchResult(
-                    status="MANUAL_ESCALATION",
-                    reason=outcome.reason or "PARTIAL_EXECUTION_REQUIRES_HUMAN",
-                    checkpoint=checkpoint,
-                    receipt=recorded.receipt,
-                    permit_consumed=self._consume_permit,
-                )
+                return rec.receipt, cp
 
-            if outcome.outcome_status in {"TIMEOUT", "UNKNOWN_OUTCOME"} or outcome.unknown_outcome:
-                checkpoint = await self._checkpoints.advance(
-                    task_id=task_id,
-                    checkpoint_id=checkpoint_id,
-                    expected_version=checkpoint.version,
-                    to_stage="UNKNOWN_OUTCOME",
-                    execution_position="unknown_outcome_awaiting_recovery",
-                    lease=active_lease,
-                    require_lease=True,
-                    check_ledger_revision=False,
-                    reason=outcome.reason or "UNKNOWN_EXECUTION_OUTCOME",
-                )
-                return DispatchResult(
-                    status="UNKNOWN_OUTCOME",
-                    reason=outcome.reason or "UNKNOWN_EXECUTION_OUTCOME",
-                    checkpoint=checkpoint,
-                    receipt=recorded.receipt,
-                    permit_consumed=self._consume_permit,
-                )
-
-            checkpoint = await self._checkpoints.advance(
-                task_id=task_id,
-                checkpoint_id=checkpoint_id,
-                expected_version=checkpoint.version,
-                to_stage="FAILED",
-                execution_position="execution_failed",
-                lease=active_lease,
-                require_lease=True,
-                check_ledger_revision=False,
-                reason=outcome.reason or "EXECUTION_FAILED",
+            persisted_receipt, checkpoint = await self._runtime._run(
+                commit_receipt_and_checkpoint
             )
             return DispatchResult(
-                status="FAILED",
-                reason=outcome.reason or "EXECUTION_FAILED",
+                status=result_status,
+                reason=next_reason,
                 checkpoint=checkpoint,
-                receipt=recorded.receipt,
-                permit_consumed=self._consume_permit,
+                receipt=persisted_receipt,
+                permit_consumed=permit_consumed_this_dispatch,
             )
         finally:
             if owns_lease and active_lease is not None and not keep_lease_on_crash:

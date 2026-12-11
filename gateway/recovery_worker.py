@@ -28,6 +28,8 @@ from gateway.execution_receipts import (
     ExecutionReceipt,
     ExecutionReceiptStore,
     ExternalAuthorityResult,
+    ReceiptConflictError,
+    validate_execution_receipt_binding,
 )
 from runtime.authority import Principal
 from runtime.checkpoints import (
@@ -284,10 +286,77 @@ class ExecutionRecoveryWorker:
                     target_environment_id=target_env,
                 )
 
-            # Check for local-vs-external inconsistency FIRST (safety critical).
+            # Recover any already-persisted ExecutionReceipt (including when a crash occurred
+            # after ExecutionReceipt commit before checkpoint.receipt_id was bound) and
+            # validate its full Digest and cross-entity bindings fail-closed.
             existing_receipt: ExecutionReceipt | None = None
-            if checkpoint.receipt_id is not None:
-                existing_receipt = await self._receipts.get(task_id, checkpoint.receipt_id)
+            try:
+                if checkpoint.receipt_id is not None:
+                    existing_receipt = await self._receipts.get(
+                        task_id, checkpoint.receipt_id
+                    )
+                else:
+                    if checkpoint.attempt_id is not None:
+                        existing_receipt = await self._receipts.find_for_attempt(
+                            task_id, checkpoint.execution_id, checkpoint.attempt_id
+                        )
+                    if existing_receipt is None:
+                        candidates = await self._receipts.list_for_execution(
+                            task_id, checkpoint.execution_id
+                        )
+                        if len(candidates) > 1:
+                            raise ReceiptConflictError(
+                                "MULTIPLE_UNBOUND_EXECUTION_RECEIPTS"
+                            )
+                        if len(candidates) == 1:
+                            existing_receipt = candidates[0]
+                if existing_receipt is not None:
+                    if (
+                        checkpoint.proposal_id is None
+                        or checkpoint.grant_id is None
+                        or checkpoint.capture_artifact_id is None
+                        or checkpoint.capture_digest is None
+                    ):
+                        raise ReceiptConflictError("CHECKPOINT_BINDINGS_INCOMPLETE")
+                    validate_execution_receipt_binding(
+                        existing_receipt,
+                        task_id=checkpoint.task_id,
+                        plan_version_id=checkpoint.plan_version_id,
+                        action_node_id=checkpoint.action_node_id,
+                        investigation_execution_id=checkpoint.investigation_execution_id,
+                        checkpoint_id=checkpoint.checkpoint_id,
+                        proposal_id=checkpoint.proposal_id,
+                        proposal_version=checkpoint.proposal_version,
+                        grant_id=checkpoint.grant_id,
+                        permit_id=checkpoint.permit_id,
+                        execution_id=checkpoint.execution_id,
+                        operation_fingerprint=checkpoint.operation_fingerprint,
+                        capture_artifact_id=checkpoint.capture_artifact_id,
+                        capture_digest=checkpoint.capture_digest,
+                        ledger_revision=checkpoint.ledger_revision,
+                        executor=self._principal,
+                    )
+            except ReceiptConflictError as exc:
+                checkpoint = await self._checkpoints.advance(
+                    task_id=task_id,
+                    checkpoint_id=checkpoint_id,
+                    expected_version=checkpoint.version,
+                    to_stage="MANUAL_ESCALATION",
+                    execution_position="receipt_binding_conflict_escalation",
+                    lease=lease,
+                    require_lease=True,
+                    check_ledger_revision=False,
+                    reason=exc.code,
+                )
+                return await self._finalize(
+                    checkpoint=checkpoint,
+                    from_stage=from_stage,
+                    classification="MANUAL_ESCALATION",
+                    reason=exc.code,
+                    external=external,
+                    receipt=existing_receipt,
+                    escalated=True,
+                )
 
             if external is not None and external.authority_status in {
                 "PARTIAL",
@@ -395,87 +464,162 @@ class ExecutionRecoveryWorker:
                         escalated=True,
                     )
 
-                receipt = existing_receipt
-                if receipt is None or receipt.outcome_status != "SUCCEEDED":
-                    ctx = await self._runtime._run(
-                        lambda session: self._dispatcher._load_authorized_context_sync(
-                            session, task_id, checkpoint.permit_id  # type: ignore[arg-type]
-                        )
-                    )
-                    now = self._runtime.clock.utc_now()
-                    converge_attempt = checkpoint.attempt_id or uuid5(
-                        checkpoint.execution_id, "recovery-converged-commit"
-                    )
-                    if (
-                        existing_receipt is not None
-                        and existing_receipt.attempt_id == converge_attempt
-                    ):
-                        # Original attempt already had a TIMEOUT/UNKNOWN receipt; keep it immutable
-                        # and record a distinct recovery-convergence receipt.
-                        converge_attempt = uuid5(
-                            checkpoint.execution_id,
-                            f"recovery-converged-commit:{checkpoint.version}",
-                        )
-                    receipt = ExecutionReceipt.build(
-                        checkpoint_id=checkpoint.checkpoint_id,
-                        task_id=task_id,
-                        plan_version_id=checkpoint.plan_version_id,
-                        action_node_id=checkpoint.action_node_id,
-                        investigation_execution_id=checkpoint.investigation_execution_id,
-                        executor=self._principal,
-                        proposal_id=ctx.proposal_id,
-                        proposal_version=ctx.proposal_version,
-                        grant_id=ctx.grant_id,
-                        permit_id=ctx.permit.permit_id,
-                        execution_id=ctx.permit.execution_id,
-                        attempt_id=converge_attempt,
-                        action_id=ctx.action_id,
-                        operation=ctx.permit.operation.operation,
-                        target=ctx.permit.operation.target,
-                        operation_fingerprint=ctx.operation_fingerprint,
-                        ledger_revision=checkpoint.ledger_revision,
-                        capture_artifact_id=ctx.capture_artifact_id,
-                        capture_digest=ctx.capture_digest,
-                        started_stage=from_stage,
-                        ended_stage="EXECUTION_RECEIPT_RECORDED",
-                        started_at=now,
-                        completed_at=now,
-                        outcome_status="SUCCEEDED",
-                        external_authority=external,
-                        partial_execution=False,
-                        retried=checkpoint.retry_count > 0,
-                        retry_count=checkpoint.retry_count,
-                        recovered=True,
-                        recovery_reason="EXTERNAL_COMPLETED_CONVERGED",
-                        unknown_outcome=False,
-                        simulated=external.simulated,
-                    )
-                    recorded = await self._receipts.record(receipt)
-                    receipt = recorded.receipt
+                if (
+                    existing_receipt is not None
+                    and existing_receipt.outcome_status == "SUCCEEDED"
+                ):
+                    # Reuse the original validated ExecutionReceipt directly without
+                    # generating a duplicate or conflicting receipt.
+                    reused_receipt = existing_receipt
 
-                checkpoint = await self._checkpoints.advance(
-                    task_id=task_id,
-                    checkpoint_id=checkpoint_id,
-                    expected_version=checkpoint.version,
-                    to_stage="EXECUTION_RECEIPT_RECORDED",
-                    execution_position="recovery_converged_receipt",
-                    lease=lease,
-                    require_lease=True,
-                    check_ledger_revision=False,
-                    receipt_id=receipt.receipt_id,
-                    reason="EXTERNAL_COMPLETED_CONVERGED",
+                    def bind_reused_receipt(session: Session) -> ExecutionCheckpoint:
+                        cp = checkpoint
+                        if cp.receipt_id is None or cp.stage != "VERIFICATION_PENDING":
+                            cp = self._checkpoints.advance_in_session(
+                                session,
+                                task_id=task_id,
+                                checkpoint_id=checkpoint_id,
+                                expected_version=cp.version,
+                                to_stage="EXECUTION_RECEIPT_RECORDED",
+                                execution_position="recovery_reused_existing_receipt",
+                                lease=lease,
+                                require_lease=True,
+                                check_ledger_revision=False,
+                                receipt_id=reused_receipt.receipt_id,
+                                reason="EXTERNAL_COMPLETED_CONVERGED",
+                            )
+                        return self._checkpoints.advance_in_session(
+                            session,
+                            task_id=task_id,
+                            checkpoint_id=checkpoint_id,
+                            expected_version=cp.version,
+                            to_stage="VERIFICATION_PENDING",
+                            execution_position="awaiting_independent_verification",
+                            lease=lease,
+                            require_lease=True,
+                            check_ledger_revision=False,
+                            reason="CONVERGED_AWAITING_VERIFICATION",
+                        )
+
+                    checkpoint = await self._runtime._run(bind_reused_receipt)
+                    return await self._finalize(
+                        checkpoint=checkpoint,
+                        from_stage=from_stage,
+                        classification="EXTERNAL_COMPLETED_CONVERGE",
+                        reason="EXTERNAL_COMPLETED_CONVERGED",
+                        external=external,
+                        receipt=reused_receipt,
+                        converged=True,
+                    )
+
+                if existing_receipt is not None:
+                    # An immutable non-SUCCEEDED receipt already exists while external
+                    # is now COMMITTED; never overwrite original receipt facts.
+                    checkpoint = await self._checkpoints.advance(
+                        task_id=task_id,
+                        checkpoint_id=checkpoint_id,
+                        expected_version=checkpoint.version,
+                        to_stage="MANUAL_ESCALATION",
+                        execution_position="existing_non_succeeded_receipt_escalation",
+                        lease=lease,
+                        require_lease=True,
+                        check_ledger_revision=False,
+                        receipt_id=(
+                            existing_receipt.receipt_id
+                            if checkpoint.receipt_id is None
+                            else None
+                        ),
+                        reason="EXISTING_RECEIPT_CONFLICTS_WITH_EXTERNAL_COMMIT",
+                    )
+                    return await self._finalize(
+                        checkpoint=checkpoint,
+                        from_stage=from_stage,
+                        classification="MANUAL_ESCALATION",
+                        reason="EXISTING_RECEIPT_CONFLICTS_WITH_EXTERNAL_COMMIT",
+                        external=external,
+                        receipt=existing_receipt,
+                        escalated=True,
+                    )
+
+                # Crash occurred after external commit before any local ExecutionReceipt
+                # was recorded: atomically persist the convergence receipt AND advance
+                # the checkpoint in ONE PostgreSQL transaction.
+                ctx = await self._runtime._run(
+                    lambda session: self._dispatcher._load_authorized_context_sync(
+                        session, task_id, checkpoint.permit_id  # type: ignore[arg-type]
+                    )
                 )
-                checkpoint = await self._checkpoints.advance(
-                    task_id=task_id,
-                    checkpoint_id=checkpoint_id,
-                    expected_version=checkpoint.version,
-                    to_stage="VERIFICATION_PENDING",
-                    execution_position="awaiting_independent_verification",
-                    lease=lease,
-                    require_lease=True,
-                    check_ledger_revision=False,
-                    reason="CONVERGED_AWAITING_VERIFICATION",
+                now = self._runtime.clock.utc_now()
+                converge_attempt = checkpoint.attempt_id or uuid5(
+                    checkpoint.execution_id, "recovery-converged-commit"
                 )
+                converge_receipt = ExecutionReceipt.build(
+                    checkpoint_id=checkpoint.checkpoint_id,
+                    task_id=task_id,
+                    plan_version_id=checkpoint.plan_version_id,
+                    action_node_id=checkpoint.action_node_id,
+                    investigation_execution_id=checkpoint.investigation_execution_id,
+                    executor=self._principal,
+                    proposal_id=ctx.proposal_id,
+                    proposal_version=ctx.proposal_version,
+                    grant_id=ctx.grant_id,
+                    permit_id=ctx.permit.permit_id,
+                    execution_id=ctx.permit.execution_id,
+                    attempt_id=converge_attempt,
+                    action_id=ctx.action_id,
+                    operation=ctx.permit.operation.operation,
+                    target=ctx.permit.operation.target,
+                    operation_fingerprint=ctx.operation_fingerprint,
+                    ledger_revision=checkpoint.ledger_revision,
+                    capture_artifact_id=ctx.capture_artifact_id,
+                    capture_digest=ctx.capture_digest,
+                    started_stage=from_stage,
+                    ended_stage="EXECUTION_RECEIPT_RECORDED",
+                    started_at=now,
+                    completed_at=now,
+                    outcome_status="SUCCEEDED",
+                    external_authority=external,
+                    partial_execution=False,
+                    retried=checkpoint.retry_count > 0,
+                    retry_count=checkpoint.retry_count,
+                    recovered=True,
+                    recovery_reason="EXTERNAL_COMPLETED_CONVERGED",
+                    unknown_outcome=False,
+                    simulated=external.simulated,
+                )
+
+                def commit_converged(
+                    session: Session,
+                ) -> tuple[ExecutionReceipt, ExecutionCheckpoint]:
+                    rec = self._receipts.record_in_session(session, converge_receipt)
+                    cp = self._checkpoints.advance_in_session(
+                        session,
+                        task_id=task_id,
+                        checkpoint_id=checkpoint_id,
+                        expected_version=checkpoint.version,
+                        to_stage="EXECUTION_RECEIPT_RECORDED",
+                        execution_position="recovery_converged_receipt",
+                        lease=lease,
+                        require_lease=True,
+                        check_ledger_revision=False,
+                        receipt_id=rec.receipt.receipt_id,
+                        reason="EXTERNAL_COMPLETED_CONVERGED",
+                    )
+                    cp = self._checkpoints.advance_in_session(
+                        session,
+                        task_id=task_id,
+                        checkpoint_id=checkpoint_id,
+                        expected_version=cp.version,
+                        to_stage="VERIFICATION_PENDING",
+                        execution_position="awaiting_independent_verification",
+                        lease=lease,
+                        require_lease=True,
+                        check_ledger_revision=False,
+                        reason="CONVERGED_AWAITING_VERIFICATION",
+                    )
+                    return rec.receipt, cp
+
+                receipt, checkpoint = await self._runtime._run(commit_converged)
                 return await self._finalize(
                     checkpoint=checkpoint,
                     from_stage=from_stage,
@@ -555,22 +699,33 @@ class ExecutionRecoveryWorker:
                 )
 
             # Case 3: Re-validate live Permit / Grant / Approval / Plan B confirmation.
+            # If the Permit was already CONSUMED by this exact execution before crashing,
+            # verify its strict consumed-permit bindings without re-consuming Grant.
             ctx = await self._runtime._run(
                 lambda session: self._dispatcher._load_authorized_context_sync(
                     session, task_id, checkpoint.permit_id
                 )
             )
-            permit_result = await self._authorization.check_permit(
-                task_id,
-                ctx.permit.permit_id,
-                ctx.permit.execution_id,
-                ctx.permit.operation,
-                principal=self._principal,
-                consume=False,
-            )
+            if ctx.permit.status == "CONSUMED":
+                permit_result = await self._dispatcher.verify_consumed_permit_for_recovery(
+                    checkpoint=checkpoint,
+                    operation=ctx.permit.operation,
+                    principal=self._principal,
+                )
+            else:
+                permit_result = await self._authorization.check_permit(
+                    task_id,
+                    ctx.permit.permit_id,
+                    ctx.permit.execution_id,
+                    ctx.permit.operation,
+                    principal=self._principal,
+                    consume=False,
+                )
             if permit_result.outcome != "APPROVED":
                 classification_from_auth: RecoveryClassification = "PERMIT_INVALID"
-                if any(
+                if "FINGERPRINT" in permit_result.reason:
+                    classification_from_auth = "FINGERPRINT_CHANGED"
+                elif any(
                     token in permit_result.reason
                     for token in ("CAPTURE", "SNAPSHOT", "LEDGER", "EVIDENCE", "CONFIRMATION")
                 ):

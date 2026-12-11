@@ -355,7 +355,7 @@ class CheckpointStore:
         investigation_execution_id: UUID,
         operation_fingerprint: str,
         ledger_revision: int,
-        stage: ExecutionStage = "PREPARED",
+        stage: Literal["PREPARED"] = "PREPARED",
         execution_position: str = "prepared",
         proposal_id: UUID | None = None,
         proposal_version: str | None = None,
@@ -367,7 +367,21 @@ class CheckpointStore:
         evidence_refs: Sequence[UUID] = (),
         reason: str | None = None,
     ) -> ExecutionCheckpoint:
-        """Create or idempotently fetch the persistent checkpoint for a proposal/action."""
+        """Create or idempotently fetch the persistent PREPARED checkpoint for a proposal/action.
+
+        Only initial stage `PREPARED` is permitted so callers cannot skip human
+        approval or execution authorization stages at creation time.
+        """
+        if stage != "PREPARED":
+            raise CheckpointTransitionError(
+                "CHECKPOINT_INVALID_INITIAL_STAGE",
+                f"Initial checkpoint stage must be PREPARED, got {stage!r}",
+            )
+        if grant_id is not None or permit_id is not None or execution_id is not None:
+            raise CheckpointTransitionError(
+                "CHECKPOINT_INITIAL_AUTHORIZATION_FORBIDDEN",
+                "Initial PREPARED checkpoint cannot pre-bind grant_id, permit_id, or execution_id",
+            )
         if not execution_position or not execution_position.strip():
             raise ValueError("execution_position must be non-empty")
         normalized_refs = _normalize_evidence_refs(evidence_refs)
@@ -652,6 +666,163 @@ class CheckpointStore:
 
         await self._runtime._run(work)
 
+    def advance_in_session(
+        self,
+        session: Session,
+        *,
+        task_id: UUID,
+        checkpoint_id: UUID,
+        expected_version: int,
+        to_stage: ExecutionStage,
+        execution_position: str,
+        transition_id: UUID | None = None,
+        lease: CheckpointLease | None = None,
+        require_lease: bool = False,
+        expected_operation_fingerprint: str | None = None,
+        check_ledger_revision: bool = True,
+        proposal_id: UUID | None = None,
+        proposal_version: str | None = None,
+        grant_id: UUID | None = None,
+        permit_id: UUID | None = None,
+        execution_id: UUID | None = None,
+        attempt_id: UUID | None = None,
+        capture_artifact_id: UUID | None = None,
+        capture_digest: str | None = None,
+        receipt_id: UUID | None = None,
+        verification_id: UUID | None = None,
+        evidence_refs: Sequence[UUID] | None = None,
+        increment_retry: bool = False,
+        reason: str | None = None,
+    ) -> ExecutionCheckpoint:
+        """Advance a checkpoint inside a caller-owned PostgreSQL transaction."""
+        if not execution_position or not execution_position.strip():
+            raise ValueError("execution_position must be non-empty")
+        normalized_refs = (
+            _normalize_evidence_refs(evidence_refs) if evidence_refs is not None else None
+        )
+        row = self._lock_row(session, task_id, checkpoint_id)
+        now = self._runtime.clock.utc_now()
+        self._check_lease(row, lease, now, require_lease=require_lease)
+
+        # Idempotent retry of the exact same transition_id.
+        if transition_id is not None and row.last_transition_id == transition_id:
+            if (
+                row.stage == to_stage
+                and row.execution_position == execution_position
+                and expected_version in (row.version - 1, row.version)
+            ):
+                return _to_model(row)
+            raise CheckpointConflict("CHECKPOINT_TRANSITION_ID_CONFLICT")
+
+        if row.version != expected_version:
+            raise CheckpointVersionConflict(
+                "CHECKPOINT_VERSION_CONFLICT",
+                f"Expected version {expected_version}, found {row.version}",
+            )
+
+        if (
+            expected_operation_fingerprint is not None
+            and row.operation_fingerprint != expected_operation_fingerprint
+        ):
+            raise CheckpointDriftError("OPERATION_FINGERPRINT_CHANGED")
+
+        if check_ledger_revision:
+            ledger = LedgerRepository(session).get(row.action_node_id)
+            if ledger.revision != row.ledger_revision:
+                raise CheckpointDriftError("LEDGER_REVISION_CHANGED")
+
+        current_stage: ExecutionStage = row.stage  # type: ignore[assignment]
+        allowed = ALLOWED_TRANSITIONS[current_stage]
+        if to_stage not in allowed:
+            raise CheckpointTransitionError(
+                "CHECKPOINT_INVALID_TRANSITION",
+                f"Cannot transition checkpoint from {current_stage} to {to_stage}",
+            )
+
+        # Correlation IDs are monotonic once bound; never allow silent rebinding.
+        for field_name, incoming in (
+            ("proposal_id", proposal_id),
+            ("proposal_version", proposal_version),
+            ("grant_id", grant_id),
+            ("permit_id", permit_id),
+            ("execution_id", execution_id),
+            ("capture_artifact_id", capture_artifact_id),
+            ("capture_digest", capture_digest),
+        ):
+            if incoming is None:
+                continue
+            existing_val = getattr(row, field_name)
+            if existing_val is not None and existing_val != incoming:
+                raise CheckpointConflict(
+                    f"CHECKPOINT_{field_name.upper()}_IMMUTABLE"
+                )
+            setattr(row, field_name, incoming)
+
+        if attempt_id is not None:
+            row.attempt_id = attempt_id
+        if receipt_id is not None:
+            if row.receipt_id is not None and row.receipt_id != receipt_id:
+                raise CheckpointConflict("CHECKPOINT_RECEIPT_ID_IMMUTABLE")
+            row.receipt_id = receipt_id
+        if verification_id is not None:
+            if (
+                row.verification_id is not None
+                and row.verification_id != verification_id
+            ):
+                raise CheckpointConflict("CHECKPOINT_VERIFICATION_ID_IMMUTABLE")
+            row.verification_id = verification_id
+        if normalized_refs is not None:
+            action = session.get(ActionRow, row.action_node_id)
+            assert action is not None
+            if normalized_refs:
+                self._runtime._refs(
+                    session, action, [UUID(ref) for ref in normalized_refs]
+                )
+            row.evidence_refs = normalized_refs
+        if increment_retry:
+            row.retry_count += 1
+
+        previous_stage = row.stage
+        row.stage = to_stage
+        row.execution_position = execution_position
+        row.version += 1
+        row.last_transition_id = transition_id
+        row.last_reason = reason
+        row.updated_at = now
+        session.flush()
+
+        event_id = (
+            uuid5(checkpoint_id, f"transition:{transition_id}")
+            if transition_id is not None
+            else uuid4()
+        )
+        self._runtime._append_claim_event(
+            session,
+            task_id,
+            row.action_node_id,
+            row.investigation_execution_id,
+            CHECKPOINT_ADVANCED_EVENT,
+            event_id,
+            now,
+            {
+                "checkpoint_id": str(checkpoint_id),
+                "from_stage": previous_stage,
+                "to_stage": to_stage,
+                "execution_position": execution_position,
+                "version": row.version,
+                "transition_id": str(transition_id) if transition_id else None,
+                "reason": reason,
+                "worker_id": lease.worker_id if lease else None,
+                "lease_generation": lease.lease_generation if lease else None,
+                "receipt_id": str(row.receipt_id) if row.receipt_id else None,
+                "verification_id": str(row.verification_id)
+                if row.verification_id
+                else None,
+                "retry_count": row.retry_count,
+            },
+        )
+        return _to_model(row)
+
     async def advance(
         self,
         *,
@@ -680,132 +851,31 @@ class CheckpointStore:
         reason: str | None = None,
     ) -> ExecutionCheckpoint:
         """Atomically advance a checkpoint with OCC, fencing, idempotency, and drift checks."""
-        if not execution_position or not execution_position.strip():
-            raise ValueError("execution_position must be non-empty")
-        normalized_refs = (
-            _normalize_evidence_refs(evidence_refs) if evidence_refs is not None else None
-        )
-
-        def work(session: Session) -> ExecutionCheckpoint:
-            row = self._lock_row(session, task_id, checkpoint_id)
-            now = self._runtime.clock.utc_now()
-            self._check_lease(row, lease, now, require_lease=require_lease)
-
-            # Idempotent retry of the exact same transition_id.
-            if transition_id is not None and row.last_transition_id == transition_id:
-                if (
-                    row.stage == to_stage
-                    and row.execution_position == execution_position
-                    and expected_version in (row.version - 1, row.version)
-                ):
-                    return _to_model(row)
-                raise CheckpointConflict("CHECKPOINT_TRANSITION_ID_CONFLICT")
-
-            if row.version != expected_version:
-                raise CheckpointVersionConflict(
-                    "CHECKPOINT_VERSION_CONFLICT",
-                    f"Expected version {expected_version}, found {row.version}",
-                )
-
-            if (
-                expected_operation_fingerprint is not None
-                and row.operation_fingerprint != expected_operation_fingerprint
-            ):
-                raise CheckpointDriftError("OPERATION_FINGERPRINT_CHANGED")
-
-            if check_ledger_revision:
-                ledger = LedgerRepository(session).get(row.action_node_id)
-                if ledger.revision != row.ledger_revision:
-                    raise CheckpointDriftError("LEDGER_REVISION_CHANGED")
-
-            current_stage: ExecutionStage = row.stage  # type: ignore[assignment]
-            allowed = ALLOWED_TRANSITIONS[current_stage]
-            if to_stage not in allowed:
-                raise CheckpointTransitionError(
-                    "CHECKPOINT_INVALID_TRANSITION",
-                    f"Cannot transition checkpoint from {current_stage} to {to_stage}",
-                )
-
-            # Correlation IDs are monotonic once bound; never allow silent rebinding.
-            for field_name, incoming in (
-                ("proposal_id", proposal_id),
-                ("proposal_version", proposal_version),
-                ("grant_id", grant_id),
-                ("permit_id", permit_id),
-                ("execution_id", execution_id),
-                ("capture_artifact_id", capture_artifact_id),
-                ("capture_digest", capture_digest),
-            ):
-                if incoming is None:
-                    continue
-                existing_val = getattr(row, field_name)
-                if existing_val is not None and existing_val != incoming:
-                    raise CheckpointConflict(
-                        f"CHECKPOINT_{field_name.upper()}_IMMUTABLE"
-                    )
-                setattr(row, field_name, incoming)
-
-            if attempt_id is not None:
-                row.attempt_id = attempt_id
-            if receipt_id is not None:
-                row.receipt_id = receipt_id
-            if verification_id is not None:
-                if (
-                    row.verification_id is not None
-                    and row.verification_id != verification_id
-                ):
-                    raise CheckpointConflict("CHECKPOINT_VERIFICATION_ID_IMMUTABLE")
-                row.verification_id = verification_id
-            if normalized_refs is not None:
-                action = session.get(ActionRow, row.action_node_id)
-                assert action is not None
-                if normalized_refs:
-                    self._runtime._refs(
-                        session, action, [UUID(ref) for ref in normalized_refs]
-                    )
-                row.evidence_refs = normalized_refs
-            if increment_retry:
-                row.retry_count += 1
-
-            previous_stage = row.stage
-            row.stage = to_stage
-            row.execution_position = execution_position
-            row.version += 1
-            row.last_transition_id = transition_id
-            row.last_reason = reason
-            row.updated_at = now
-            session.flush()
-
-            event_id = (
-                uuid5(checkpoint_id, f"transition:{transition_id}")
-                if transition_id is not None
-                else uuid4()
-            )
-            self._runtime._append_claim_event(
+        return await self._runtime._run(
+            lambda session: self.advance_in_session(
                 session,
-                task_id,
-                row.action_node_id,
-                row.investigation_execution_id,
-                CHECKPOINT_ADVANCED_EVENT,
-                event_id,
-                now,
-                {
-                    "checkpoint_id": str(checkpoint_id),
-                    "from_stage": previous_stage,
-                    "to_stage": to_stage,
-                    "execution_position": execution_position,
-                    "version": row.version,
-                    "transition_id": str(transition_id) if transition_id else None,
-                    "reason": reason,
-                    "worker_id": lease.worker_id if lease else None,
-                    "lease_generation": lease.lease_generation if lease else None,
-                    "receipt_id": str(row.receipt_id) if row.receipt_id else None,
-                    "verification_id": str(row.verification_id)
-                    if row.verification_id
-                    else None,
-                    "retry_count": row.retry_count,
-                },
+                task_id=task_id,
+                checkpoint_id=checkpoint_id,
+                expected_version=expected_version,
+                to_stage=to_stage,
+                execution_position=execution_position,
+                transition_id=transition_id,
+                lease=lease,
+                require_lease=require_lease,
+                expected_operation_fingerprint=expected_operation_fingerprint,
+                check_ledger_revision=check_ledger_revision,
+                proposal_id=proposal_id,
+                proposal_version=proposal_version,
+                grant_id=grant_id,
+                permit_id=permit_id,
+                execution_id=execution_id,
+                attempt_id=attempt_id,
+                capture_artifact_id=capture_artifact_id,
+                capture_digest=capture_digest,
+                receipt_id=receipt_id,
+                verification_id=verification_id,
+                evidence_refs=evidence_refs,
+                increment_retry=increment_retry,
+                reason=reason,
             )
-            return _to_model(row)
-
-        return await self._runtime._run(work)
+        )

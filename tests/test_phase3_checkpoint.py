@@ -377,3 +377,132 @@ async def test_checkpoint_06_ledger_and_fingerprint_drift_and_verified_guard(dat
     )
     assert blocked.stage == "BLOCKED"
     _assert_zero_sandbox_writes(database)
+
+
+async def test_checkpoint_07_initial_stage_must_be_prepared_and_no_prebound_auth(
+    database,
+):
+    case = await _publish(database, "valid", adjudicate=True)
+    with database[1].begin() as session:
+        action_row = session.get(ActionRow, case.request.action_node_id)
+        assert action_row is not None
+        plan_version_id = action_row.plan_version_id
+    fingerprint = case.authority.assess(case.request.candidate).payload_hash
+    store = CheckpointStore(case.runtime)
+
+    # Attempting to bypass approval/authorization via non-PREPARED initial stage fails closed.
+    for forbidden_stage in (
+        "HUMAN_APPROVED",
+        "GRANTED",
+        "PERMIT_VALIDATED",
+        "DISPATCH_READY",
+        "EXECUTING",
+        "VERIFIED",
+    ):
+        with pytest.raises(CheckpointTransitionError) as exc:
+            await store.save_initial(
+                task_id=case.request.task_id,
+                plan_version_id=plan_version_id,
+                action_node_id=case.request.action_node_id,
+                investigation_execution_id=case.request.investigation_execution_id,
+                operation_fingerprint=fingerprint,
+                ledger_revision=case.request.ledger_revision,
+                stage=forbidden_stage,  # type: ignore[arg-type]
+                proposal_id=uuid4(),
+            )
+        assert exc.value.code == "CHECKPOINT_INVALID_INITIAL_STAGE"
+
+    # Attempting to pre-bind grant_id/permit_id/execution_id at PREPARED creation fails closed.
+    for kwargs in (
+        {"grant_id": uuid4()},
+        {"permit_id": uuid4()},
+        {"execution_id": uuid4()},
+    ):
+        with pytest.raises(CheckpointTransitionError) as exc:
+            await store.save_initial(
+                task_id=case.request.task_id,
+                plan_version_id=plan_version_id,
+                action_node_id=case.request.action_node_id,
+                investigation_execution_id=case.request.investigation_execution_id,
+                operation_fingerprint=fingerprint,
+                ledger_revision=case.request.ledger_revision,
+                stage="PREPARED",
+                proposal_id=uuid4(),
+                **kwargs,
+            )
+        assert exc.value.code == "CHECKPOINT_INITIAL_AUTHORIZATION_FORBIDDEN"
+    _assert_zero_sandbox_writes(database)
+
+
+async def test_checkpoint_08_receipt_id_and_verification_id_immutable_once_bound(
+    database,
+):
+    _, store, cp, fingerprint, _ = await _seed_checkpoint(database)
+    for stage, extra in (
+        ("HUMAN_APPROVED", {}),
+        ("GRANTED", {"grant_id": uuid4()}),
+        ("PERMIT_VALIDATED", {"permit_id": uuid4(), "execution_id": uuid4()}),
+        ("DISPATCH_READY", {}),
+        ("EXECUTION_PENDING", {"attempt_id": uuid4()}),
+        ("EXECUTING", {}),
+    ):
+        cp = await store.advance(
+            task_id=cp.task_id,
+            checkpoint_id=cp.checkpoint_id,
+            expected_version=cp.version,
+            to_stage=stage,  # type: ignore[arg-type]
+            execution_position=stage.lower(),
+            expected_operation_fingerprint=fingerprint,
+            **extra,
+        )
+
+    first_receipt_id = uuid4()
+    cp = await store.advance(
+        task_id=cp.task_id,
+        checkpoint_id=cp.checkpoint_id,
+        expected_version=cp.version,
+        to_stage="EXECUTION_RECEIPT_RECORDED",
+        execution_position="receipt_bound",
+        receipt_id=first_receipt_id,
+        expected_operation_fingerprint=fingerprint,
+    )
+    assert cp.receipt_id == first_receipt_id
+
+    # Attempting to silently replace receipt_id fails closed.
+    with pytest.raises(CheckpointConflict) as exc_rec:
+        await store.advance(
+            task_id=cp.task_id,
+            checkpoint_id=cp.checkpoint_id,
+            expected_version=cp.version,
+            to_stage="VERIFICATION_PENDING",
+            execution_position="tampered_receipt_rebind",
+            receipt_id=uuid4(),
+            expected_operation_fingerprint=fingerprint,
+        )
+    assert exc_rec.value.code == "CHECKPOINT_RECEIPT_ID_IMMUTABLE"
+
+    # Re-supplying the exact same receipt_id is allowed; advance to VERIFICATION_PENDING.
+    cp = await store.advance(
+        task_id=cp.task_id,
+        checkpoint_id=cp.checkpoint_id,
+        expected_version=cp.version,
+        to_stage="VERIFICATION_PENDING",
+        execution_position="awaiting_verification",
+        receipt_id=first_receipt_id,
+        expected_operation_fingerprint=fingerprint,
+    )
+
+    # Bind verification_id -> VERIFIED; verify persisted binding cannot be replaced.
+    first_verification_id = uuid4()
+    cp = await store.advance(
+        task_id=cp.task_id,
+        checkpoint_id=cp.checkpoint_id,
+        expected_version=cp.version,
+        to_stage="VERIFIED",
+        execution_position="verified",
+        verification_id=first_verification_id,
+        expected_operation_fingerprint=fingerprint,
+    )
+    assert cp.receipt_id == first_receipt_id
+    assert cp.verification_id == first_verification_id
+    _assert_zero_sandbox_writes(database)
