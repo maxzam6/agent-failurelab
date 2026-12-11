@@ -52,13 +52,24 @@ from agent.repair_planner import (
     RepairPlanningScope,
     run_repair_planner,
 )
+from gateway.execution_lifecycle import (
+    ExecutionAdapter,
+    RepairExecutionDispatcher,
+)
+from gateway.execution_receipts import ExecutionReceiptStore
 from gateway.executor import ToolExecutor
+from gateway.independent_verifier import (
+    IndependentExecutionVerifier,
+    VerificationObserver,
+)
+from gateway.recovery_worker import ExecutionRecoveryWorker
 from runtime.authority import (
     AuthorityDecision,
     OperationAuthority,
     OperationProposal,
     Principal,
 )
+from runtime.checkpoints import CheckpointStore
 from runtime.permission_models import (
     AutonomyPolicy,
     ConfirmationIdentityBinding,
@@ -75,6 +86,17 @@ from runtime.service import PostgresRuntime
 ConfirmationCallback = Callable[
     [ConfirmationInput], Awaitable[Sequence[AttestationProposal]]
 ]
+
+
+@dataclass(frozen=True)
+class ExecutionInfrastructure:
+    """Host-wired Phase 3 execution infrastructure bundle (default consume_permit=False)."""
+
+    checkpoints: CheckpointStore
+    receipts: ExecutionReceiptStore
+    dispatcher: RepairExecutionDispatcher
+    recovery_worker: ExecutionRecoveryWorker
+    verifier: IndependentExecutionVerifier
 
 
 class HostHealthResponse(BaseModel):
@@ -572,6 +594,55 @@ class RepairHost:
             operation,
             principal=self.identities.repair_executor,
             consume=False,
+        )
+
+    def create_execution_infrastructure(
+        self,
+        *,
+        adapter: ExecutionAdapter,
+        observer: VerificationObserver,
+        verifier: Principal,
+        worker_id: str = "recovery-worker-1",
+        consume_permit: bool = False,
+        max_retries: int = 2,
+        lease_seconds: int = 30,
+    ) -> ExecutionInfrastructure:
+        """Assemble Phase 3 execution infrastructure bound to this Host's authorization chain."""
+        checkpoints = CheckpointStore(self.store)
+        receipts = ExecutionReceiptStore(self.store)
+        dispatcher = RepairExecutionDispatcher(
+            authorization=self.authorization,
+            checkpoints=checkpoints,
+            receipts=receipts,
+            adapter=adapter,
+            consume_permit=consume_permit,
+            lease_seconds=lease_seconds,
+        )
+        recovery_worker = ExecutionRecoveryWorker(
+            worker_id=worker_id,
+            authorization=self.authorization,
+            checkpoints=checkpoints,
+            receipts=receipts,
+            adapter=adapter,
+            dispatcher=dispatcher,
+            principal=self.identities.repair_executor,
+            max_retries=max_retries,
+            lease_seconds=lease_seconds,
+        )
+        independent_verifier = IndependentExecutionVerifier(
+            authorization=self.authorization,
+            checkpoints=checkpoints,
+            receipts=receipts,
+            observer=observer,
+            verifier=verifier,
+            lease_seconds=lease_seconds,
+        )
+        return ExecutionInfrastructure(
+            checkpoints=checkpoints,
+            receipts=receipts,
+            dispatcher=dispatcher,
+            recovery_worker=recovery_worker,
+            verifier=independent_verifier,
         )
 
     def create_app(self) -> FastAPI:

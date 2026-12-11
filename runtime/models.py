@@ -325,3 +325,66 @@ class PermissionEventRow(Base):
     kind: Mapped[str] = mapped_column(Text)
     occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     data: Mapped[dict[str, JsonValue]] = mapped_column(JSONB)
+
+
+class ExecutionCheckpointRow(Base):
+    __tablename__ = "execution_checkpoints"
+    __table_args__ = (
+        UniqueConstraint("task_id", "action_node_id", "proposal_id"),
+        CheckConstraint(
+            "stage IN ('PREPARED','HUMAN_APPROVED','GRANTED','PERMIT_VALIDATED',"
+            "'DISPATCH_READY','EXECUTION_PENDING','EXECUTING',"
+            "'EXECUTION_RECEIPT_RECORDED','VERIFICATION_PENDING','VERIFIED',"
+            "'RETRY_PENDING','RECOVERY_PENDING','UNKNOWN_OUTCOME',"
+            "'BLOCKED','FAILED','MANUAL_ESCALATION')"
+        ),
+        CheckConstraint("version >= 0"),
+        CheckConstraint("ledger_revision >= 0"),
+        CheckConstraint("jsonb_typeof(evidence_refs) = 'array'"),
+        CheckConstraint("retry_count >= 0"),
+        CheckConstraint("lease_generation >= 0"),
+        CheckConstraint(
+            "(lease_owner IS NULL AND lease_token IS NULL AND lease_expires_at IS NULL) "
+            "OR (lease_owner IS NOT NULL AND lease_token IS NOT NULL AND lease_expires_at IS NOT NULL)"
+        ),
+        Index("ix_execution_checkpoints_task_stage", "task_id", "stage", "updated_at"),
+        {"schema": "runtime"},
+    )
+    checkpoint_id: Mapped[UUID] = mapped_column(uid(), primary_key=True)
+    task_id: Mapped[UUID] = mapped_column(
+        ForeignKey("runtime.tasks.task_id", ondelete="RESTRICT")
+    )
+    plan_version_id: Mapped[UUID] = mapped_column(
+        ForeignKey("runtime.plan_versions.plan_version_id", ondelete="RESTRICT")
+    )
+    action_node_id: Mapped[UUID] = mapped_column(
+        ForeignKey("runtime.action_nodes.action_node_id", ondelete="RESTRICT")
+    )
+    investigation_execution_id: Mapped[UUID] = mapped_column(uid())
+    stage: Mapped[str] = mapped_column(Text)
+    execution_position: Mapped[str] = mapped_column(Text)
+    version: Mapped[int] = mapped_column(Integer, server_default="0")
+    proposal_id: Mapped[UUID | None] = mapped_column(uid())
+    proposal_version: Mapped[str | None] = mapped_column(Text)
+    grant_id: Mapped[UUID | None] = mapped_column(uid())
+    permit_id: Mapped[UUID | None] = mapped_column(uid())
+    execution_id: Mapped[UUID | None] = mapped_column(uid())
+    attempt_id: Mapped[UUID | None] = mapped_column(uid())
+    capture_artifact_id: Mapped[UUID | None] = mapped_column(uid())
+    capture_digest: Mapped[str | None] = mapped_column(Text)
+    operation_fingerprint: Mapped[str] = mapped_column(Text)
+    ledger_revision: Mapped[int] = mapped_column(Integer)
+    evidence_refs: Mapped[list[str]] = mapped_column(
+        JSONB, server_default=text("'[]'::jsonb")
+    )
+    receipt_id: Mapped[UUID | None] = mapped_column(uid())
+    verification_id: Mapped[UUID | None] = mapped_column(uid())
+    retry_count: Mapped[int] = mapped_column(Integer, server_default="0")
+    last_transition_id: Mapped[UUID | None] = mapped_column(uid())
+    last_reason: Mapped[str | None] = mapped_column(Text)
+    lease_owner: Mapped[str | None] = mapped_column(Text)
+    lease_token: Mapped[UUID | None] = mapped_column(uid())
+    lease_generation: Mapped[int] = mapped_column(Integer, server_default="0")
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))

@@ -114,10 +114,11 @@ async def test_schema_and_migration(
             text("SELECT tablename FROM pg_tables WHERE schemaname='runtime'")
         ).all()
         assert set(tables) == {table.name for table in Base.metadata.tables.values()}
-        assert len(tables) == 12
+        assert len(tables) == 13
+        assert "execution_checkpoints" in tables
         assert (
             conn.scalar(text("SELECT version_num FROM alembic_version"))
-            == "0007_runtime_clock"
+            == "0008_execution_checkpoints"
         )
     contract: ResultStore = runtime
     assert contract is runtime
