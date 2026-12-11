@@ -896,3 +896,280 @@ async def test_p1_consume_permit_cannot_be_reused_for_other_execution_or_fresh_d
                 == 0
             )
         _assert_zero_sandbox_writes(database)
+
+
+# --- Receipt Lifecycle: multi-attempt TIMEOUT -> NOT_FOUND / COMMITTED & attempt isolation ---
+
+
+async def test_receipt_lifecycle_01_timeout_then_not_found_safe_retry_succeeds(
+    database, monkeypatch
+):
+    adapter = SimulatedExecutionAdapter()
+    adapter.queue_modes("TIMEOUT", "SUCCEEDED")
+    async for fx in _bootstrap(database, monkeypatch, adapter=adapter):
+        case = fx["case"]
+        host: RepairHost = fx["host"]
+        infra: ExecutionInfrastructure = fx["infra"]
+        cp_id = fx["checkpoint"].checkpoint_id
+
+        # 1. Attempt 1 times out -> UNKNOWN_OUTCOME receipt persisted, but checkpoint.receipt_id NOT occupied.
+        first = await infra.dispatcher.dispatch(
+            task_id=case.request.task_id,
+            checkpoint_id=cp_id,
+            principal=host.identities.repair_executor,
+        )
+        assert first.status == "UNKNOWN_OUTCOME"
+        assert first.checkpoint.stage == "UNKNOWN_OUTCOME"
+        assert first.checkpoint.receipt_id is None
+        assert first.receipt is not None
+        assert first.receipt.outcome_status == "TIMEOUT"
+        assert first.receipt.unknown_outcome is True
+        timeout_receipt = first.receipt
+        assert adapter.execute_calls == 1
+
+        # 2. External system confirms attempt 1 never landed (NOT_FOUND).
+        adapter._records.pop(fx["permit"].execution_id, None)
+
+        # 3. Recovery Worker classifies SAFE_RETRY -> Attempt 2 SUCCEEDED -> VERIFICATION_PENDING.
+        recovered = await infra.recovery_worker.recover_one(
+            case.request.task_id, cp_id, auto_retry=True
+        )
+        assert recovered.decision.classification == "SAFE_RETRY"
+        assert recovered.decision.retried is True
+        assert recovered.checkpoint.stage == "VERIFICATION_PENDING"
+        assert recovered.receipt is not None
+        assert recovered.receipt.outcome_status == "SUCCEEDED"
+        assert recovered.receipt.receipt_id != timeout_receipt.receipt_id
+        assert recovered.receipt.attempt_id != timeout_receipt.attempt_id
+        assert recovered.receipt.retried is True
+        assert recovered.receipt.retry_count == 1
+        assert recovered.receipt.recovered is True
+        assert recovered.checkpoint.receipt_id == recovered.receipt.receipt_id
+        assert adapter.execute_calls == 2
+
+        # Both historical TIMEOUT receipt and final SUCCEEDED receipt are preserved immutably.
+        all_receipts = await infra.receipts.list_for_execution(
+            case.request.task_id, fx["permit"].execution_id
+        )
+        assert len(all_receipts) == 2
+        assert all_receipts[0] == timeout_receipt
+        assert all_receipts[1] == recovered.receipt
+
+        # Repeated recovery is idempotent (no duplicate receipts or re-execution).
+        again = await infra.recovery_worker.recover_one(
+            case.request.task_id, cp_id, auto_retry=True
+        )
+        assert again.checkpoint.stage == "VERIFICATION_PENDING"
+        assert again.checkpoint.receipt_id == recovered.receipt.receipt_id
+        assert adapter.execute_calls == 2
+        assert (
+            len(
+                await infra.receipts.list_for_execution(
+                    case.request.task_id, fx["permit"].execution_id
+                )
+            )
+            == 2
+        )
+
+        # Independent Verifier verifies cleanly to VERIFIED.
+        verified = await infra.verifier.verify(
+            task_id=case.request.task_id,
+            checkpoint_id=cp_id,
+            principal=fx["verifier"],
+        )
+        assert verified.verdict == "VERIFIED"
+        assert verified.checkpoint.stage == "VERIFIED"
+        _assert_zero_sandbox_writes(database)
+
+
+async def test_receipt_lifecycle_02_timeout_then_committed_converges_without_replay(
+    database, monkeypatch
+):
+    adapter = SimulatedExecutionAdapter()
+    adapter.queue_modes("TIMEOUT")
+    async for fx in _bootstrap(database, monkeypatch, adapter=adapter):
+        case = fx["case"]
+        host: RepairHost = fx["host"]
+        infra: ExecutionInfrastructure = fx["infra"]
+        cp_id = fx["checkpoint"].checkpoint_id
+
+        # 1. Attempt 1 times out -> immutable TIMEOUT receipt persisted, checkpoint.receipt_id unbound.
+        first = await infra.dispatcher.dispatch(
+            task_id=case.request.task_id,
+            checkpoint_id=cp_id,
+            principal=host.identities.repair_executor,
+        )
+        assert first.status == "UNKNOWN_OUTCOME"
+        assert first.checkpoint.stage == "UNKNOWN_OUTCOME"
+        assert first.checkpoint.receipt_id is None
+        timeout_receipt = first.receipt
+        assert timeout_receipt is not None
+        assert adapter.execute_calls == 1
+
+        # 2. External system confirms the operation actually COMMITTED.
+        adapter.set_external_state(
+            fx["permit"].execution_id,
+            operation_fingerprint=first.checkpoint.operation_fingerprint,
+            target_environment_id=case.request.candidate.target.environment_id,
+            authority_status="COMMITTED",
+            observed_state={"active_deployment": "consumer-v1", "version": "v1"},
+            raw_response={"committed": True},
+        )
+
+        # 3. Recovery Worker converges WITHOUT re-executing via an independent convergence receipt.
+        converged = await infra.recovery_worker.recover_one(
+            case.request.task_id, cp_id, auto_retry=True
+        )
+        assert converged.decision.classification == "EXTERNAL_COMPLETED_CONVERGE"
+        assert converged.decision.converged is True
+        assert converged.checkpoint.stage == "VERIFICATION_PENDING"
+        assert adapter.execute_calls == 1
+        assert converged.receipt is not None
+        assert converged.receipt.outcome_status == "SUCCEEDED"
+        assert converged.receipt.recovered is True
+        assert converged.receipt.receipt_id != timeout_receipt.receipt_id
+        assert converged.checkpoint.receipt_id == converged.receipt.receipt_id
+
+        # Historical TIMEOUT receipt remains untouched alongside the convergence receipt.
+        all_receipts = await infra.receipts.list_for_execution(
+            case.request.task_id, fx["permit"].execution_id
+        )
+        assert len(all_receipts) == 2
+        assert all_receipts[0] == timeout_receipt
+        assert all_receipts[1] == converged.receipt
+
+        # Repeated recovery is idempotent and does NOT create a third receipt.
+        again = await infra.recovery_worker.recover_one(
+            case.request.task_id, cp_id, auto_retry=True
+        )
+        assert again.decision.classification == "EXTERNAL_COMPLETED_CONVERGE"
+        assert again.checkpoint.stage == "VERIFICATION_PENDING"
+        assert again.checkpoint.receipt_id == converged.receipt.receipt_id
+        assert adapter.execute_calls == 1
+        assert (
+            len(
+                await infra.receipts.list_for_execution(
+                    case.request.task_id, fx["permit"].execution_id
+                )
+            )
+            == 2
+        )
+
+        # Independent Verifier verifies cleanly to VERIFIED.
+        verified = await infra.verifier.verify(
+            task_id=case.request.task_id,
+            checkpoint_id=cp_id,
+            principal=fx["verifier"],
+        )
+        assert verified.verdict == "VERIFIED"
+        assert verified.checkpoint.stage == "VERIFIED"
+        _assert_zero_sandbox_writes(database)
+
+
+async def test_receipt_lifecycle_03_historical_attempt_receipt_not_misidentified(
+    database, monkeypatch
+):
+    adapter = SimulatedExecutionAdapter()
+    adapter.queue_modes("TIMEOUT", "CRASH_BEFORE_EXECUTE", "SUCCEEDED")
+    async for fx in _bootstrap(database, monkeypatch, adapter=adapter):
+        case = fx["case"]
+        host: RepairHost = fx["host"]
+        infra: ExecutionInfrastructure = fx["infra"]
+        cp_id = fx["checkpoint"].checkpoint_id
+
+        # 1. Attempt 1 produces a TIMEOUT receipt (stored in PG for attempt_1).
+        first = await infra.dispatcher.dispatch(
+            task_id=case.request.task_id,
+            checkpoint_id=cp_id,
+            principal=host.identities.repair_executor,
+        )
+        attempt1_id = first.checkpoint.attempt_id
+        attempt1_receipt = first.receipt
+        assert attempt1_id is not None and attempt1_receipt is not None
+
+        # 2. External confirms NOT_FOUND; Recovery triggers Attempt 2 which CRASHES BEFORE EXECUTE.
+        adapter._records.pop(fx["permit"].execution_id, None)
+        with pytest.raises(SimulatedProcessCrash):
+            await infra.recovery_worker.recover_one(
+                case.request.task_id, cp_id, auto_retry=True
+            )
+        cp_after_crash = await infra.checkpoints.get(case.request.task_id, cp_id)
+        assert cp_after_crash.stage == "EXECUTING"
+        assert cp_after_crash.attempt_id is not None
+        assert cp_after_crash.attempt_id != attempt1_id
+        assert cp_after_crash.receipt_id is None
+
+        # Expire crashed lease if still held; Recovery MUST NOT mistake attempt_1's historical receipt
+        # for attempt_2's receipt — it sees attempt_2 has no receipt & external NOT_FOUND -> SAFE_RETRY!
+        with database[1].begin() as session:
+            row = session.get(ExecutionCheckpointRow, cp_id)
+            if row.lease_expires_at is not None:
+                row.lease_expires_at = row.lease_expires_at - timedelta(seconds=60)
+
+        recovered = await infra.recovery_worker.recover_one(
+            case.request.task_id, cp_id, auto_retry=True
+        )
+        assert recovered.decision.classification == "SAFE_RETRY"
+        assert recovered.checkpoint.stage == "VERIFICATION_PENDING"
+        assert recovered.receipt is not None
+        assert recovered.receipt.outcome_status == "SUCCEEDED"
+        assert recovered.receipt.attempt_id != attempt1_id
+        assert recovered.receipt.receipt_id != attempt1_receipt.receipt_id
+
+        # 3. Negative check: if checkpoint.attempt_id mismatches bound receipt's attempt_id,
+        #    Recovery MUST reject fail-closed (EXECUTION_RECEIPT_ATTEMPT_MISMATCH).
+        with database[1].begin() as session:
+            row = session.get(ExecutionCheckpointRow, cp_id)
+            row.attempt_id = uuid4()
+
+        mismatch = await infra.recovery_worker.recover_one(
+            case.request.task_id, cp_id, auto_retry=True
+        )
+        assert mismatch.decision.classification == "MANUAL_ESCALATION"
+        assert mismatch.decision.reason == "EXECUTION_RECEIPT_ATTEMPT_MISMATCH"
+        assert mismatch.checkpoint.stage == "MANUAL_ESCALATION"
+        _assert_zero_sandbox_writes(database)
+
+
+async def test_receipt_lifecycle_04_timeout_with_consume_permit_true_recovers_once(
+    database, monkeypatch
+):
+    adapter = SimulatedExecutionAdapter()
+    adapter.queue_modes("TIMEOUT", "SUCCEEDED")
+    async for fx in _bootstrap(
+        database, monkeypatch, adapter=adapter, consume_permit=True
+    ):
+        case = fx["case"]
+        host: RepairHost = fx["host"]
+        infra: ExecutionInfrastructure = fx["infra"]
+        cp_id = fx["checkpoint"].checkpoint_id
+
+        # 1. Dispatch consumes Permit ONCE, then Attempt 1 returns TIMEOUT.
+        first = await infra.dispatcher.dispatch(
+            task_id=case.request.task_id,
+            checkpoint_id=cp_id,
+            principal=host.identities.repair_executor,
+        )
+        assert first.status == "UNKNOWN_OUTCOME"
+        assert first.checkpoint.receipt_id is None
+        assert _permit_consumption_stats(database, case.request.task_id) == (1, 1)
+
+        # 2. External confirms NOT_FOUND -> Recovery SAFE_RETRY reuses consumed Permit once.
+        adapter._records.pop(fx["permit"].execution_id, None)
+        recovered = await infra.recovery_worker.recover_one(
+            case.request.task_id, cp_id, auto_retry=True
+        )
+        assert recovered.decision.classification == "SAFE_RETRY"
+        assert recovered.checkpoint.stage == "VERIFICATION_PENDING"
+        assert recovered.receipt is not None
+        assert recovered.receipt.outcome_status == "SUCCEEDED"
+        assert _permit_consumption_stats(database, case.request.task_id) == (1, 1)
+
+        verified = await infra.verifier.verify(
+            task_id=case.request.task_id,
+            checkpoint_id=cp_id,
+            principal=fx["verifier"],
+        )
+        assert verified.verdict == "VERIFIED"
+        assert verified.checkpoint.stage == "VERIFIED"
+        _assert_zero_sandbox_writes(database)

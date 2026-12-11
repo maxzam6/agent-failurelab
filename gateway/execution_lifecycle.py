@@ -1222,12 +1222,28 @@ class RepairExecutionDispatcher:
                 next_reason = outcome.reason or "EXECUTION_FAILED"
                 result_status = "FAILED"
 
-            # Atomically persist immutable ExecutionReceipt AND bind checkpoint.receipt_id
-            # plus transition to the post-receipt stage inside ONE PostgreSQL transaction.
+            # Atomically persist immutable ExecutionReceipt AND advance checkpoint in ONE
+            # PostgreSQL transaction. For UNKNOWN_OUTCOME / TIMEOUT, the attempt receipt is
+            # preserved immutably in the audit trail WITHOUT prematurely occupying the final
+            # immutable `checkpoint.receipt_id` binding slot.
             def commit_receipt_and_checkpoint(
                 session: Session,
             ) -> tuple[ExecutionReceipt, ExecutionCheckpoint]:
                 rec = self._receipts.record_in_session(session, receipt)
+                if result_status == "UNKNOWN_OUTCOME":
+                    cp = self._checkpoints.advance_in_session(
+                        session,
+                        task_id=task_id,
+                        checkpoint_id=checkpoint_id,
+                        expected_version=checkpoint.version,
+                        to_stage="UNKNOWN_OUTCOME",
+                        execution_position=next_position,
+                        lease=active_lease,
+                        require_lease=True,
+                        check_ledger_revision=False,
+                        reason=next_reason,
+                    )
+                    return rec.receipt, cp
                 cp = self._checkpoints.advance_in_session(
                     session,
                     task_id=task_id,

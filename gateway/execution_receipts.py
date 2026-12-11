@@ -294,10 +294,16 @@ def validate_execution_receipt_binding(
     capture_digest: str,
     ledger_revision: int,
     executor: Principal,
+    expected_attempt_id: UUID | None = None,
 ) -> None:
     """Verify full Digest and every cross-entity binding field; fail-closed on any mismatch."""
     if not receipt.digest_valid():
         raise ReceiptConflictError("EXECUTION_RECEIPT_DIGEST_INVALID")
+    if expected_attempt_id is not None and receipt.attempt_id != expected_attempt_id:
+        raise ReceiptConflictError(
+            "EXECUTION_RECEIPT_ATTEMPT_MISMATCH",
+            "ExecutionReceipt attempt_id does not match current Checkpoint attempt_id",
+        )
     if (
         receipt.receipt_kind != "EXECUTION_RECEIPT"
         or receipt.task_id != task_id
