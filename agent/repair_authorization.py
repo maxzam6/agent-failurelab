@@ -15,6 +15,7 @@ from agent.repair import ROLLBACK_PREPARE_CONTRACT
 from agent.repair_host_bridge import (
     BridgeRejection,
     CaptureBinding,
+    build_authoritative_approval_summary,
     revalidate_prepared_in_session,
 )
 from agent.repair_planner import RepairProposal, registered_action_id
@@ -94,6 +95,7 @@ class RepairAuthorization:
         operators: frozenset[Principal],
         executor: Principal,
         confirmation_agent: Principal | None = None,
+        require_confirmation_agent: bool = False,
         limits: AuthorizationLimits = DEFAULT_LIMITS,
     ) -> None:
         service_ids = {
@@ -101,15 +103,28 @@ class RepairAuthorization:
             permission._investigator.actor_id,
             permission._system.actor_id,
         }
-        if confirmation_agent is not None:
+        resolved_confirmation = confirmation_agent or permission._confirmation_agent
+        if (
+            confirmation_agent is not None
+            and permission._confirmation_agent is not None
+            and confirmation_agent != permission._confirmation_agent
+        ):
+            raise ValueError(
+                "Confirmation agent principal must match PermissionRuntime"
+            )
+        if require_confirmation_agent and resolved_confirmation is None:
+            raise ValueError(
+                "A distinct trusted confirmation agent principal is required"
+            )
+        if resolved_confirmation is not None:
             if (
-                confirmation_agent.role != "INVESTIGATION_AGENT"
-                or confirmation_agent.actor_id in service_ids
+                resolved_confirmation.role != "INVESTIGATION_AGENT"
+                or resolved_confirmation.actor_id in service_ids
             ):
                 raise ValueError(
                     "A distinct trusted confirmation agent principal is required"
                 )
-            service_ids.add(confirmation_agent.actor_id)
+            service_ids.add(resolved_confirmation.actor_id)
         if executor.role != "SYSTEM_SERVICE" or executor.actor_id in service_ids:
             raise ValueError(
                 "A distinct trusted execution service principal is required"
@@ -124,7 +139,7 @@ class RepairAuthorization:
         self._authenticate_operator = authenticate_operator
         self._operators = operators
         self._executor = executor
-        self._confirmation_agent = confirmation_agent
+        self._confirmation_agent = resolved_confirmation
         self._limits = limits
 
     async def _operator(self, credential: str) -> Principal:
@@ -280,6 +295,13 @@ class RepairAuthorization:
             raise AuthorizationBlocked(
                 "PREPARED_PLAN_NO_LONGER_ACTIVE", invalidated=True
             )
+        if (
+            proposal.confirmation_batch_id is not None
+            and self._confirmation_agent is None
+        ):
+            raise AuthorizationBlocked(
+                "CONFIRMATION_AGENT_IDENTITY_REQUIRED", invalidated=True
+            )
         try:
             current, capture_binding, _, _ = revalidate_prepared_in_session(
                 tx.session,
@@ -289,11 +311,24 @@ class RepairAuthorization:
                 source,
                 trusted_sources=frozenset(self._permission._policy.trusted_sources),
                 confirmation_batch_id=proposal.confirmation_batch_id,
+                confirmation_agent=self._confirmation_agent,
+                system_principal=self._permission._system,
+                investigator_actor_id=self._permission._investigator.actor_id,
+                repair_actor_id=self._permission._repair.principal.actor_id,
             )
-        except BridgeRejection:
-            raise AuthorizationBlocked(
-                "PREPARED_EVIDENCE_CHANGED", invalidated=True
-            ) from None
+        except BridgeRejection as exc:
+            reason = (
+                exc.code
+                if exc.code.startswith(
+                    (
+                        "CONFIRMATION_IDENTITY_",
+                        "CONFIRMATION_EXECUTION_ID_",
+                        "CONFIRMATION_AGENT_",
+                    )
+                )
+                else "PREPARED_EVIDENCE_CHANGED"
+            )
+            raise AuthorizationBlocked(reason, invalidated=True) from None
         if (
             current.blockers
             or current.preparation_result != "PREPARED"
@@ -311,6 +346,17 @@ class RepairAuthorization:
             and proposal.capture_binding != capture_binding
         ):
             raise AuthorizationBlocked("CAPTURE_BINDING_MISMATCH", invalidated=True)
+        expected_summary = build_authoritative_approval_summary(
+            current, decision, capture_binding
+        )
+        if proposal.authoritative_approval is None:
+            raise AuthorizationBlocked(
+                "PROPOSAL_AUTHORITATIVE_APPROVAL_REQUIRED", invalidated=True
+            )
+        if proposal.authoritative_approval != expected_summary:
+            raise AuthorizationBlocked(
+                "PROPOSAL_AUTHORITATIVE_APPROVAL_MISMATCH", invalidated=True
+            )
         evidence = set(current.verified_evidence_refs)
         evidence.update(
             citation.provenance_artifact_id
@@ -410,13 +456,47 @@ class RepairAuthorization:
             ):
                 raise PermissionError("Operator environment is outside scope")
             state = tx.state.proposal_authorizations.get(proposal_id)
+            proposal = published.proposal
+            decision = self._permission._repair.assess(
+                proposal.preparation.request.candidate
+            )
+            try:
+                authoritative = build_authoritative_approval_summary(
+                    proposal.preparation, decision, proposal.capture_binding
+                )
+            except BridgeRejection as exc:
+                state = self._invalidate(tx, published.binding, exc.code)
+                raise AuthorizationBlocked(exc.code, invalidated=True) from None
+            if proposal.authoritative_approval is None:
+                raise AuthorizationBlocked(
+                    "PROPOSAL_AUTHORITATIVE_APPROVAL_REQUIRED", invalidated=True
+                )
+            if proposal.authoritative_approval != authoritative:
+                raise AuthorizationBlocked(
+                    "PROPOSAL_AUTHORITATIVE_APPROVAL_MISMATCH", invalidated=True
+                )
             try:
                 self._current_version(tx, published, row)
             except AuthorizationBlocked as exc:
                 state = self._invalidate(tx, published.binding, exc.reason)
+            advisory = (
+                proposal.advisory_explanation.model_dump(mode="json")
+                if proposal.advisory_explanation is not None
+                else {
+                    "authoritative": False,
+                    "goal": proposal.draft.candidate.goal,
+                    "selection_reason": proposal.draft.selection_reason,
+                    "advisory_risk": proposal.draft.candidate.advisory_risk,
+                    "failure_modes": list(proposal.draft.candidate.failure_modes),
+                    "uncertainties": list(proposal.draft.candidate.uncertainties),
+                    "hold_conditions": list(proposal.draft.hold_conditions),
+                }
+            )
             return {
                 "binding": published.binding.model_dump(mode="json"),
-                "proposal": published.proposal.model_dump(mode="json"),
+                "authoritative_operation": authoritative.model_dump(mode="json"),
+                "advisory_explanation": advisory,
+                "proposal": proposal.model_dump(mode="json"),
                 "expires_at": published.expires_at.isoformat(),
                 "status": state.status if state else "PREPARED",
             }

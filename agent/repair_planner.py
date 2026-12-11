@@ -21,17 +21,27 @@ from agent.repair import (
     prepare_repair,
     preview_repair_evidence,
 )
-from agent.repair_host_bridge import CaptureBinding
+from agent.repair_confirmation import revalidate_confirmed_repair
+from agent.repair_host_bridge import (
+    AdvisoryExplanation,
+    AuthoritativeApprovalSummary,
+    BridgeRejection,
+    CaptureBinding,
+    publish_prepared_proposal,
+)
 from runtime.authority import (
     EffectContract,
     OperationAuthority,
     OperationProposal,
     Risk,
 )
+from runtime.confirmation_store import ConfirmationRejected
+from runtime.permissions import PermissionRuntime
 from runtime.preflight_capture import PreflightCapture
 from runtime.read_receipt import source_digest
 from runtime.redaction import configured_secrets, redact_v2
 from runtime.repair_claims import REQUIRED_PREDICATES, ClaimVerdict
+from runtime.repair_confirmation import ConfirmationBatch
 from runtime.result_store import LedgerRevisionConflict, RepairSource
 from runtime.result_store import ReferenceError as RuntimeReferenceError
 from runtime.service import PostgresRuntime
@@ -146,6 +156,12 @@ class RepairProposal(Proposal):
         default=None, exclude_if=lambda value: value is None
     )
     capture_binding: CaptureBinding | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    authoritative_approval: AuthoritativeApprovalSummary | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    advisory_explanation: AdvisoryExplanation | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
     execution_authorization: Literal["NOT_GRANTED"] = "NOT_GRANTED"
@@ -385,6 +401,8 @@ async def run_repair_planner(
     *,
     trusted_sources: frozenset[tuple[str, str]],
     limits: PlanningLimits = DEFAULT_PLANNING_LIMITS,
+    permission: PermissionRuntime | None = None,
+    confirmation_handler: Callable[[ConfirmationBatch], Awaitable[None]] | None = None,
 ) -> PlanningOutcome:
     """Run the Repair Agent with no execution tools and a version-pinned source."""
     scope = scope.model_copy(deep=True)
@@ -653,33 +671,72 @@ async def run_repair_planner(
             return outcome("BLOCKED", "INVESTIGATION_SOURCE_CHANGED")
         if problem := await check_source():
             return problem
+        confirmation_batch_id: UUID | None = None
+        publish_source = source
+        if (
+            last.preparation_result == "CONFIRMATION_REQUIRED"
+            and last.confirmation_batch is not None
+            and confirmation_handler is not None
+        ):
+            batch = last.confirmation_batch
+            try:
+                async with asyncio.timeout(
+                    min(limits.turn_seconds, budget.remaining_seconds())
+                ):
+                    await confirmation_handler(batch)
+                    updated_source = await read_source()
+                    confirmed_request = scope.prepare_request(candidate).model_copy(
+                        update={"ledger_revision": updated_source.ledger.revision}
+                    )
+                    last = await revalidate_confirmed_repair(
+                        store,
+                        authority,
+                        confirmed_request,
+                        batch_id=batch.batch_id,
+                        trusted_sources=trusted_sources,
+                    )
+            except TimeoutError:
+                return outcome("BUDGET_EXHAUSTED", "CONFIRMATION_TIMEOUT")
+            except ConfirmationRejected as exc:
+                return outcome("BLOCKED", str(exc))
+            except (SQLAlchemyError, PermissionError, RuntimeReferenceError, ValueError):
+                return outcome("BLOCKED", "CONFIRMATION_FAILED")
+            confirmation_batch_id = batch.batch_id
+            publish_source = updated_source
         if last.preparation_result == "PREPARED":
-            proposal = RepairProposal(
-                draft=_safe_draft(turn, secrets),
-                preparation=last,
-                alternative_action_ids=sorted(set(actions) - {action.action_id}),
-            )
             publication_timeout = min(limits.turn_seconds, budget.remaining_seconds())
             if publication_timeout <= 0:
                 return outcome("BUDGET_EXHAUSTED", "PROPOSAL_PUBLICATION_DEADLINE")
             try:
-                # Once publication begins, join the audit transaction so a timeout
-                # cannot turn a committed proposal into a reported failure.
-                identifier = await store._record_prepared_repair(
-                    **db_scope,
-                    proposal=proposal.model_dump(mode="json"),
-                    expected_source=source,
+                # Single authoritative host publication path: re-verifies Plan B
+                # PREPARED from PostgreSQL, enforces contract-consistent approval
+                # display, binds Capture Snapshot (when permission is wired), and
+                # records the immutable REPAIR_PROPOSAL_PREPARED audit event.
+                published = await publish_prepared_proposal(
+                    store,
+                    authority,
+                    permission,
+                    last,
+                    trusted_sources=trusted_sources,
+                    confirmation_batch_id=confirmation_batch_id,
+                    draft=_safe_draft(turn, secrets),
+                    draft_mode="PLANNER_ADVISORY",
+                    alternative_action_ids=sorted(set(actions) - {action.action_id}),
+                    expected_source=publish_source,
+                    publish_snapshot=permission is not None,
                     timeout_seconds=publication_timeout,
                 )
             except LedgerRevisionConflict:
                 return outcome("BLOCKED", "INVESTIGATION_SOURCE_CHANGED")
-            except (SQLAlchemyError, PermissionError, RuntimeReferenceError):
+            except BridgeRejection as exc:
+                return outcome("BLOCKED", exc.code)
+            except (SQLAlchemyError, PermissionError, RuntimeReferenceError, ValueError):
                 return outcome("BLOCKED", "PROPOSAL_PUBLICATION_UNCONFIRMED")
             return outcome(
                 "PREPARED",
                 "PROPOSAL_RECORDED",
-                proposal=proposal,
-                proposal_id=identifier,
+                proposal=published.proposal,
+                proposal_id=published.proposal_id,
             )
         if last.counterevidence_refs or any(
             row.code == "REQUIRED_CLAIM_CONTRADICTED" for row in last.blockers

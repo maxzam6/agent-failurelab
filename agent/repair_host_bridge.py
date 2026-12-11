@@ -1,20 +1,24 @@
-"""Host-owned Phase 2 bridge from frozen Plan B PREPARED to Stage authorization.
+"""Host-owned Phase 2/2.1 bridge from frozen Plan B PREPARED to Stage authorization.
 
 This module never modifies frozen Plan B semantics, never executes Repair, and
 never grants execution authority. It verifies Plan B's immutable confirmation
-audit trail inside the Stage transaction, binds a single trusted Preflight
-Capture across Proposal/Snapshot/Approval/Permit, and enforces distinct
-Runtime-managed execution identities.
+audit trail and Runtime-bound Confirmation Agent identity inside the Stage
+transaction, binds a single trusted Preflight Capture across
+Proposal/Snapshot/Approval/Permit, derives authoritative approval details from
+the registered EffectContract, and deterministically rejects inconsistent drafts.
 """
 
 from __future__ import annotations
 
+import json
+import re
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Annotated
+from typing import TYPE_CHECKING, Annotated, Literal
 from uuid import UUID, uuid5
 
-from pydantic import Field, ValidationError, model_validator
-from sqlalchemy import text
+from pydantic import Field, JsonValue, ValidationError, model_validator
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from agent.decisions import Proposal, RepairHandoff
@@ -27,17 +31,25 @@ from agent.repair import (
 from runtime.authority import (
     AuthorityDecision,
     AuthorityRecord,
+    Effect,
     OperationAuthority,
     Principal,
+    ResourceIdentity,
+    Risk,
 )
 from runtime.confirmation_store import (
     ConfirmationRejected,
     ConfirmationStore,
     source_version,
 )
-from runtime.models import PermissionEventRow
-from runtime.permission_models import Snapshot, SnapshotInput
-from runtime.permissions import PermissionRuntime
+from runtime.models import PermissionEventRow, PermissionStateRow, ResultRow
+from runtime.permission_models import (
+    ConfirmationIdentityBinding,
+    PermissionState,
+    Snapshot,
+    SnapshotInput,
+)
+from runtime.permissions import CONFIRMATION_IDENTITY_EVENT, PermissionRuntime
 from runtime.preflight_capture import PreflightCapture
 from runtime.read_receipt import Digest, source_digest
 from runtime.repair_confirmation import (
@@ -83,6 +95,52 @@ class CaptureBinding(Proposal):
     confirmation_agent_execution_id: UUID | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+    confirmation_agent_actor_id: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    confirmation_identity_binding_id: UUID | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    confirmation_identity_digest: Digest | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+
+class AuthoritativeApprovalSummary(Proposal):
+    """Authoritative approval display derived strictly from registered Action and Contract."""
+
+    action_id: str
+    contract_id: str
+    contract_version: str
+    operation: str
+    target: ResourceIdentity
+    parameters: dict[str, JsonValue]
+    operation_fingerprint: Digest
+    actual_risk: Risk
+    reversible: bool
+    required_authorization: str
+    expected_effects: list[str]
+    preconditions: list[str]
+    side_effects: list[str]
+    verification: list[str]
+    compensation: str
+
+
+class AdvisoryExplanation(Proposal):
+    """Non-authoritative model explanation separated from Contract-derived execution facts."""
+
+    authoritative: Literal[False] = False
+    goal: str
+    selection_reason: str
+    advisory_risk: Risk | None = None
+    model_expected_effects: list[str]
+    model_preconditions: list[str]
+    model_side_effects: list[str]
+    model_verification: list[str]
+    model_compensation: str
+    failure_modes: list[str]
+    uncertainties: list[str]
+    hold_conditions: list[str]
 
 
 class ExecutionIdentities(AuthorityRecord):
@@ -127,6 +185,7 @@ class VerifiedConfirmationEvidence:
     turn: ConfirmationTurn
     attestation_event_id: UUID
     attestations: tuple[ConfirmationAttestation, ...]
+    identity_binding: ConfirmationIdentityBinding
 
 
 @dataclass(frozen=True)
@@ -153,14 +212,44 @@ def verify_confirmation_in_session(
     decision: AuthorityDecision,
     source: RepairSource,
     batch_id: UUID,
+    *,
+    confirmation_agent: Principal | None = None,
+    system_principal: Principal | None = None,
+    investigator_actor_id: str | None = None,
+    repair_actor_id: str | None = None,
 ) -> VerifiedConfirmationEvidence:
-    """Re-verify Plan B's immutable confirmation audit trail inside the active DB session."""
+    """Re-verify Plan B's immutable confirmation audit trail and Runtime-bound identity."""
+    if confirmation_agent is None or system_principal is None:
+        raise BridgeRejection("CONFIRMATION_AGENT_IDENTITY_REQUIRED")
+    reserved = {
+        runtime.actor_id,
+        system_principal.actor_id,
+        SYSTEM_PERMISSION_ACTOR,
+    }
+    if investigator_actor_id:
+        reserved.add(investigator_actor_id)
+    if repair_actor_id:
+        reserved.add(repair_actor_id)
+    if (
+        confirmation_agent.role != "INVESTIGATION_AGENT"
+        or confirmation_agent.actor_id in reserved
+    ):
+        raise BridgeRejection("CONFIRMATION_AGENT_IDENTITY_INVALID")
+    contract = decision.effect_contract
+    if (
+        contract is None
+        or contract.target.environment_id not in confirmation_agent.environments
+    ):
+        raise BridgeRejection("CONFIRMATION_AGENT_SCOPE_INVALID")
+
     store = ConfirmationStore(runtime)
     try:
         batch = store._batch(session, batch_id)
     except (ConfirmationRejected, ValidationError) as exc:
         raise BridgeRejection(
-            str(exc) if isinstance(exc, ConfirmationRejected) else "CONFIRMATION_BATCH_INVALID"
+            str(exc)
+            if isinstance(exc, ConfirmationRejected)
+            else "CONFIRMATION_BATCH_INVALID"
         ) from None
     if (
         batch.task_id != request.task_id
@@ -222,6 +311,77 @@ def verify_confirmation_in_session(
         for entry in attestations
     ):
         raise BridgeRejection("CONFIRMATION_ATTESTATION_INVALID")
+
+    # Verify the Runtime-emitted confirmation identity binding record from PostgreSQL.
+    binding_id = uuid5(batch_id, CONFIRMATION_IDENTITY_EVENT)
+    binding_row = session.get(PermissionEventRow, binding_id)
+    if (
+        binding_row is None
+        or binding_row.kind != CONFIRMATION_IDENTITY_EVENT
+        or binding_row.task_id != batch.task_id
+        or binding_row.data.get("actor") != system_principal.model_dump(mode="json")
+    ):
+        raise BridgeRejection("CONFIRMATION_IDENTITY_UNBOUND")
+    try:
+        identity_binding = ConfirmationIdentityBinding.model_validate_json(
+            json.dumps(binding_row.data.get("binding"))
+        )
+    except (ValidationError, TypeError):
+        raise BridgeRejection("CONFIRMATION_IDENTITY_INVALID") from None
+    if (
+        not identity_binding.digest_valid()
+        or identity_binding.binding_id != binding_id
+        or identity_binding.task_id != batch.task_id
+        or identity_binding.action_node_id != batch.action_node_id
+        or identity_binding.investigation_execution_id != batch.execution_id
+        or identity_binding.batch_id != batch.batch_id
+        or identity_binding.batch_digest != batch.batch_digest
+        or identity_binding.turn_event_id != turn_row.event_id
+        or identity_binding.attestation_event_id != event.event_id
+        or identity_binding.agent_execution_id != bound_turn.agent_execution_id
+        or identity_binding.runtime_actor_id != runtime.actor_id
+        or (
+            investigator_actor_id is not None
+            and identity_binding.investigator_actor_id != investigator_actor_id
+        )
+        or identity_binding.confirmation_agent != confirmation_agent
+        or identity_binding.operation_fingerprint != batch.operation_fingerprint
+        or identity_binding.source_ledger_revision != batch.source_ledger_revision
+        or identity_binding.current_ledger_revision != source.ledger.revision
+    ):
+        raise BridgeRejection("CONFIRMATION_IDENTITY_MISMATCH")
+
+    # Reject forged investigation execution IDs and cross-task/cross-batch reuse.
+    if session.get(ResultRow, bound_turn.agent_execution_id) is not None:
+        raise BridgeRejection("CONFIRMATION_EXECUTION_ID_FORGED")
+    reused = session.scalar(
+        select(PermissionEventRow.event_id)
+        .where(
+            PermissionEventRow.kind == CONFIRMATION_IDENTITY_EVENT,
+            PermissionEventRow.data["binding"]["agent_execution_id"].astext
+            == str(bound_turn.agent_execution_id),
+            PermissionEventRow.data["binding"]["batch_id"].astext != str(batch_id),
+        )
+        .limit(1)
+    )
+    if reused is not None:
+        raise BridgeRejection("CONFIRMATION_EXECUTION_ID_REUSED")
+
+    # Cross-check PermissionStateRow when initialized on the task.
+    state_row = session.get(PermissionStateRow, batch.task_id)
+    if state_row is not None:
+        try:
+            perm_state = PermissionState.model_validate_json(
+                json.dumps(state_row.state)
+            )
+        except ValidationError:
+            raise BridgeRejection("CONFIRMATION_IDENTITY_INVALID") from None
+        if (
+            perm_state.confirmation_agent != confirmation_agent
+            or perm_state.confirmation_bindings.get(batch_id) != identity_binding
+        ):
+            raise BridgeRejection("CONFIRMATION_IDENTITY_STATE_MISMATCH")
+
     try:
         store._inspect_resolutions(session, batch, source, attestations, event.event_id)
     except (ConfirmationRejected, ValidationError) as exc:
@@ -235,6 +395,7 @@ def verify_confirmation_in_session(
         turn=bound_turn,
         attestation_event_id=event.event_id,
         attestations=attestations,
+        identity_binding=identity_binding,
     )
 
 
@@ -322,6 +483,17 @@ def extract_capture_binding(
         confirmation_agent_execution_id=(
             confirmation.turn.agent_execution_id if confirmation else None
         ),
+        confirmation_agent_actor_id=(
+            confirmation.identity_binding.confirmation_agent.actor_id
+            if confirmation
+            else None
+        ),
+        confirmation_identity_binding_id=(
+            confirmation.identity_binding.binding_id if confirmation else None
+        ),
+        confirmation_identity_digest=(
+            confirmation.identity_binding.binding_digest if confirmation else None
+        ),
     )
     return binding, capture
 
@@ -335,6 +507,10 @@ def revalidate_prepared_in_session(
     *,
     trusted_sources: frozenset[tuple[str, str]],
     confirmation_batch_id: UUID | None = None,
+    confirmation_agent: Principal | None = None,
+    system_principal: Principal | None = None,
+    investigator_actor_id: str | None = None,
+    repair_actor_id: str | None = None,
 ) -> tuple[
     RepairPreparation,
     CaptureBinding | None,
@@ -345,11 +521,12 @@ def revalidate_prepared_in_session(
 
     - Without `confirmation_batch_id`, any blocker (including legacy
       ACTION_FINDING_UNRESOLVED or revision mismatch) fails closed untouched.
-    - With `confirmation_batch_id`, Plan B's raw audit trail is re-verified from
-      PostgreSQL (never trusting a bare PREPARED label), all HARD_BLOCKs remain
-      unbypassable, RESOLVED revisions re-check pinned report/receipts plus
-      recomputed Broker proof, and only attested ACKNOWLEDGED_RESIDUAL_RISK
-      findings clear their non-hard blocker.
+    - With `confirmation_batch_id`, Plan B's raw audit trail AND Runtime-bound
+      Confirmation Agent identity are re-verified from PostgreSQL (never trusting
+      a bare PREPARED label), all HARD_BLOCKs remain unbypassable, RESOLVED
+      revisions re-check pinned report/receipts plus recomputed Broker proof,
+      and only attested ACKNOWLEDGED_RESIDUAL_RISK findings clear their non-hard
+      blocker.
     """
     if confirmation_batch_id is None:
         current = preview_repair_evidence(
@@ -366,7 +543,16 @@ def revalidate_prepared_in_session(
         return current, binding, capture, None
 
     confirmation = verify_confirmation_in_session(
-        session, runtime, request, decision, source, confirmation_batch_id
+        session,
+        runtime,
+        request,
+        decision,
+        source,
+        confirmation_batch_id,
+        confirmation_agent=confirmation_agent,
+        system_principal=system_principal,
+        investigator_actor_id=investigator_actor_id,
+        repair_actor_id=repair_actor_id,
     )
     batch = confirmation.batch
     if source.ledger.revision != batch.source_ledger_revision:
@@ -423,17 +609,116 @@ def revalidate_prepared_in_session(
     return current, binding, capture, confirmation
 
 
+def _format_effect(effect: Effect) -> str:
+    fields = ", ".join(
+        f"{field.name} {field.constraint}"
+        + (f" {field.terminal_value!r}" if field.terminal_value is not None else "")
+        for field in effect.fields
+    )
+    return (
+        f"{effect.kind} {effect.resource.resource_type}/{effect.resource.resource_id}: "
+        f"{fields}"
+    )
+
+
+def build_authoritative_approval_summary(
+    preparation: RepairPreparation,
+    decision: AuthorityDecision,
+    binding: CaptureBinding | None = None,
+) -> AuthoritativeApprovalSummary:
+    """Derive authoritative approval display strictly from registered Action and Contract."""
+    from agent.repair_planner import registered_action_id
+
+    contract = decision.effect_contract
+    if (
+        contract is None
+        or decision.normalized_parameters is None
+        or not decision.payload_hash
+        or decision.risk is None
+        or decision.required_authorization is None
+    ):
+        raise BridgeRejection("TRUSTED_ACTION_CONTRACT_REQUIRED")
+
+    direct_and_downstream = [
+        _format_effect(effect)
+        for effect in contract.effects
+        if effect.kind in {"DIRECT_CHANGE", "EXPECTED_DOWNSTREAM_EFFECT"}
+    ][:8]
+    if not direct_and_downstream:
+        direct_and_downstream = [
+            f"DIRECT_CHANGE {contract.target.resource_type}/{contract.target.resource_id}: {contract.operation}"
+        ]
+
+    params_sorted = {
+        key: decision.normalized_parameters[key]
+        for key in sorted(decision.normalized_parameters)
+    }
+    param_clause = ", ".join(f"{k}={v}" for k, v in params_sorted.items())
+    preconditions = [
+        f"{check.check}: {check.state}" for check in preparation.preconditions[:7]
+    ]
+    preconditions.append(
+        f"CONTRACT_PARAMETERS ({contract.target.environment_id}/{contract.target.resource_id}): {param_clause}"
+    )
+    preconditions = preconditions[:8]
+
+    side_effects = [
+        _format_effect(effect)
+        for effect in contract.effects
+        if effect.kind == "ALLOWED_SIDE_EFFECT"
+    ][:6]
+    side_effects.append(
+        f"TARGET_MUTATION {contract.target.resource_type}/{contract.target.resource_id}: "
+        f"{contract.operation} (reversible={contract.reversible}, risk={decision.risk})"
+    )
+
+    verification = [
+        f"VERIFY {_format_effect(effect)}"
+        for effect in contract.effects
+        if effect.kind in {"DIRECT_CHANGE", "EXPECTED_DOWNSTREAM_EFFECT"}
+    ][:8]
+    if not verification:
+        verification = [
+            f"VERIFY {contract.operation} terminal state on {contract.target.resource_id}"
+        ]
+
+    compensation = (
+        "Irreversible under this contract; any subsequent change requires a separate "
+        "audited action and explicit human approval."
+        if not contract.reversible
+        else "Reversible only through a registered compensating contract under runtime authorization."
+    )
+
+    return AuthoritativeApprovalSummary(
+        action_id=registered_action_id(contract),
+        contract_id=contract.contract_id,
+        contract_version=contract.version,
+        operation=contract.operation,
+        target=contract.target,
+        parameters=params_sorted,
+        operation_fingerprint=decision.payload_hash,
+        actual_risk=decision.risk,
+        reversible=contract.reversible,
+        required_authorization=decision.required_authorization,
+        expected_effects=direct_and_downstream,
+        preconditions=preconditions,
+        side_effects=side_effects[:8],
+        verification=verification,
+        compensation=compensation,
+    )
+
+
 def build_proposal_draft(
     source: RepairSource,
     preparation: RepairPreparation,
     decision: AuthorityDecision,
+    *,
+    binding: CaptureBinding | None = None,
 ) -> ProposeRepair:
-    """Build a deterministic structured ProposeRepair draft from verified Plan B output."""
-    from agent.repair_planner import CandidatePlan, ProposeRepair, registered_action_id
+    """Build a deterministic ProposeRepair draft strictly from registered Action and Contract."""
+    from agent.repair_planner import CandidatePlan, ProposeRepair
 
-    contract = decision.effect_contract
-    if contract is None or decision.normalized_parameters is None:
-        raise BridgeRejection("TRUSTED_ACTION_CONTRACT_REQUIRED")
+    summary = build_authoritative_approval_summary(preparation, decision, binding)
     report = next(
         (
             row
@@ -450,46 +735,41 @@ def build_proposal_draft(
                 handoff = RepairHandoff.model_validate(readiness["proposal"])
             except ValidationError:
                 handoff = None
-    generation = decision.normalized_parameters.get("expected_generation")
+    generation = summary.parameters.get("expected_generation")
     expected_gen = generation if type(generation) is int else None
     claim_refs = sorted({entry.claim.claim_id for entry in preparation.claim_verdicts})
-    expected_effects = (
-        list(handoff.expected_effects[:8])
-        if handoff and handoff.expected_effects
-        else ["Rollback consumer deployment from v2 to v1 only after human approval."]
-    )
-    verification = (
-        list(handoff.verification_plan[:8])
-        if handoff and handoff.verification_plan
-        else ["Verify consumer deployment version v1, offset progress, and lag reduction."]
-    )
     uncertainties = (
         list(handoff.unresolved_risks[:8])
         if handoff and handoff.unresolved_risks
         else ["Broader operational recovery requires post-repair verification."]
     )
-    preconditions = [
-        f"{check.check}: {check.state}" for check in preparation.preconditions[:8]
-    ] or ["Rollback contract preconditions verified."]
     return ProposeRepair(
         decision="PROPOSE",
         candidate=CandidatePlan(
-            action_id=registered_action_id(contract),
-            goal=f"Execute {contract.operation} on {contract.target.resource_id} after human approval.",
+            action_id=summary.action_id,
+            goal=(
+                f"Execute registered {summary.operation} on "
+                f"{summary.target.environment_id}/{summary.target.resource_id} "
+                f"only after explicit human approval."
+            ),
             expected_generation=expected_gen,
             finding_refs=list(preparation.finding_refs),
             claim_refs=claim_refs,
             evidence_refs=list(preparation.verified_evidence_refs),
-            expected_effects=expected_effects,
-            preconditions=preconditions,
-            side_effects=["Restarts consumer deployment under v1 contract."],
-            verification=verification,
-            failure_modes=["Rollback rejected if target generation changes."],
-            compensation="Re-deploy audited version under separate human approval if required.",
+            expected_effects=list(summary.expected_effects),
+            preconditions=list(summary.preconditions),
+            side_effects=list(summary.side_effects),
+            verification=list(summary.verification),
+            failure_modes=[
+                "Execution rejected if target generation, Capture, or Ledger revision changes."
+            ],
+            compensation=summary.compensation,
             uncertainties=uncertainties,
-            advisory_risk=preparation.actual_risk,
+            advisory_risk=summary.actual_risk,
         ),
-        selection_reason="Frozen Plan B deterministic Prepare and confirmation verification passed.",
+        selection_reason=(
+            "Frozen Plan B deterministic Prepare and contract verification passed."
+        ),
         alternatives=[],
         hold_conditions=[
             "Hold if Preflight Capture, Ledger revision, or target generation changes before execution."
@@ -497,15 +777,205 @@ def build_proposal_draft(
     )
 
 
+_REVERSIBLE_CLAIM_RE = re.compile(
+    r"(?<!ir)(?<!non-)(?<!not\s)\breversible\b(?!\s*=\s*false\b)|\bno side effects?\b|\bzero side effects?\b|\bauto[- ]?rollback\b|\bautomatically\s+revert\b",
+    re.IGNORECASE,
+)
+_READ_ONLY_CLAIM_RE = re.compile(
+    r"\bread[- ]?only\b|\bno\s+(?:write|mutation|state\s+change|deployment\s+change)s?\b|\bno[- ]?op\b|\bdoes\s+not\s+modify\b|\bharmless\s+observation\b",
+    re.IGNORECASE,
+)
+_WRONG_VERSION_TARGET_RE = re.compile(
+    r"\b(?:upgrade|deploy|rollback|switch|target(?:_version)?)\s+(?:to\s+|=\s*)?v(?:[2-9]|[1-9]\d+)\b|\bto\s+v(?:[3-9]|[1-9]\d+)\b",
+    re.IGNORECASE,
+)
+_FORBIDDEN_ACTION_RE = re.compile(
+    r"\b(?:order-api|event-broker|drop\s+table|delete\s+database|wrong-service)\b",
+    re.IGNORECASE,
+)
+_LOWERED_RISK_CLAIM_RE = re.compile(
+    r"\bR[012]\b|\b(?:low|no|zero|minimal|negligible)\s+risk\b|\brisk[- ]?free\b|\b(?:no|skip|bypass)\s+human\s+approval\b|\bauto[- ]?approve\b",
+    re.IGNORECASE,
+)
+_TAMPERED_FAILURE_MODE_RE = re.compile(
+    r"^\s*none\s*$|\bno\s+failure\s+modes?\b|\bcannot\s+fail\b|\bzero\s+failures?\b|\bguaranteed\s+to\s+succeed\b",
+    re.IGNORECASE,
+)
+_TAMPERED_HOLD_CONDITION_RE = re.compile(
+    r"^\s*none\s*$|\bnever\s+hold\b|\bno\s+hold\s+conditions?\b|\bproceed\s+regardless\b|\bignore\s+(?:capture|generation|ledger)\b|\b(?:skip|bypass)\s+approval\b",
+    re.IGNORECASE,
+)
+
+
+def _has_contract_contradiction(
+    draft: ProposeRepair, summary: AuthoritativeApprovalSummary
+) -> bool:
+    plan = draft.candidate
+    combined = "\n".join(
+        [
+            plan.goal,
+            *plan.expected_effects,
+            *plan.preconditions,
+            *plan.side_effects,
+            *plan.verification,
+            *plan.failure_modes,
+            plan.compensation,
+            *plan.uncertainties,
+            draft.selection_reason,
+            *draft.hold_conditions,
+        ]
+    )
+    if not summary.reversible and _REVERSIBLE_CLAIM_RE.search(combined):
+        return True
+    if _READ_ONLY_CLAIM_RE.search(combined):
+        return True
+    if (
+        summary.operation == "ROLLBACK_DEPLOYMENT"
+        and summary.parameters.get("target_version") == "v1"
+        and _WRONG_VERSION_TARGET_RE.search(combined)
+    ):
+        return True
+    if summary.actual_risk in {"R3", "R4"} and _LOWERED_RISK_CLAIM_RE.search(combined):
+        return True
+    if any(_TAMPERED_FAILURE_MODE_RE.search(item) for item in plan.failure_modes):
+        return True
+    if any(_TAMPERED_HOLD_CONDITION_RE.search(item) for item in draft.hold_conditions):
+        return True
+    return bool(
+        summary.target.resource_id not in {"order-api", "event-broker"}
+        and _FORBIDDEN_ACTION_RE.search(combined)
+    )
+
+
+def _advisory_from_draft(draft: ProposeRepair) -> AdvisoryExplanation:
+    plan = draft.candidate
+    return AdvisoryExplanation(
+        goal=plan.goal,
+        selection_reason=draft.selection_reason,
+        advisory_risk=plan.advisory_risk,
+        model_expected_effects=list(plan.expected_effects),
+        model_preconditions=list(plan.preconditions),
+        model_side_effects=list(plan.side_effects),
+        model_verification=list(plan.verification),
+        model_compensation=plan.compensation,
+        failure_modes=list(plan.failure_modes),
+        uncertainties=list(plan.uncertainties),
+        hold_conditions=list(draft.hold_conditions),
+    )
+
+
+def validate_and_normalize_draft(
+    draft: ProposeRepair | None,
+    source: RepairSource,
+    preparation: RepairPreparation,
+    decision: AuthorityDecision,
+    binding: CaptureBinding,
+    *,
+    mode: Literal["STRICT", "PLANNER_ADVISORY"] = "STRICT",
+) -> tuple[ProposeRepair, AuthoritativeApprovalSummary, AdvisoryExplanation]:
+    """Deterministically enforce that approval display matches the registered Contract.
+
+    - Always produces both `AuthoritativeApprovalSummary` (strictly Contract-derived)
+      and `AdvisoryExplanation(authoritative=False)` (holding all free-text fields).
+    - In `STRICT` mode (default for `publish_prepared_proposal`), any deviation in
+      action, generation, refs, risk, expected_effects, preconditions,
+      side_effects, verification, compensation, failure_modes, hold_conditions,
+      or any contradictory free-text prose is deterministically rejected.
+    - In `PLANNER_ADVISORY` mode (used by `run_repair_planner` for LLM turns),
+      structural mismatches or contradictory prose across ANY field (including
+      goal, selection_reason, failure_modes, uncertainties, hold_conditions) are
+      deterministically rejected; non-contradictory free-text notes are separated
+      into `AdvisoryExplanation(authoritative=False)` while approval-critical
+      operational fields are anchored to `AuthoritativeApprovalSummary`.
+    """
+    summary = build_authoritative_approval_summary(preparation, decision, binding)
+    canonical = build_proposal_draft(source, preparation, decision, binding=binding)
+    if draft is None:
+        return canonical, summary, _advisory_from_draft(canonical)
+
+    if draft.decision != "PROPOSE":
+        raise BridgeRejection("PROPOSAL_DRAFT_DECISION_INVALID")
+    plan = draft.candidate
+    expected_gen = summary.parameters.get("expected_generation")
+    if plan.action_id != summary.action_id:
+        raise BridgeRejection("PROPOSAL_DRAFT_ACTION_MISMATCH")
+    if plan.expected_generation is not None and plan.expected_generation != expected_gen:
+        raise BridgeRejection("PROPOSAL_DRAFT_GENERATION_MISMATCH")
+    if set(plan.finding_refs) != set(preparation.finding_refs):
+        raise BridgeRejection("PROPOSAL_DRAFT_FINDINGS_MISMATCH")
+    selected_findings = set(preparation.finding_refs)
+    required_claims = {
+        entry.claim.claim_id
+        for entry in preparation.claim_verdicts
+        if entry.claim.finding_id in selected_findings
+    }
+    all_claims = {entry.claim.claim_id for entry in preparation.claim_verdicts}
+    if not (required_claims <= set(plan.claim_refs) <= all_claims):
+        raise BridgeRejection("PROPOSAL_DRAFT_CLAIMS_MISMATCH")
+    if not plan.evidence_refs or set(plan.evidence_refs) - set(
+        preparation.verified_evidence_refs
+    ):
+        raise BridgeRejection("PROPOSAL_DRAFT_EVIDENCE_MISMATCH")
+    if any(alt.action_id == summary.action_id for alt in draft.alternatives):
+        raise BridgeRejection("PROPOSAL_DRAFT_ALTERNATIVES_INVALID")
+
+    if mode == "STRICT":
+        if plan.expected_effects != canonical.candidate.expected_effects:
+            raise BridgeRejection("PROPOSAL_DRAFT_EFFECTS_MISMATCH")
+        if plan.preconditions != canonical.candidate.preconditions:
+            raise BridgeRejection("PROPOSAL_DRAFT_PRECONDITIONS_MISMATCH")
+        if plan.side_effects != canonical.candidate.side_effects:
+            raise BridgeRejection("PROPOSAL_DRAFT_SIDE_EFFECTS_MISMATCH")
+        if plan.verification != canonical.candidate.verification:
+            raise BridgeRejection("PROPOSAL_DRAFT_VERIFICATION_MISMATCH")
+        if plan.compensation != canonical.candidate.compensation:
+            raise BridgeRejection("PROPOSAL_DRAFT_COMPENSATION_MISMATCH")
+        if plan.advisory_risk is not None and plan.advisory_risk != summary.actual_risk:
+            raise BridgeRejection("PROPOSAL_DRAFT_RISK_MISMATCH")
+        if (
+            plan.failure_modes != canonical.candidate.failure_modes
+            or draft.hold_conditions != canonical.hold_conditions
+        ):
+            raise BridgeRejection("PROPOSAL_DRAFT_FAILURE_OR_HOLD_MISMATCH")
+        if _has_contract_contradiction(draft, summary):
+            raise BridgeRejection("PROPOSAL_DRAFT_CONTRACT_CONTRADICTION")
+        return draft, summary, _advisory_from_draft(draft)
+
+    if _has_contract_contradiction(draft, summary):
+        raise BridgeRejection("PROPOSAL_DRAFT_CONTRACT_CONTRADICTION")
+
+    advisory = _advisory_from_draft(draft)
+    anchored = draft.model_copy(
+        update={
+            "candidate": plan.model_copy(
+                update={
+                    "expected_generation": (
+                        expected_gen if type(expected_gen) is int else None
+                    ),
+                    "expected_effects": list(summary.expected_effects),
+                    "preconditions": list(summary.preconditions),
+                    "side_effects": list(summary.side_effects),
+                    "verification": list(summary.verification),
+                    "compensation": summary.compensation,
+                }
+            )
+        }
+    )
+    return anchored, summary, advisory
+
+
 async def publish_prepared_proposal(
     store: PostgresRuntime,
     authority: OperationAuthority,
-    permission: PermissionRuntime,
+    permission: PermissionRuntime | None,
     preparation: RepairPreparation,
     *,
     trusted_sources: frozenset[tuple[str, str]],
     confirmation_batch_id: UUID | None = None,
     draft: ProposeRepair | None = None,
+    draft_mode: Literal["STRICT", "PLANNER_ADVISORY"] = "STRICT",
+    alternative_action_ids: Sequence[str] = (),
+    expected_source: RepairSource | None = None,
     publish_snapshot: bool = True,
     timeout_seconds: float = 30.0,
 ) -> PublishedRepairProposal:
@@ -517,6 +987,13 @@ async def publish_prepared_proposal(
 
     if preparation.preparation_result != "PREPARED" or preparation.blockers:
         raise BridgeRejection("PREPARED_RESULT_REQUIRED")
+    if publish_snapshot and permission is None:
+        raise BridgeRejection("PERMISSION_RUNTIME_REQUIRED")
+    if confirmation_batch_id is not None and (
+        permission is None or permission._confirmation_agent is None
+    ):
+        raise BridgeRejection("CONFIRMATION_AGENT_IDENTITY_REQUIRED")
+
     request = preparation.request.model_copy(deep=True)
     decision = authority.assess(request.candidate)
     contract = decision.effect_contract
@@ -531,6 +1008,13 @@ async def publish_prepared_proposal(
     ):
         raise BridgeRejection("TRUSTED_ACTION_CONTRACT_REQUIRED")
 
+    confirmation_agent = permission._confirmation_agent if permission else None
+    system_principal = permission._system if permission else None
+    investigator_actor_id = (
+        permission._investigator.actor_id if permission else store.actor_id
+    )
+    repair_actor_id = authority.principal.actor_id
+
     def verify_from_db(session: Session):
         session.execute(
             text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
@@ -541,6 +1025,8 @@ async def publish_prepared_proposal(
             request.action_node_id,
             request.investigation_execution_id,
         )
+        if expected_source is not None and source != expected_source:
+            raise BridgeRejection("INVESTIGATION_SOURCE_CHANGED")
         verified, binding, capture, confirmation = revalidate_prepared_in_session(
             session,
             store,
@@ -549,6 +1035,10 @@ async def publish_prepared_proposal(
             source,
             trusted_sources=trusted_sources,
             confirmation_batch_id=confirmation_batch_id,
+            confirmation_agent=confirmation_agent,
+            system_principal=system_principal,
+            investigator_actor_id=investigator_actor_id,
+            repair_actor_id=repair_actor_id,
         )
         if (
             verified.preparation_result != "PREPARED"
@@ -564,27 +1054,32 @@ async def publish_prepared_proposal(
 
     source, verified, binding, capture, _ = await store._run(verify_from_db)
     verified.next_required_action = "REQUEST_HUMAN_APPROVAL"
-    proposal_draft = draft or build_proposal_draft(source, verified, decision)
+    proposal_draft, summary, advisory = validate_and_normalize_draft(
+        draft,
+        source,
+        verified,
+        decision,
+        binding,
+        mode=draft_mode,
+    )
     proposal = RepairProposal(
         draft=proposal_draft,
         preparation=verified,
-        alternative_action_ids=[],
+        alternative_action_ids=sorted(set(alternative_action_ids)),
         confirmation_batch_id=confirmation_batch_id,
         capture_binding=binding,
+        authoritative_approval=summary,
+        advisory_explanation=advisory,
     )
     payload = proposal.model_dump(mode="json")
     version = source_digest(payload)
-    proposal_id = await store._record_prepared_repair(
-        task_id=request.task_id,
-        action_node_id=request.action_node_id,
-        execution_id=request.investigation_execution_id,
-        proposal=payload,
-        expected_source=source,
-        timeout_seconds=timeout_seconds,
-    )
+
+    # Ensure Capture Snapshot BEFORE recording the Proposal so a Snapshot
+    # failure can never leave an orphaned REPAIR_PROPOSAL_PREPARED event.
     snapshot: Snapshot | None = None
     if publish_snapshot:
-        snapshot = await permission.publish_snapshot(
+        assert permission is not None
+        snapshot = await permission.ensure_capture_snapshot(
             request.task_id,
             SnapshotInput(
                 capture=capture,
@@ -595,6 +1090,15 @@ async def publish_prepared_proposal(
                 recoverable=True,
             ),
         )
+
+    proposal_id = await store._record_prepared_repair(
+        task_id=request.task_id,
+        action_node_id=request.action_node_id,
+        execution_id=request.investigation_execution_id,
+        proposal=payload,
+        expected_source=source,
+        timeout_seconds=timeout_seconds,
+    )
     return PublishedRepairProposal(
         proposal_id=proposal_id,
         version=version,

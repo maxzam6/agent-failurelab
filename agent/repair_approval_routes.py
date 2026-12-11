@@ -3,7 +3,7 @@
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Header, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.exc import NoResultFound
 
@@ -16,6 +16,17 @@ class RevokeApprovalRequest(BaseModel):
     reason: str = Field(min_length=1, max_length=1000, pattern=r"\S")
 
 
+def require_bearer_credential(
+    authorization: Annotated[str | None, Header(alias="Authorization")] = None,
+) -> str:
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(401, "Bearer authentication required")
+    token = authorization[len("Bearer ") :].strip()
+    if not token:
+        raise HTTPException(401, "Bearer authentication required")
+    return authorization
+
+
 def repair_approval_router(authorization: RepairAuthorization) -> APIRouter:
     router = APIRouter(prefix="/tasks/{task_id}/repair-proposals")
 
@@ -23,7 +34,7 @@ def repair_approval_router(authorization: RepairAuthorization) -> APIRouter:
     async def inspect(
         task_id: UUID,
         proposal_id: UUID,
-        credential: Annotated[str, Header(alias="Authorization")] = "",
+        credential: Annotated[str, Depends(require_bearer_credential)],
     ) -> dict:
         try:
             return await authorization.inspect_proposal(
@@ -39,7 +50,7 @@ def repair_approval_router(authorization: RepairAuthorization) -> APIRouter:
         task_id: UUID,
         proposal_id: UUID,
         command: HumanDecision,
-        credential: Annotated[str, Header(alias="Authorization")] = "",
+        credential: Annotated[str, Depends(require_bearer_credential)],
     ) -> dict:
         try:
             result = await authorization.decide(
@@ -56,7 +67,7 @@ def repair_approval_router(authorization: RepairAuthorization) -> APIRouter:
         task_id: UUID,
         proposal_id: UUID,
         command: RevokeApprovalRequest,
-        credential: Annotated[str, Header(alias="Authorization")] = "",
+        credential: Annotated[str, Depends(require_bearer_credential)],
     ) -> dict:
         try:
             result = await authorization.revoke_approval(

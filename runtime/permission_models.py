@@ -15,6 +15,7 @@ from runtime.authority import (
 )
 from runtime.investigation_finding import Attestation, EvidenceRequest, Finding
 from runtime.preflight_capture import PreflightCapture
+from runtime.read_receipt import Digest, source_digest
 
 Text = Annotated[str, Field(min_length=1, max_length=3000)]
 ProposalVersion = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
@@ -268,9 +269,39 @@ class AttemptRecord(Record):
     result: Result
 
 
+class ConfirmationIdentityBinding(Record):
+    """Runtime-emitted audit binding between a Confirmation Agent principal and a Plan B turn."""
+
+    binding_id: UUID
+    task_id: UUID
+    action_node_id: UUID
+    investigation_execution_id: UUID
+    batch_id: UUID
+    batch_digest: Digest
+    turn_event_id: UUID
+    attestation_event_id: UUID
+    agent_execution_id: UUID
+    runtime_actor_id: Text
+    investigator_actor_id: Text
+    confirmation_agent: Principal
+    operation_fingerprint: Digest
+    source_ledger_revision: Annotated[int, Field(strict=True, ge=0)]
+    current_ledger_revision: Annotated[int, Field(strict=True, ge=0)]
+    bound_at: AwareDatetime
+    binding_digest: Digest
+
+    def digest_valid(self) -> bool:
+        return self.binding_digest == source_digest(
+            self.model_dump(mode="json", exclude={"binding_digest"})
+        )
+
+
 class PermissionState(Record):
     investigator: Principal
     repair: Principal
+    confirmation_agent: Principal | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     snapshot: Snapshot | None = None
     invalidated_snapshot_id: UUID | None = None
     finding_attestation: Attestation | None = None
@@ -287,5 +318,8 @@ class PermissionState(Record):
         default_factory=dict, exclude_if=lambda value: not value
     )
     execution_permits: dict[UUID, ExecutionPermit] = Field(
+        default_factory=dict, exclude_if=lambda value: not value
+    )
+    confirmation_bindings: dict[UUID, ConfirmationIdentityBinding] = Field(
         default_factory=dict, exclude_if=lambda value: not value
     )

@@ -2,10 +2,12 @@
 
 import asyncio
 import json
+import secrets
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import NamedTuple, Protocol, overload
-from uuid import UUID, uuid4
+from uuid import UUID, uuid4, uuid5
 
 from pydantic import AwareDatetime, TypeAdapter, ValidationError
 from sqlalchemy import func, select
@@ -39,6 +41,7 @@ from runtime.permission_models import (
     AutonomyPolicy,
     Ceiling,
     Challenge,
+    ConfirmationIdentityBinding,
     Grant,
     InitialDemand,
     InvestigationRequest,
@@ -66,10 +69,34 @@ from runtime.read_receipt import (
 )
 from runtime.read_receipt import source_digest as _digest
 from runtime.redaction import configured_secrets
+from runtime.repair_confirmation import (
+    ATTESTED_EVENT,
+    BATCH_EVENT,
+    TURN_EVENT,
+    ConfirmationAttestation,
+    ConfirmationBatch,
+    ConfirmationTurn,
+)
 from runtime.service import PostgresRuntime
 
 _CLOCK = TypeAdapter(AwareDatetime)
 PREPARED_PROPOSAL_EVENT = "REPAIR_PROPOSAL_PREPARED"
+CONFIRMATION_IDENTITY_EVENT = "CONFIRMATION_IDENTITY_BOUND"
+
+
+@dataclass(frozen=True)
+class ConfirmationExecutionContext:
+    """Single-use, Runtime-minted capability binding one Confirmation Runner execution."""
+
+    task_id: UUID
+    action_node_id: UUID
+    investigation_execution_id: UUID
+    batch_id: UUID
+    batch_digest: str
+    operation_fingerprint: str
+    source_ledger_revision: int
+    principal: Principal
+    _token: bytes
 
 
 class EvidenceReader(Protocol):
@@ -234,6 +261,7 @@ class PermissionRuntime:
         repair: OperationAuthority,
         investigator: Principal,
         policy: AutonomyPolicy,
+        confirmation_agent: Principal | None = None,
         verify_snapshot: Callable[[Session, Snapshot], bool] | None = None,
         review_timeout: float = 45,
         require_capture: bool = True,
@@ -262,6 +290,23 @@ class PermissionRuntime:
             role="SYSTEM_SERVICE",
             environments=repair.principal.environments,
         )
+        if confirmation_agent is not None:
+            reserved_ids = {
+                investigator.actor_id,
+                repair.principal.actor_id,
+                self._system.actor_id,
+            }
+            if (
+                confirmation_agent.role != "INVESTIGATION_AGENT"
+                or confirmation_agent.actor_id in reserved_ids
+            ):
+                raise ValueError(
+                    "Distinct trusted confirmation agent principal required"
+                )
+        self._confirmation_agent = confirmation_agent
+        self._active_confirmation_contexts: dict[
+            tuple[UUID, UUID], ConfirmationExecutionContext
+        ] = {}
         self._policy = policy.model_copy(deep=True)
         self._verify_snapshot = verify_snapshot
         if finding_source and (
@@ -302,6 +347,7 @@ class PermissionRuntime:
                 else PermissionState(
                     investigator=self._investigator,
                     repair=self._repair.principal,
+                    confirmation_agent=self._confirmation_agent,
                     sequence=session.scalar(
                         select(func.max(PermissionEventRow.sequence)).where(
                             PermissionEventRow.task_id == task_id
@@ -317,6 +363,13 @@ class PermissionRuntime:
                 raise PermissionError(
                     "Permission task is bound to different principals"
                 )
+            if self._confirmation_agent is not None:
+                if state.confirmation_agent is None:
+                    state.confirmation_agent = self._confirmation_agent
+                elif state.confirmation_agent != self._confirmation_agent:
+                    raise PermissionError(
+                        "Permission task is bound to different confirmation principal"
+                    )
             if before_clock is not None:
                 before_clock(session, state)
             sample = self._runtime.clock.utc_sample()
@@ -517,6 +570,303 @@ class PermissionRuntime:
             return snapshot
 
         return await self._run(task_id, work, require_sample=True)
+
+    async def ensure_capture_snapshot(
+        self,
+        task_id: UUID,
+        value: SnapshotInput,
+    ) -> Snapshot:
+        """Idempotently ensure the active permission snapshot matches the verified Capture."""
+
+        def work(tx: _Transaction) -> Snapshot:
+            if value.environment_id not in self._system.environments:
+                raise PermissionError("Snapshot outside trusted environment")
+            initial = tx.state.initial
+            if initial and initial.target_environment != value.environment_id:
+                raise PermissionError("Snapshot outside task environment")
+            current = tx.state.snapshot
+            if (
+                current is not None
+                and value.capture is not None
+                and current.capture is not None
+                and tx.state.invalidated_snapshot_id != current.snapshot_id
+                and current.capture == value.capture
+                and current.capture_artifact_id == value.capture_artifact_id
+                and current.environment_id == value.environment_id
+                and current.preflight_fingerprints == value.preflight_fingerprints
+                and current.recoverable == value.recoverable
+                and current.pending_operations == value.pending_operations
+                and current.clock_epoch == tx.clock_sample.epoch
+                and current.capture.capture_time.finished_at <= tx.now
+                and tx.now - current.capture.capture_time.mvcc_read_at
+                <= timedelta(seconds=self._policy.snapshot_max_age)
+            ):
+                return current
+            self._validate_capture(tx, value)
+            snapshot = Snapshot(
+                **value.model_dump(),
+                snapshot_id=uuid4(),
+                recorded_at=tx.now,
+                clock_epoch=tx.clock_sample.epoch,
+            )
+            tx.state.snapshot = snapshot
+            tx.state.invalidated_snapshot_id = None
+            tx.state.finding_attestation = None
+            tx.emit(
+                "PREFLIGHT_RECORDED",
+                snapshot_id=snapshot.snapshot_id,
+                reference=snapshot.reference,
+                **(
+                    {
+                        "capture_ref": snapshot.capture.capture_ref,
+                        "capture_artifact_id": snapshot.capture_artifact_id,
+                        "captured_at": snapshot.capture.capture_time.mvcc_read_at.isoformat(),
+                        "capture_schema_version": snapshot.capture.capture_schema_version,
+                    }
+                    if snapshot.capture
+                    else {}
+                ),
+            )
+            return snapshot
+
+        return await self._run(task_id, work, require_sample=True)
+
+    async def open_confirmation_context(
+        self,
+        task_id: UUID,
+        batch_id: UUID,
+        *,
+        principal: Principal,
+    ) -> ConfirmationExecutionContext:
+        """Mint a single-use Runtime capability for one trusted Confirmation Runner turn."""
+        if self._confirmation_agent is None or principal != self._confirmation_agent:
+            raise PermissionError("TRUSTED_CONFIRMATION_PRINCIPAL_REQUIRED")
+
+        def work(tx: _Transaction) -> ConfirmationExecutionContext:
+            if tx.state.confirmation_agent != principal:
+                raise PermissionError("Confirmation principal does not match task state")
+            batch_row = tx.session.get(PermissionEventRow, batch_id)
+            if (
+                batch_row is None
+                or batch_row.kind != BATCH_EVENT
+                or batch_row.task_id != task_id
+            ):
+                raise ValueError("CONFIRMATION_BATCH_NOT_FOUND")
+            try:
+                batch = ConfirmationBatch.model_validate(batch_row.data.get("batch"))
+            except ValidationError as exc:
+                raise ValueError("CONFIRMATION_BATCH_INVALID") from exc
+            if (
+                batch.task_id != task_id
+                or batch.batch_id != batch_id
+                or not batch.digest_valid()
+            ):
+                raise ValueError("CONFIRMATION_BATCH_INVALID")
+            if any(
+                tx.session.get(PermissionEventRow, event_id) is not None
+                for event_id in (
+                    uuid5(batch_id, TURN_EVENT),
+                    uuid5(batch_id, ATTESTED_EVENT),
+                    uuid5(batch_id, CONFIRMATION_IDENTITY_EVENT),
+                )
+            ):
+                raise ValueError("CONFIRMATION_TURN_ALREADY_STARTED")
+            key = (task_id, batch_id)
+            if key in self._active_confirmation_contexts:
+                raise ValueError("CONFIRMATION_CONTEXT_ALREADY_OPEN")
+            ctx = ConfirmationExecutionContext(
+                task_id=task_id,
+                action_node_id=batch.action_node_id,
+                investigation_execution_id=batch.execution_id,
+                batch_id=batch.batch_id,
+                batch_digest=batch.batch_digest,
+                operation_fingerprint=batch.operation_fingerprint,
+                source_ledger_revision=batch.source_ledger_revision,
+                principal=principal,
+                _token=secrets.token_bytes(32),
+            )
+            self._active_confirmation_contexts[key] = ctx
+            return ctx
+
+        return await self._run(task_id, work, actor=self._system, require_sample=True)
+
+    def close_confirmation_context(self, context: ConfirmationExecutionContext) -> None:
+        """Release an unconsumed confirmation capability context on failure or completion."""
+        key = (context.task_id, context.batch_id)
+        active = self._active_confirmation_contexts.get(key)
+        if active is not None and secrets.compare_digest(active._token, context._token):
+            self._active_confirmation_contexts.pop(key, None)
+
+    async def bind_confirmation_turn(
+        self,
+        task_id: UUID,
+        batch_id: UUID,
+        *,
+        execution_context: ConfirmationExecutionContext,
+    ) -> ConfirmationIdentityBinding:
+        """Host-only transactional binding of a Plan B confirmation turn via Runtime context."""
+        if not isinstance(execution_context, ConfirmationExecutionContext):
+            raise PermissionError("CONFIRMATION_EXECUTION_CONTEXT_REQUIRED")
+        key = (task_id, batch_id)
+        active = self._active_confirmation_contexts.get(key)
+        if (
+            active is None
+            or not secrets.compare_digest(active._token, execution_context._token)
+            or execution_context.task_id != task_id
+            or execution_context.batch_id != batch_id
+            or self._confirmation_agent is None
+            or execution_context.principal != self._confirmation_agent
+        ):
+            raise PermissionError("CONFIRMATION_EXECUTION_CONTEXT_INVALID")
+        confirmation_agent = execution_context.principal
+
+        def work(tx: _Transaction) -> ConfirmationIdentityBinding:
+            if tx.state.confirmation_agent != confirmation_agent:
+                raise PermissionError("Confirmation principal does not match task state")
+            batch_row = tx.session.get(PermissionEventRow, batch_id)
+            turn_event_id = uuid5(batch_id, TURN_EVENT)
+            attested_event_id = uuid5(batch_id, ATTESTED_EVENT)
+            turn_row = tx.session.get(PermissionEventRow, turn_event_id)
+            attested_row = tx.session.get(PermissionEventRow, attested_event_id)
+            if (
+                batch_row is None
+                or batch_row.kind != BATCH_EVENT
+                or batch_row.task_id != task_id
+                or turn_row is None
+                or turn_row.kind != TURN_EVENT
+                or turn_row.task_id != task_id
+                or attested_row is None
+                or attested_row.kind != ATTESTED_EVENT
+                or attested_row.task_id != task_id
+            ):
+                raise ValueError("CONFIRMATION_TURN_NOT_FOUND")
+            try:
+                batch = ConfirmationBatch.model_validate(batch_row.data.get("batch"))
+                turn = ConfirmationTurn.model_validate(turn_row.data.get("turn"))
+                raw_attestations = attested_row.data.get("attestations")
+                if not isinstance(raw_attestations, list):
+                    raise ValueError(  # noqa: TRY004
+                        "CONFIRMATION_ATTESTATION_INVALID"
+                    )
+                attestations = tuple(
+                    ConfirmationAttestation.model_validate(entry)
+                    for entry in raw_attestations
+                )
+            except ValidationError as exc:
+                raise ValueError("CONFIRMATION_AUDIT_INVALID") from exc
+            current_rev = attested_row.data.get("current_ledger_revision")
+            if (
+                batch.task_id != task_id
+                or batch.batch_id != batch_id
+                or batch.action_node_id != execution_context.action_node_id
+                or batch.execution_id != execution_context.investigation_execution_id
+                or batch.batch_digest != execution_context.batch_digest
+                or batch.operation_fingerprint
+                != execution_context.operation_fingerprint
+                or batch.source_ledger_revision
+                != execution_context.source_ledger_revision
+                or not batch.digest_valid()
+                or attested_row.data.get("batch_digest") != batch.batch_digest
+                or turn.batch_id != batch_id
+                or turn.actor_id != self._runtime.actor_id
+                or turn.agent_execution_id == batch.execution_id
+                or type(current_rev) is not int
+                or current_rev < batch.source_ledger_revision
+                or len(attestations) != len(batch.items)
+                or any(
+                    not entry.digest_valid()
+                    or entry.batch_id != batch_id
+                    or entry.agent_execution_id != turn.agent_execution_id
+                    or entry.operation_fingerprint != batch.operation_fingerprint
+                    or entry.source_ledger_revision != batch.source_ledger_revision
+                    or entry.current_ledger_revision != current_rev
+                    for entry in attestations
+                )
+            ):
+                raise ValueError("CONFIRMATION_IDENTITY_AUDIT_MISMATCH")
+            # Reject if agent_execution_id collides with any real investigation execution.
+            if tx.session.get(ResultRow, turn.agent_execution_id) is not None:
+                raise ValueError("CONFIRMATION_EXECUTION_ID_FORGED")
+            # Reject cross-task or cross-batch reuse of the same confirmation agent_execution_id.
+            reused = tx.session.scalar(
+                select(PermissionEventRow.event_id)
+                .where(
+                    PermissionEventRow.kind == CONFIRMATION_IDENTITY_EVENT,
+                    PermissionEventRow.data["binding"]["agent_execution_id"].astext
+                    == str(turn.agent_execution_id),
+                    PermissionEventRow.data["binding"]["batch_id"].astext
+                    != str(batch_id),
+                )
+                .limit(1)
+            )
+            if reused is not None:
+                raise ValueError("CONFIRMATION_EXECUTION_ID_REUSED")
+            binding_id = uuid5(batch_id, CONFIRMATION_IDENTITY_EVENT)
+            existing_row = tx.session.get(PermissionEventRow, binding_id)
+            if existing_row is not None:
+                if existing_row.kind != CONFIRMATION_IDENTITY_EVENT:
+                    raise ValueError("CONFIRMATION_IDENTITY_CONFLICT")
+                existing = ConfirmationIdentityBinding.model_validate_json(
+                    json.dumps(existing_row.data.get("binding"))
+                )
+                if (
+                    not existing.digest_valid()
+                    or existing.task_id != task_id
+                    or existing.action_node_id != batch.action_node_id
+                    or existing.investigation_execution_id != batch.execution_id
+                    or existing.batch_id != batch_id
+                    or existing.batch_digest != batch.batch_digest
+                    or existing.turn_event_id != turn_event_id
+                    or existing.attestation_event_id != attested_event_id
+                    or existing.agent_execution_id != turn.agent_execution_id
+                    or existing.runtime_actor_id != self._runtime.actor_id
+                    or existing.investigator_actor_id != self._investigator.actor_id
+                    or existing.confirmation_agent != confirmation_agent
+                    or existing.operation_fingerprint != batch.operation_fingerprint
+                    or existing.source_ledger_revision != batch.source_ledger_revision
+                    or existing.current_ledger_revision != current_rev
+                ):
+                    raise ValueError("CONFIRMATION_IDENTITY_CONFLICT")
+                tx.state.confirmation_bindings[batch_id] = existing
+                return existing
+            provisional = ConfirmationIdentityBinding(
+                binding_id=binding_id,
+                task_id=task_id,
+                action_node_id=batch.action_node_id,
+                investigation_execution_id=batch.execution_id,
+                batch_id=batch_id,
+                batch_digest=batch.batch_digest,
+                turn_event_id=turn_event_id,
+                attestation_event_id=attested_event_id,
+                agent_execution_id=turn.agent_execution_id,
+                runtime_actor_id=self._runtime.actor_id,
+                investigator_actor_id=self._investigator.actor_id,
+                confirmation_agent=confirmation_agent,
+                operation_fingerprint=batch.operation_fingerprint,
+                source_ledger_revision=batch.source_ledger_revision,
+                current_ledger_revision=current_rev,
+                bound_at=tx.now,
+                binding_digest="0" * 64,
+            )
+            binding = provisional.model_copy(
+                update={
+                    "binding_digest": _digest(
+                        provisional.model_dump(mode="json", exclude={"binding_digest"})
+                    )
+                }
+            )
+            tx.state.confirmation_bindings[batch_id] = binding
+            tx.emit(
+                CONFIRMATION_IDENTITY_EVENT,
+                event_id=binding_id,
+                binding=binding.model_dump(mode="json"),
+            )
+            return binding
+
+        try:
+            return await self._run(task_id, work, actor=self._system, require_sample=True)
+        finally:
+            self.close_confirmation_context(execution_context)
 
     def _validate_capture(self, tx: _Transaction, value: SnapshotInput) -> None:
         capture = value.capture

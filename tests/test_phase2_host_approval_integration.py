@@ -153,6 +153,7 @@ def _build_harness(case) -> Phase2Harness:
         case.runtime,
         repair=case.authority,
         investigator=identities.investigator,
+        confirmation_agent=identities.confirmation_agent,
         verify_snapshot=verify_live_state,
         event_verifier=review_preflight,
         policy=AutonomyPolicy(
@@ -245,12 +246,26 @@ async def _prepare_plan_b(database, mode: str):
             ]
         return [_residual_proposal(batch, item)]
 
-    await run_confirmation_turn(
-        case.runtime,
-        batch,
-        gateway=ToolExecutor(ToolRegistry(), permissions=frozenset()),
-        investigate=scripted,
+    harness = _build_harness(case)
+    ctx = await harness.permission.open_confirmation_context(
+        case.request.task_id,
+        batch.batch_id,
+        principal=harness.identities.confirmation_agent,
     )
+    try:
+        await run_confirmation_turn(
+            case.runtime,
+            batch,
+            gateway=ToolExecutor(ToolRegistry(), permissions=frozenset()),
+            investigate=scripted,
+        )
+        await harness.permission.bind_confirmation_turn(
+            case.request.task_id,
+            batch.batch_id,
+            execution_context=ctx,
+        )
+    finally:
+        harness.permission.close_confirmation_context(ctx)
     req = (
         case.request.model_copy(
             update={"ledger_revision": batch.source_ledger_revision + 1}

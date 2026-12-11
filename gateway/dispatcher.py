@@ -343,7 +343,9 @@ class SandboxDispatcher:
             or state.binding != intent.proposal
         ):
             raise AuthorizationBlocked("HUMAN_APPROVAL_UNVERIFIED")
-        decision = self._authorization._revalidate_grant(tx, grant, intent.proposal)
+        decision, capture_binding = self._authorization._revalidate_grant(
+            tx, grant, intent.proposal
+        )
         if not self._authorization._permit_matches(
             tx,
             permit.model_copy(update={"status": "ISSUED"}),
@@ -351,6 +353,7 @@ class SandboxDispatcher:
             state,
             decision,
             self._executor,
+            capture_binding,
         ):
             raise AuthorizationBlocked("PERMIT_BINDING_CHANGED")
 
