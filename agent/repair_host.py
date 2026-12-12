@@ -22,6 +22,7 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from agent.canary_evidence import CanaryEvidenceError, validate_canary_acknowledgements
+from agent.dashboard_routes import dashboard_router
 from agent.repair import (
     RepairPreparation,
     RepairPrepareRequest,
@@ -677,6 +678,13 @@ def create_host_app(host: RepairHost, *, lifespan=None) -> FastAPI:
     app = FastAPI(title="Agent FailureLab Host", lifespan=lifespan)
     app.state.repair_host = host
     app.include_router(repair_approval_router(host.authorization))
+    app.include_router(
+        dashboard_router(
+            host.store,
+            host.authorization,
+            proposal_seconds=host.authorization._limits.proposal_seconds,
+        )
+    )
 
     @app.get("/health/live")
     async def liveness() -> HostHealthResponse:
