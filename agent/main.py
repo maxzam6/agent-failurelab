@@ -51,6 +51,11 @@ from sandbox.broker_provenance import (
     BROKER_RECORD_TOOL,
     BROKER_SCHEMA_SOURCE,
 )
+from sandbox.diagnostic_canary import (
+    CANARY_STATE,
+    RESTORE_CANARY_COLLECTION,
+    read_canary,
+)
 from sandbox.events import DEPLOYMENT
 from sandbox.models import services
 from sandbox.preflight_review import review_preflight
@@ -75,7 +80,9 @@ def _parse_trusted_sources(raw: str | None) -> frozenset[tuple[str, str]]:
         return DEFAULT_TRUSTED_SOURCES
     parsed = json.loads(raw)
     if not isinstance(parsed, list) or not parsed:
-        raise ValueError("FAILURELAB_TRUSTED_SOURCES_JSON must be a non-empty JSON list")
+        raise ValueError(
+            "FAILURELAB_TRUSTED_SOURCES_JSON must be a non-empty JSON list"
+        )
     pairs: set[tuple[str, str]] = set()
     for item in parsed:
         if (
@@ -119,6 +126,7 @@ class HostSettings:
     operator_tokens: dict[Principal, str]
     trusted_sources: frozenset[tuple[str, str]] = DEFAULT_TRUSTED_SOURCES
     rollback_generations: tuple[int, ...] = (1, 2, 3, 4)
+    canary_generation: int | None = None
     policy_version: str = "host-v1"
     snapshot_max_age: int = 300
     evidence_max_age: int = 300
@@ -128,7 +136,14 @@ class HostSettings:
     def __post_init__(self) -> None:
         if not self.environment_id or not self.environment_id.strip():
             raise ValueError("FAILURELAB_ENVIRONMENT_ID must be non-empty")
-        if self.identities.human_approver not in self.operator_tokens:
+        if self.canary_generation is not None and (
+            type(self.canary_generation) is not int
+            or not 0 <= self.canary_generation < 2**53
+        ):
+            raise ValueError("Invalid diagnostic canary generation")
+        if (
+            self.canary_generation is None or self.operator_tokens
+        ) and self.identities.human_approver not in self.operator_tokens:
             raise ValueError(
                 "Configured operator tokens must include identities.human_approver"
             )
@@ -225,11 +240,26 @@ def build_host_from_settings(
         lease_seconds=settings.database.lease_seconds,
         clock=runtime_clock,
     )
-    registry = sandbox_resource_registry([settings.environment_id])
+    registry = sandbox_resource_registry(
+        [settings.environment_id],
+        autonomous_canary=settings.canary_generation is not None,
+    )
     authority = OperationAuthority(settings.identities.repair_agent, registry)
     target_service_id = DEPLOYMENT[1]
 
     def verify_live_state(session: Session, snapshot: Snapshot) -> bool:
+        capture = snapshot.capture
+        if (
+            capture
+            and (capture.target.resource_type, capture.target.resource_id)
+            == CANARY_STATE[:2]
+        ):
+            state = read_canary(session)
+            return bool(
+                state
+                and not state.collection_enabled
+                and state.generation == capture.target_generation
+            )
         generation = session.scalar(
             select(services.c.generation).where(
                 services.c.service_id == target_service_id
@@ -240,17 +270,47 @@ def build_host_from_settings(
             and snapshot.capture.target_generation == generation
         )
 
+    ceilings = (
+        _rollback_ceilings(settings.environment_id, settings.rollback_generations)
+        if settings.operator_tokens
+        else ()
+    )
+    if settings.canary_generation is not None:
+        ceilings += (
+            Ceiling(
+                proposal=OperationProposal(
+                    target=ResourceIdentity(
+                        environment_id=settings.environment_id,
+                        resource_type=CANARY_STATE[0],
+                        resource_id=CANARY_STATE[1],
+                    ),
+                    operation=RESTORE_CANARY_COLLECTION,
+                    parameters={"expected_generation": settings.canary_generation},
+                ),
+                max_uses=1,
+                ttl_seconds=45,
+                max_risk="R1",
+                allow_irreversible=False,
+            ),
+        )
+
     policy = AutonomyPolicy(
         version=settings.policy_version,
         allow_r3=True,
         snapshot_max_age=settings.snapshot_max_age,
         evidence_max_age=settings.evidence_max_age,
         trusted_sources=tuple(sorted(settings.trusted_sources)),
-        ceilings=_rollback_ceilings(
-            settings.environment_id, settings.rollback_generations
-        ),
+        ceilings=ceilings,
     )
-    authenticator = bearer_operator_authenticator(settings.operator_tokens)
+
+    async def no_operator_authentication(credential: str) -> Principal | None:
+        return None
+
+    authenticator = (
+        bearer_operator_authenticator(settings.operator_tokens)
+        if settings.operator_tokens
+        else no_operator_authentication
+    )
     return RepairHost(
         store=store,
         authority=authority,
@@ -259,7 +319,8 @@ def build_host_from_settings(
         verify_snapshot=verify_live_state,
         event_verifier=review_preflight,
         authenticate_operator=authenticator,
-        operators=frozenset(settings.operator_tokens.keys()),
+        operators=frozenset(settings.operator_tokens)
+        or frozenset({settings.identities.human_approver}),
         trusted_sources=settings.trusted_sources,
         confirmation_runner=confirmation_runner,
         limits=settings.limits,

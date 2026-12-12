@@ -43,6 +43,7 @@ from runtime.permissions import (
 from runtime.read_receipt import source_digest
 from runtime.redaction import configured_secrets, redact_v2
 from runtime.result_store import ReferenceError as RuntimeReferenceError
+from sandbox.authority import is_canary_autonomous_decision
 
 APPROVAL_EVENT = "HUMAN_REPAIR_APPROVAL_DECIDED"
 ISSUED_EVENT = "EXECUTION_PERMIT_ISSUED"
@@ -257,6 +258,8 @@ class RepairAuthorization:
         tx: _Transaction,
         published: PublishedProposal,
         row: PermissionEventRow,
+        *,
+        autonomous: bool = False,
     ) -> tuple[AuthorityDecision, list[UUID], CaptureBinding]:
         self._current_version(tx, published, row)
         proposal = published.proposal
@@ -264,16 +267,24 @@ class RepairAuthorization:
         request = saved.request
         decision = self._permission._repair.assess(request.candidate)
         contract = decision.effect_contract
+        permitted = (
+            is_canary_autonomous_decision(decision)
+            if autonomous
+            else (
+                contract is not None
+                and (contract.contract_id, contract.version, contract.operation)
+                == ROLLBACK_PREPARE_CONTRACT
+                and decision.required_authorization == "HUMAN_APPROVAL"
+                and decision.risk == "R3"
+            )
+        )
         if (
-            contract is None
-            or (contract.contract_id, contract.version, contract.operation)
-            != ROLLBACK_PREPARE_CONTRACT
+            not permitted
+            or contract is None
             or registered_action_id(contract) != proposal.draft.candidate.action_id
             or decision != saved.authority
             or decision.access != "WRITE"
             or decision.contract_status != "MATCHED"
-            or decision.required_authorization != "HUMAN_APPROVAL"
-            or decision.risk != "R3"
         ):
             raise AuthorizationBlocked(
                 "PREPARED_ACTION_AUTHORITY_CHANGED", invalidated=True
@@ -333,7 +344,7 @@ class RepairAuthorization:
             current.blockers
             or current.preparation_result != "PREPARED"
             or capture_binding is None
-            or not current.claim_adjudication_id
+            or (not autonomous and not current.claim_adjudication_id)
             or current.claim_adjudication_id != saved.claim_adjudication_id
             or current.claim_verdicts != saved.claim_verdicts
             or current.preconditions != saved.preconditions
@@ -383,7 +394,7 @@ class RepairAuthorization:
             != capture_binding.operation_fingerprint
         ):
             raise AuthorizationBlocked("MATCHING_PERMISSION_SNAPSHOT_REQUIRED")
-        if issue := self._permission._gate(tx, decision, human_approved=True):
+        if issue := self._permission._gate(tx, decision, human_approved=not autonomous):
             tx.refresh = None
             raise AuthorizationBlocked(issue[1], invalidated=True)
         return decision, sorted(evidence), capture_binding
@@ -527,6 +538,8 @@ class RepairAuthorization:
                 return self._result(tx, exc.reason)
             proposal = published.proposal
             request = proposal.preparation.request
+            if is_canary_autonomous_decision(proposal.preparation.authority):
+                return self._result(tx, "AUTONOMOUS_POLICY_REQUIRED")
             if request.candidate.target.environment_id not in actor.environments:
                 raise PermissionError("Operator environment is outside scope")
             state = tx.state.proposal_authorizations.get(proposal_id)
@@ -753,6 +766,116 @@ class RepairAuthorization:
         )
         return self._result(tx, "HUMAN_APPROVED", approved=True, state=state)
 
+    async def authorize_autonomous(
+        self, task_id: UUID, binding: ProposalBinding, *, principal: Principal
+    ) -> Result:
+        if principal != self._permission._system or not principal.can_execute:
+            raise PermissionError("TRUSTED_POLICY_SERVICE_REQUIRED")
+
+        def work(tx: _Transaction) -> Result:
+            try:
+                published, row = self._published(
+                    tx, binding.proposal_id, version=binding.version
+                )
+                decision, refs, capture = self._revalidate(
+                    tx, published, row, autonomous=True
+                )
+            except AuthorizationBlocked as exc:
+                return self._result(tx, exc.reason)
+            if (
+                not decision.target
+                or decision.target.environment_id not in principal.environments
+            ):
+                raise PermissionError("Policy service environment is outside scope")
+            if binding.proposal_id in tx.state.proposal_authorizations:
+                return self._result(tx, "PROPOSAL_ALREADY_DECIDED")
+            event_id = uuid5(binding.proposal_id, "autonomous-policy-v1")
+            if tx.session.get(PermissionEventRow, event_id) is not None:
+                existing = next(
+                    (
+                        grant
+                        for grant in tx.state.grants.values()
+                        if grant.decision_ref == event_id
+                    ),
+                    None,
+                )
+                if (
+                    existing
+                    and self._policy_matches(tx, existing, binding)
+                    and existing.status == "ACTIVE"
+                    and tx.now < existing.expires_at
+                ):
+                    return tx.result(
+                        "APPROVED",
+                        "AUTONOMOUS_POLICY_GRANTED",
+                        grant_id=existing.grant_id,
+                    )
+                return self._result(tx, "AUTONOMOUS_POLICY_ALREADY_DECIDED")
+            snapshot = tx.state.snapshot
+            assert snapshot is not None and snapshot.capture is not None
+            deadline = min(
+                published.expires_at,
+                snapshot.capture.capture_time.mvcc_read_at
+                + timedelta(seconds=self._permission._policy.snapshot_max_age),
+            )
+            if deadline <= tx.now:
+                return self._result(tx, "AUTONOMOUS_POLICY_EXPIRED")
+            grant = self._permission._grant(
+                tx,
+                Scope(
+                    proposal=published.proposal.preparation.request.candidate,
+                    max_uses=1,
+                    ttl_seconds=self._limits.grant_seconds,
+                ),
+                decision,
+                refs,
+                autonomous=binding,
+                authorization_deadline=deadline,
+                action_id=published.proposal.draft.candidate.action_id,
+                capture_artifact_id=capture.capture_artifact_id,
+                capture_digest=capture.capture_digest,
+            )
+            return tx.result(
+                "APPROVED", "AUTONOMOUS_POLICY_GRANTED", grant_id=grant.grant_id
+            )
+
+        return await self._permission._run(
+            task_id,
+            work,
+            actor=principal,
+            before_clock=lambda session, state: self._lock_source(
+                session, task_id, binding.proposal_id
+            ),
+            require_sample=True,
+        )
+
+    def _policy_matches(
+        self, tx: _Transaction, grant: Grant, binding: ProposalBinding
+    ) -> bool:
+        event = tx.session.get(PermissionEventRow, grant.decision_ref)
+        return bool(
+            grant.authorization_basis == "AUTONOMOUS_POLICY"
+            and grant.repair_proposal == binding
+            and grant.human_approval_id is None
+            and grant.capture_artifact_id is not None
+            and grant.capture_digest is not None
+            and grant.decision_ref == uuid5(binding.proposal_id, "autonomous-policy-v1")
+            and event is not None
+            and event.task_id == tx.task
+            and event.kind == "RUNTIME_AUTHORITY_DECIDED"
+            and event.occurred_at == grant.valid_from
+            and event.data.get("actor")
+            == self._permission._system.model_dump(mode="json")
+            and event.data.get("authorization_basis") == "AUTONOMOUS_POLICY"
+            and event.data.get("outcome") == "APPROVED"
+            and event.data.get("grant_id") == str(grant.grant_id)
+            and event.data.get("proposal") == binding.model_dump(mode="json")
+            and event.data.get("action_id") == grant.action_id
+            and event.data.get("capture_artifact_id") == str(grant.capture_artifact_id)
+            and event.data.get("capture_digest") == grant.capture_digest
+            and event.data.get("fingerprint") == grant.fingerprint
+        )
+
     @staticmethod
     def _approval_matches(
         tx: _Transaction, grant: Grant, state: ProposalAuthorization
@@ -785,20 +908,27 @@ class RepairAuthorization:
         self,
         tx: _Transaction,
         grant_id: UUID,
-    ) -> tuple[Grant, ProposalAuthorization, AuthorityDecision, CaptureBinding]:
+    ) -> tuple[Grant, ProposalAuthorization | None, AuthorityDecision, CaptureBinding]:
         grant = tx.state.grants.get(grant_id)
         if not grant or grant.task_id != tx.task or not grant.repair_proposal:
             raise AuthorizationBlocked("HUMAN_GRANT_REQUIRED")
         binding = grant.repair_proposal
         state = tx.state.proposal_authorizations.get(binding.proposal_id)
-        if (
+        if grant.authorization_basis == "AUTONOMOUS_POLICY":
+            if state is not None or not self._policy_matches(tx, grant, binding):
+                raise AuthorizationBlocked("AUTONOMOUS_POLICY_UNVERIFIED")
+        elif (
             not state
             or state.approver not in self._operators
             or not self._approval_matches(tx, grant, state)
         ):
             self._invalidate(tx, binding, "HUMAN_APPROVAL_UNVERIFIED")
             raise AuthorizationBlocked("HUMAN_APPROVAL_UNVERIFIED")
-        if grant.status != "ACTIVE" or grant.used >= grant.scope.max_uses:
+        if (
+            grant.status != "ACTIVE"
+            or grant.used >= grant.scope.max_uses
+            or tx.now >= grant.expires_at
+        ):
             raise AuthorizationBlocked(
                 f"GRANT_{grant.status if grant.status != 'ACTIVE' else 'EXHAUSTED'}"
             )
@@ -812,7 +942,12 @@ class RepairAuthorization:
             published, row = self._published(
                 tx, binding.proposal_id, version=binding.version
             )
-            decision, refs, capture_binding = self._revalidate(tx, published, row)
+            decision, refs, capture_binding = self._revalidate(
+                tx,
+                published,
+                row,
+                autonomous=grant.authorization_basis == "AUTONOMOUS_POLICY",
+            )
             snapshot = tx.state.snapshot
             if (
                 not snapshot
@@ -827,8 +962,7 @@ class RepairAuthorization:
                 or grant.action_id != published.proposal.draft.candidate.action_id
                 or (
                     grant.capture_artifact_id is not None
-                    and grant.capture_artifact_id
-                    != capture_binding.capture_artifact_id
+                    and grant.capture_artifact_id != capture_binding.capture_artifact_id
                 )
                 or (
                     grant.capture_digest is not None
@@ -847,7 +981,7 @@ class RepairAuthorization:
         tx: _Transaction,
         permit: ExecutionPermit,
         grant: Grant,
-        state: ProposalAuthorization,
+        state: ProposalAuthorization | None,
         decision: AuthorityDecision,
         principal: Principal,
         capture_binding: CaptureBinding,
@@ -869,8 +1003,20 @@ class RepairAuthorization:
                 or permit.capture_digest == capture_binding.capture_digest
             )
             and permit.operation == grant.scope.proposal
-            and permit.approval_id == state.approval_id
-            and permit.binding == state.binding
+            and (
+                (
+                    permit.approval_id is None
+                    and permit.policy_decision_id == grant.decision_ref
+                    and permit.binding == grant.repair_proposal
+                )
+                if state is None and grant.authorization_basis == "AUTONOMOUS_POLICY"
+                else (
+                    state is not None
+                    and permit.approval_id == state.approval_id
+                    and permit.policy_decision_id is None
+                    and permit.binding == state.binding
+                )
+            )
             and permit.effect_contract == decision.effect_contract
             and permit.action_id == grant.action_id
             and permit.expires_at <= grant.expires_at
@@ -894,7 +1040,7 @@ class RepairAuthorization:
                 if previous.status == "ISSUED" and not self._permit_matches(
                     tx, previous, grant, state, decision, principal, capture_binding
                 ):
-                    self._invalidate(tx, state.binding, "PERMIT_BINDING_CHANGED")
+                    self._invalidate(tx, previous.binding, "PERMIT_BINDING_CHANGED")
                     tx.sync_permits()
                     return self._result(
                         tx, "PERMIT_BINDING_CHANGED", state=state, permit=previous
@@ -907,14 +1053,19 @@ class RepairAuthorization:
                     permit=previous,
                     replayed=True,
                 )
-            assert state.approval_id and decision.effect_contract and grant.action_id
+            assert (
+                grant.repair_proposal and decision.effect_contract and grant.action_id
+            )
             permit = ExecutionPermit(
                 permit_id=permit_id,
                 execution_id=uuid5(permit_id, "execution"),
                 grant_id=grant_id,
                 task_id=tx.task,
-                approval_id=state.approval_id,
-                binding=state.binding,
+                approval_id=state.approval_id if state else None,
+                policy_decision_id=grant.decision_ref
+                if grant.authorization_basis == "AUTONOMOUS_POLICY"
+                else None,
+                binding=grant.repair_proposal,
                 action_id=grant.action_id,
                 operation=grant.scope.proposal,
                 effect_contract=decision.effect_contract,
@@ -1014,7 +1165,7 @@ class RepairAuthorization:
         if not self._permit_matches(
             tx, permit, grant, state, decision, principal, capture_binding
         ):
-            self._invalidate(tx, state.binding, "PERMIT_BINDING_CHANGED")
+            self._invalidate(tx, permit.binding, "PERMIT_BINDING_CHANGED")
             tx.sync_permits()
             return self._result(
                 tx, "PERMIT_BINDING_CHANGED", state=state, permit=permit

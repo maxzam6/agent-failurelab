@@ -7,6 +7,7 @@ contents; only compact UUID references are stored.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Sequence
 from datetime import datetime, timedelta
 from typing import Literal
@@ -16,7 +17,14 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from runtime.models import ActionRow, ExecutionCheckpointRow, PlanRow
+from runtime.models import (
+    ActionRow,
+    ExecutionCheckpointRow,
+    PermissionEventRow,
+    PermissionStateRow,
+    PlanRow,
+)
+from runtime.permission_models import PermissionState
 from runtime.read_receipt import Digest
 from runtime.repositories import LedgerRepository
 from runtime.service import PostgresRuntime
@@ -60,7 +68,9 @@ RECOVERABLE_STAGES: frozenset[ExecutionStage] = frozenset(
 ALLOWED_TRANSITIONS: dict[ExecutionStage, frozenset[ExecutionStage]] = {
     "PREPARED": frozenset({"HUMAN_APPROVED", "BLOCKED", "FAILED", "MANUAL_ESCALATION"}),
     "HUMAN_APPROVED": frozenset({"GRANTED", "BLOCKED", "FAILED", "MANUAL_ESCALATION"}),
-    "GRANTED": frozenset({"PERMIT_VALIDATED", "BLOCKED", "FAILED", "MANUAL_ESCALATION"}),
+    "GRANTED": frozenset(
+        {"PERMIT_VALIDATED", "BLOCKED", "FAILED", "MANUAL_ESCALATION"}
+    ),
     "PERMIT_VALIDATED": frozenset(
         {"DISPATCH_READY", "BLOCKED", "FAILED", "MANUAL_ESCALATION"}
     ),
@@ -282,7 +292,9 @@ def _normalize_evidence_refs(refs: Sequence[UUID]) -> list[str]:
     seen: set[UUID] = set()
     for ref in refs:
         if not isinstance(ref, UUID):
-            raise TypeError("Checkpoint evidence_refs must contain UUID references only")
+            raise TypeError(
+                "Checkpoint evidence_refs must contain UUID references only"
+            )
         if ref not in seen:
             seen.add(ref)
             unique.append(str(ref))
@@ -390,7 +402,11 @@ class CheckpointStore:
             self._runtime._task(session, task_id, lock=True)
             action = self._runtime._action(session, action_node_id, task_id, lock=True)
             plan = session.get(PlanRow, plan_version_id)
-            if plan is None or plan.task_id != task_id or action.plan_version_id != plan_version_id:
+            if (
+                plan is None
+                or plan.task_id != task_id
+                or action.plan_version_id != plan_version_id
+            ):
                 raise CheckpointConflict("CHECKPOINT_PLAN_ACTION_MISMATCH")
             if normalized_refs:
                 self._runtime._refs(
@@ -529,7 +545,9 @@ class CheckpointStore:
     ) -> list[ExecutionCheckpoint]:
         if limit <= 0 or limit > 200:
             raise ValueError("limit must be between 1 and 200")
-        target_stages = tuple(stages) if stages is not None else tuple(RECOVERABLE_STAGES)
+        target_stages = (
+            tuple(stages) if stages is not None else tuple(RECOVERABLE_STAGES)
+        )
 
         def work(session: Session) -> list[ExecutionCheckpoint]:
             self._runtime._task(session, task_id, lock=False)
@@ -698,7 +716,9 @@ class CheckpointStore:
         if not execution_position or not execution_position.strip():
             raise ValueError("execution_position must be non-empty")
         normalized_refs = (
-            _normalize_evidence_refs(evidence_refs) if evidence_refs is not None else None
+            _normalize_evidence_refs(evidence_refs)
+            if evidence_refs is not None
+            else None
         )
         row = self._lock_row(session, task_id, checkpoint_id)
         now = self._runtime.clock.utc_now()
@@ -733,7 +753,42 @@ class CheckpointStore:
 
         current_stage: ExecutionStage = row.stage  # type: ignore[assignment]
         allowed = ALLOWED_TRANSITIONS[current_stage]
-        if to_stage not in allowed:
+        policy_step = False
+        if (
+            current_stage == "PREPARED"
+            and to_stage == "GRANTED"
+            and grant_id is not None
+        ):
+            state_row = session.get(PermissionStateRow, task_id)
+            state = (
+                PermissionState.model_validate_json(json.dumps(state_row.state))
+                if state_row
+                else None
+            )
+            grant = state.grants.get(grant_id) if state else None
+            audit = (
+                session.get(PermissionEventRow, grant.decision_ref) if grant else None
+            )
+            policy_step = bool(
+                grant
+                and grant.status == "ACTIVE"
+                and grant.authorization_basis == "AUTONOMOUS_POLICY"
+                and grant.repair_proposal is not None
+                and grant.repair_proposal.proposal_id == row.proposal_id
+                and grant.repair_proposal.version == row.proposal_version
+                and grant.capture_artifact_id == row.capture_artifact_id
+                and grant.capture_digest == row.capture_digest
+                and grant.fingerprint == row.operation_fingerprint
+                and audit
+                and audit.task_id == task_id
+                and audit.kind == "RUNTIME_AUTHORITY_DECIDED"
+                and audit.data.get("authorization_basis") == "AUTONOMOUS_POLICY"
+                and audit.data.get("outcome") == "APPROVED"
+                and audit.data.get("fingerprint") == row.operation_fingerprint
+                and audit.data.get("capture_digest") == row.capture_digest
+                and audit.data.get("grant_id") == str(grant_id)
+            )
+        if to_stage not in allowed and not policy_step:
             raise CheckpointTransitionError(
                 "CHECKPOINT_INVALID_TRANSITION",
                 f"Cannot transition checkpoint from {current_stage} to {to_stage}",
@@ -753,9 +808,7 @@ class CheckpointStore:
                 continue
             existing_val = getattr(row, field_name)
             if existing_val is not None and existing_val != incoming:
-                raise CheckpointConflict(
-                    f"CHECKPOINT_{field_name.upper()}_IMMUTABLE"
-                )
+                raise CheckpointConflict(f"CHECKPOINT_{field_name.upper()}_IMMUTABLE")
             setattr(row, field_name, incoming)
 
         if attempt_id is not None:

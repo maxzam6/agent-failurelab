@@ -73,6 +73,7 @@ from runtime.checkpoints import CheckpointStore
 from runtime.permission_models import (
     AutonomyPolicy,
     ConfirmationIdentityBinding,
+    ProposalBinding,
     Result,
     Snapshot,
 )
@@ -198,7 +199,9 @@ def bearer_operator_authenticator(
 ) -> OperatorAuthentication:
     """Constant-time Bearer authenticator for configured HUMAN_OPERATOR principals."""
     if not tokens_by_operator:
-        raise ValueError("At least one configured human operator credential is required")
+        raise ValueError(
+            "At least one configured human operator credential is required"
+        )
     entries: list[tuple[Principal, bytes]] = []
     for principal, token in tokens_by_operator.items():
         if not principal.can_approve:
@@ -571,6 +574,15 @@ class RepairHost:
             preparation=published.proposal.preparation,
             published=published,
             confirmation_binding=confirmation_binding,
+        )
+
+    async def authorize_autonomous(
+        self, task_id: UUID, proposal_id: UUID, proposal_version: str
+    ) -> Result:
+        return await self.authorization.authorize_autonomous(
+            task_id,
+            ProposalBinding(proposal_id=proposal_id, version=proposal_version),
+            principal=self.permission._system,
         )
 
     async def issue_permit(self, task_id: UUID, grant_id: UUID) -> Result:

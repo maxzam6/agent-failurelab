@@ -22,13 +22,18 @@ from gateway.execution_lifecycle import DispatchIntent, ExternalExecutionOutcome
 from gateway.execution_receipts import ExternalAuthorityResult
 from gateway.independent_verifier import ObservationResponse
 from runtime.authority import OperationProposal, Principal
-from runtime.models import PermissionStateRow
+from runtime.models import ExecutionCheckpointRow, PermissionStateRow
 from runtime.permission_models import PermissionState
 from runtime.preflight_capture import PreflightCapture
 from runtime.service import PostgresRuntime
 from sandbox.authority import ROLLBACK
+from sandbox.diagnostic_canary import (
+    CANARY_STATE,
+    RESTORE_CANARY_COLLECTION,
+    read_canary,
+)
 from sandbox.events import DEPLOYMENT
-from sandbox.execution_evidence import CommittedReceipt, NoEffectReceipt
+from sandbox.execution_evidence import CanaryReceipt, CommittedReceipt, NoEffectReceipt
 from sandbox.models import (
     change_events,
     deployments,
@@ -42,7 +47,7 @@ from sandbox.operation_storage import (
     _operation,
     _reserve_operation,
 )
-from sandbox.operations import OperationRequest
+from sandbox.operations import CanaryOperationRequest, OperationRequest
 from sandbox.scenario import CONSUMER
 from sandbox.simulation import tick
 from sandbox.verification_observer import observe as observe_sandbox
@@ -83,15 +88,18 @@ class SandboxExecutionAdapter:
 
     def _build_operation_request(
         self, session: Session, intent: DispatchIntent
-    ) -> OperationRequest:
+    ) -> OperationRequest | CanaryOperationRequest:
         target = intent.operation.target
         fixture_env = session.scalar(select(sandbox_fixture.c.environment_id))
-        if (
-            fixture_env != target.environment_id
-            or target.resource_type != DEPLOYMENT[0]
-            or target.resource_id != CONSUMER
-            or intent.operation.operation != ROLLBACK
-        ):
+        target_key = (target.resource_type, target.resource_id)
+        rollback = (
+            target_key == DEPLOYMENT[:2] and intent.operation.operation == ROLLBACK
+        )
+        canary = (
+            target_key == CANARY_STATE[:2]
+            and intent.operation.operation == RESTORE_CANARY_COLLECTION
+        )
+        if fixture_env != target.environment_id or not (rollback or canary):
             raise ValueError("SANDBOX_OPERATION_OUT_OF_SCOPE")
 
         state_row = session.get(PermissionStateRow, intent.task_id)
@@ -101,6 +109,25 @@ class SandboxExecutionAdapter:
         permit = perm_state.execution_permits.get(intent.permit_id)
         if permit is None or permit.execution_id != intent.execution_id:
             raise ValueError("PERMIT_NOT_FOUND")
+        if canary and (
+            permit.status != "CONSUMED"
+            or permit.approval_id is not None
+            or permit.policy_decision_id is None
+            or permit.operation != intent.operation
+        ):
+            raise ValueError("CONSUMED_AUTONOMOUS_PERMIT_REQUIRED")
+        if canary:
+            checkpoint = session.get(ExecutionCheckpointRow, intent.checkpoint_id)
+            if (
+                checkpoint is None
+                or checkpoint.stage != "EXECUTING"
+                or checkpoint.task_id != intent.task_id
+                or checkpoint.permit_id != permit.permit_id
+                or checkpoint.execution_id != intent.execution_id
+                or checkpoint.attempt_id != intent.attempt_id
+                or checkpoint.operation_fingerprint != intent.operation_fingerprint
+            ):
+                raise ValueError("ACTIVE_AUTONOMOUS_DISPATCH_REQUIRED")
 
         now = _clock(session)
         # Prefer the Permit's exact deadline when aligned with the DB clock; fail closed if expired.
@@ -108,7 +135,8 @@ class SandboxExecutionAdapter:
         if deadline > now + timedelta(minutes=15):
             raise ValueError("DEADLINE_OUT_OF_BOUNDS")
 
-        request = OperationRequest.model_validate(
+        model = CanaryOperationRequest if canary else OperationRequest
+        request = model.model_validate(
             {
                 **intent.operation.parameters,
                 "environment_id": target.environment_id,
@@ -121,10 +149,12 @@ class SandboxExecutionAdapter:
                 "deadline": deadline,
             }
         )
-        if (
-            request.expected_current_version != "v2"
-            or request.target_version != "v1"
-            or request.payload_hash != request.business().fingerprint()
+        if request.payload_hash != request.business().fingerprint() or (
+            isinstance(request, OperationRequest)
+            and (
+                request.expected_current_version != "v2"
+                or request.target_version != "v1"
+            )
         ):
             raise ValueError("SANDBOX_OPERATION_BINDING_MISMATCH")
         return request
@@ -149,7 +179,10 @@ class SandboxExecutionAdapter:
                             external_operation_id=str(intent.execution_id),
                             authority_status="STATE_MISMATCH",
                             observed_state={},
-                            raw_response={"error": exc.reason, "status_code": exc.status_code},
+                            raw_response={
+                                "error": exc.reason,
+                                "status_code": exc.status_code,
+                            },
                             recorded_at=now,
                             simulated=False,
                         ),
@@ -163,7 +196,10 @@ class SandboxExecutionAdapter:
                         external_operation_id=str(intent.execution_id),
                         authority_status="FAILED",
                         observed_state={},
-                        raw_response={"error": exc.reason, "status_code": exc.status_code},
+                        raw_response={
+                            "error": exc.reason,
+                            "status_code": exc.status_code,
+                        },
                         recorded_at=now,
                         simulated=False,
                     ),
@@ -172,7 +208,11 @@ class SandboxExecutionAdapter:
 
             if reserved:
                 committed = _finish_reserved(session, request)
-                if committed and self._post_commit_ticks > 0:
+                if (
+                    committed
+                    and isinstance(request, OperationRequest)
+                    and self._post_commit_ticks > 0
+                ):
                     for _ in range(self._post_commit_ticks):
                         tick(session)
 
@@ -196,7 +236,12 @@ class SandboxExecutionAdapter:
 
             receipt_data = dict(row["receipt"])
             if row["state"] == "COMMITTED":
-                parsed = CommittedReceipt.model_validate(receipt_data)
+                receipt_type = (
+                    CanaryReceipt
+                    if isinstance(request, CanaryOperationRequest)
+                    else CommittedReceipt
+                )
+                parsed = receipt_type.model_validate(receipt_data)
                 return ExternalExecutionOutcome(
                     outcome_status="SUCCEEDED",
                     external_authority=ExternalAuthorityResult.build(
@@ -208,7 +253,11 @@ class SandboxExecutionAdapter:
                         recorded_at=parsed.committed_at,
                         simulated=False,
                     ),
-                    reason="SANDBOX_ROLLBACK_COMMITTED",
+                    reason=(
+                        "SANDBOX_CANARY_RESTORED"
+                        if isinstance(request, CanaryOperationRequest)
+                        else "SANDBOX_ROLLBACK_COMMITTED"
+                    ),
                 )
             if row["state"] == "CLOSED_NO_EFFECT":
                 closed = NoEffectReceipt.model_validate(receipt_data)
@@ -270,6 +319,21 @@ class SandboxExecutionAdapter:
                 )
 
             row = _operation(session, execution_id)
+            if (row is None and read_canary(session) is not None) or (
+                row is not None
+                and row["request"].get("action") == RESTORE_CANARY_COLLECTION
+            ):
+                return ExternalAuthorityResult.build(
+                    system_name=self.system_name,
+                    external_operation_id=str(execution_id),
+                    authority_status="UNKNOWN",
+                    observed_state={},
+                    raw_response={
+                        "reason": "AUTONOMOUS_OPERATION_REQUIRES_MANUAL_RECONCILIATION"
+                    },
+                    recorded_at=now,
+                    simulated=False,
+                )
             if row is None:
                 service = (
                     session.execute(

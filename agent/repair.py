@@ -33,7 +33,7 @@ from runtime.repair_confirmation import (
 from runtime.result_store import Artifact, RepairSource
 from runtime.result_store import ReferenceError as RuntimeReferenceError
 from runtime.service import PostgresRuntime
-from sandbox.authority import ROLLBACK
+from sandbox.authority import ROLLBACK, is_canary_autonomous_decision
 from sandbox.broker_provenance import (
     BROKER_ANALYSES,
     BROKER_RECORD_TOOL,
@@ -219,7 +219,7 @@ async def _evaluate_repair(
         contract.contract_id,
         contract.version,
         contract.operation,
-    ) != ROLLBACK_PREPARE_CONTRACT:
+    ) != ROLLBACK_PREPARE_CONTRACT and not is_canary_autonomous_decision(decision):
         result.blockers.append(PrepareBlocker(code="PREPARE_POLICY_UNAVAILABLE"))
         result.next_required_action = "REVIEW_CANDIDATE"
         return result, None, None
@@ -658,6 +658,10 @@ def _prepare_from_report(
             continue
         result.blockers.append(PrepareBlocker(code=code, artifact_refs=[ref]))
 
+    if is_canary_autonomous_decision(result.authority):
+        _check_canary_preconditions(result, handoff, items, by_id)
+        return None
+
     available = [artifact for artifact in source.artifacts if trusted(artifact)]
     analyses = _check_rollback_preconditions(
         result,
@@ -695,6 +699,69 @@ def _prepare_from_report(
             )
     return ClaimMaterial(
         handoff.claims, analyses, set(result.verified_evidence_refs), action_findings
+    )
+
+
+def _check_canary_preconditions(result, handoff, items, by_id) -> None:
+    request = result.request
+    decision = result.authority
+    contract = decision.effect_contract
+    if (
+        handoff.readiness != "READY"
+        or handoff.claims
+        or result.blockers
+        or contract is None
+        or len(result.verified_evidence_refs) != 1
+        or any(
+            items[ref].status.partition(":")[0].strip().upper() != "RESOLVED"
+            for ref in result.finding_refs
+        )
+    ):
+        result.blockers.append(PrepareBlocker(code="CANARY_HANDOFF_INCOMPLETE"))
+        return
+    ref = result.verified_evidence_refs[0]
+    artifact = by_id[ref]
+    try:
+        if artifact.producer_kind != "RUNTIME" or artifact.source != "capture":
+            raise ValueError("Expected Runtime Capture")
+        if not isinstance(artifact.content, dict):
+            raise TypeError("Expected structured Capture")
+        capture = PreflightCapture.model_validate(
+            artifact.content.get("preflight_capture")
+        )
+        generation = request.candidate.parameters["expected_generation"]
+        if (
+            capture.task_id != request.task_id
+            or capture.environment_id != contract.target.environment_id
+            or capture.operation_fingerprint != decision.payload_hash
+            or capture.target != contract.target
+            or (capture.contract_id, capture.contract_version)
+            != (contract.contract_id, contract.version)
+            or not capture.deployment_eligible
+            or capture.unresolved_operations
+            or len(capture.resource_states) != 1
+            or capture.resource_states[0].resource != capture.target
+            or capture.resource_states[0].state
+            != {"collection_enabled": False, "generation": generation}
+            or len(capture.resource_generations) != 1
+            or capture.target_generation != generation
+            or len(capture.observation_coverage) != 1
+            or capture.observation_coverage[0].resource != capture.target
+            or capture.observation_coverage[0].coverage_status
+            != "COMPLETE_WITHIN_CONTRACT"
+        ):
+            raise ValueError("Capture does not bind the disabled canary")
+    except (ValueError, TypeError, StopIteration):
+        result.blockers.append(
+            PrepareBlocker(
+                code="CANARY_PREFLIGHT_CAPTURE_REQUIRED", artifact_refs=[ref]
+            )
+        )
+        return
+    result.preconditions.append(
+        RepairPrecondition(
+            check="CANARY_PREFLIGHT_CAPTURE_REQUIRED", state="MET", evidence_refs=[ref]
+        )
     )
 
 

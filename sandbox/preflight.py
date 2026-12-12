@@ -1,4 +1,4 @@
-"""Capture the registered rollback scope in one PostgreSQL MVCC snapshot."""
+"""Capture the registered operation scope in one PostgreSQL MVCC snapshot."""
 
 import hashlib
 import json
@@ -20,6 +20,12 @@ from runtime.preflight_capture import (
     ResourceState,
 )
 from sandbox.authority import ROLLBACK
+from sandbox.diagnostic_canary import (
+    CANARY_STATE,
+    PAUSE_CANARY_COLLECTION,
+    RESTORE_CANARY_COLLECTION,
+    read_canary,
+)
 from sandbox.events import (
     BROKER_PARTITION,
     DEPLOYMENT,
@@ -37,7 +43,7 @@ from sandbox.models import (
     sandbox_fixture,
     services,
 )
-from sandbox.operations import BusinessRequest
+from sandbox.operations import BusinessRequest, CanaryBusinessRequest
 from sandbox.scenario import CONSUMER, GROUP, TOPIC
 from sandbox.simulation import progress
 
@@ -62,6 +68,12 @@ def capture_preflight(
     """Read the exact operation scope. Both Clock samples commit outside the observation transaction."""
     contract, target = decision.effect_contract, decision.target
     params, fingerprint = decision.normalized_parameters, decision.payload_hash
+    target_key = (target.resource_type, target.resource_id) if target else None
+    is_rollback = decision.operation == ROLLBACK and target_key == DEPLOYMENT[:2]
+    is_canary = (
+        decision.operation in (RESTORE_CANARY_COLLECTION, PAUSE_CANARY_COLLECTION)
+        and target_key == CANARY_STATE[:2]
+    )
     if (
         not same_database(sessions, clock.sessions)
         or not contract
@@ -70,13 +82,12 @@ def capture_preflight(
         or not fingerprint
         or decision.access != "WRITE"
         or decision.disposition == "DENIED"
-        or decision.operation != ROLLBACK
-        or contract.operation != ROLLBACK
+        or not (is_rollback or is_canary)
+        or contract.operation != decision.operation
         or contract.target != target
-        or (target.resource_type, target.resource_id) != DEPLOYMENT[:2]
     ):
         raise CaptureUnavailable(
-            "A trusted rollback decision and matching database are required"
+            "A trusted operation decision and matching database are required"
         )
 
     resources = {effect.resource for effect in contract.effects} | {target}
@@ -116,6 +127,11 @@ def capture_preflight(
             resource = needed[key]
             if key == DEPLOYMENT[:2]:
                 state, generation, eligible = _deployments(session, params)
+            elif key == CANARY_STATE[:2]:
+                state, generation = _resource_state(session, key)
+                eligible = generation == params["expected_generation"] and state[
+                    "collection_enabled"
+                ] is (decision.operation == PAUSE_CANARY_COLLECTION)
             else:
                 state, generation = _resource_state(session, key)
             observed_fields = set(state)
@@ -209,6 +225,14 @@ def _deployments(session, params):
 
 
 def _resource_state(session, key):
+    if key == CANARY_STATE[:2]:
+        current = read_canary(session)
+        if current is None:
+            raise CaptureUnavailable("Canary is not provisioned")
+        return {
+            "collection_enabled": current.collection_enabled,
+            "generation": current.generation,
+        }, current.generation
     if key in {PROCESS[:2], PROJECT[:2]}:
         row = session.execute(
             select(
@@ -297,13 +321,22 @@ def read_operations(session, target, observed_at):
         .where(
             operations.c.request["environment_id"].astext == target.environment_id,
             operations.c.request["resource_id"].astext == target.resource_id,
-            operations.c.request["action"].astext == ROLLBACK,
+            operations.c.request["action"].astext.in_(
+                (RESTORE_CANARY_COLLECTION, PAUSE_CANARY_COLLECTION)
+                if (target.resource_type, target.resource_id) == CANARY_STATE[:2]
+                else (ROLLBACK,)
+            ),
         )
         .order_by(operations.c.operation_id)
     ).all()
     for row in rows:
         try:
-            request = BusinessRequest.model_validate(row.request)
+            model = (
+                CanaryBusinessRequest
+                if (target.resource_type, target.resource_id) == CANARY_STATE[:2]
+                else BusinessRequest
+            )
+            request = model.model_validate(row.request)
         except ValidationError:
             raise CaptureUnavailable("Invalid recorded Operation request") from None
         if request.fingerprint() != row.payload_hash:

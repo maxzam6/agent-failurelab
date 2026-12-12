@@ -39,6 +39,7 @@ from runtime.permission_models import PermissionState
 from runtime.preflight_capture import PreflightCapture, ResourceState
 from runtime.read_receipt import Digest, source_digest
 from runtime.service import PostgresRuntime
+from sandbox.diagnostic_canary import CANARY_STATE
 from sandbox.execution_evidence import CommittedReceipt
 from sandbox.verification_contract import (
     CONTRACT_VERSION,
@@ -47,6 +48,7 @@ from sandbox.verification_contract import (
     Verdict,
     downstream_and_scope,
     postconditions,
+    verify_canary_operation,
 )
 from sandbox.verification_observer import Observation
 
@@ -230,7 +232,9 @@ def build_simulated_observation(
             elif row.resource.resource_type == "PROJECTION":
                 updated["health"] = "HEALTHY"
                 if isinstance(updated.get("projection_offset"), int):
-                    updated["projection_offset"] = int(updated["projection_offset"]) + 10
+                    updated["projection_offset"] = (
+                        int(updated["projection_offset"]) + 10
+                    )
         if key in override_map:
             updated.update(override_map[key])  # type: ignore[arg-type]
         states.append(ResourceState(resource=row.resource, state=updated))
@@ -419,7 +423,8 @@ class IndependentExecutionVerifier:
             or receipt.task_id != checkpoint.task_id
             or receipt.plan_version_id != checkpoint.plan_version_id
             or receipt.action_node_id != checkpoint.action_node_id
-            or receipt.investigation_execution_id != checkpoint.investigation_execution_id
+            or receipt.investigation_execution_id
+            != checkpoint.investigation_execution_id
             or receipt.checkpoint_id != checkpoint.checkpoint_id
             or receipt.execution_receipt_id != exec_receipt.receipt_id
             or receipt.execution_id != checkpoint.execution_id
@@ -430,8 +435,7 @@ class IndependentExecutionVerifier:
             or receipt.capture_artifact_id != checkpoint.capture_artifact_id
             or receipt.capture_digest != checkpoint.capture_digest
             or (
-                receipt.verdict != "INCONCLUSIVE"
-                and receipt.observation_digest is None
+                receipt.verdict != "INCONCLUSIVE" and receipt.observation_digest is None
             )
         ):
             raise VerificationError("VERIFICATION_RECEIPT_BINDING_MISMATCH")
@@ -450,7 +454,8 @@ class IndependentExecutionVerifier:
                 PermissionEventRow.task_id == task_id,
                 PermissionEventRow.kind == VERIFICATION_RECEIPT_EVENT,
                 or_(
-                    PermissionEventRow.data["checkpoint_id"].astext == str(checkpoint_id),
+                    PermissionEventRow.data["checkpoint_id"].astext
+                    == str(checkpoint_id),
                     PermissionEventRow.data["execution_receipt_id"].astext
                     == str(execution_receipt_id),
                 ),
@@ -525,6 +530,18 @@ class IndependentExecutionVerifier:
         exec_receipt: ExecutionReceipt,
     ) -> tuple[Check, ...]:
         """Verify authoritative Sandbox business receipt and bounded downstream chain."""
+        if (contract.target.resource_type, contract.target.resource_id) == CANARY_STATE[
+            :2
+        ]:
+            return (
+                verify_canary_operation(
+                    contract,
+                    capture,
+                    observation,
+                    exec_receipt.execution_id,
+                    exec_receipt.attempt_id,
+                ),
+            )
         matching_ops = [
             op
             for op in observation.operations
@@ -535,7 +552,10 @@ class IndependentExecutionVerifier:
                 Check(
                     name="BUSINESS_EXECUTION_RECEIPT",
                     status="FAIL",
-                    expected={"count": 1, "operation_id": str(exec_receipt.execution_id)},
+                    expected={
+                        "count": 1,
+                        "operation_id": str(exec_receipt.execution_id),
+                    },
                     actual={
                         "total_operations": len(observation.operations),
                         "matching_operations": len(matching_ops),
@@ -683,7 +703,9 @@ class IndependentExecutionVerifier:
                     task_id, checkpoint.verification_id
                 )
                 if checkpoint.receipt_id is not None:
-                    exec_receipt = await self._receipts.get(task_id, checkpoint.receipt_id)
+                    exec_receipt = await self._receipts.get(
+                        task_id, checkpoint.receipt_id
+                    )
                     self._validate_receipt_binding(
                         existing_receipt,
                         checkpoint=checkpoint,
@@ -698,7 +720,10 @@ class IndependentExecutionVerifier:
                     infrastructure_status=existing_receipt.infrastructure_status,
                 )
 
-            if checkpoint.stage != "VERIFICATION_PENDING" or checkpoint.receipt_id is None:
+            if (
+                checkpoint.stage != "VERIFICATION_PENDING"
+                or checkpoint.receipt_id is None
+            ):
                 raise VerificationError(
                     "CHECKPOINT_NOT_VERIFICATION_PENDING",
                     f"Cannot verify checkpoint in stage {checkpoint.stage}",

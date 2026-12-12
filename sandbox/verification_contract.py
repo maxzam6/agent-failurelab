@@ -3,13 +3,14 @@
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, JsonValue
+from pydantic import BaseModel, ConfigDict, JsonValue, ValidationError
 
 from runtime.authority import EffectContract
 from runtime.preflight_capture import PreflightCapture
 from runtime.read_receipt import source_digest
+from sandbox.diagnostic_canary import CANARY_STATE, RESTORE_CANARY_COLLECTION
 from sandbox.events import DEPLOYMENT
-from sandbox.execution_evidence import CommittedReceipt
+from sandbox.execution_evidence import CanaryReceipt, CommittedReceipt
 from sandbox.verification_observer import Observation, resource_key
 
 CONTRACT_VERSION = "sandbox-consumer-recovery-1"
@@ -71,6 +72,8 @@ def postconditions(
                     actual=actual,
                 )
             )
+    if (contract.target.resource_type, contract.target.resource_id) != DEPLOYMENT[:2]:
+        return tuple(checks)
     active = observation.active_deployments
     checks.append(
         Check(
@@ -180,3 +183,75 @@ def downstream_and_scope(
             actual=mismatch or missing_progress,
         ),
     )
+
+
+def verify_canary_operation(
+    contract: EffectContract,
+    capture: PreflightCapture,
+    observation: Observation,
+    execution_id: UUID,
+    execution_attempt_id: UUID,
+) -> Check:
+    """Require the recorded switch, receipt and live state to agree."""
+    if len(observation.operations) != 1 or len(observation.events) != 1:
+        return Check(
+            name="CANARY_EXECUTION_RECEIPT", status="FAIL", actual="NON_UNIQUE_CHANGE"
+        )
+    operation = observation.operations[0]
+    event = observation.events[0]
+    if (
+        operation.operation_id != execution_id
+        or operation.idempotency_key != str(execution_id)
+        or operation.payload_hash != capture.operation_fingerprint
+        or operation.state != "COMMITTED"
+        or operation.request
+        != {
+            "environment_id": capture.environment_id,
+            "resource_id": contract.target.resource_id,
+            "action": contract.operation,
+            "expected_generation": capture.target_generation,
+        }
+        or event.operation_id != execution_id
+        or event.attempt_id != execution_attempt_id
+        or (event.resource_type, event.resource_id, event.event_type) != CANARY_STATE
+        or event.source != "sandbox.operations"
+        or set(event.changed_fields) != {"collection_enabled", "generation"}
+        or operation.receipt is None
+    ):
+        return Check(
+            name="CANARY_EXECUTION_RECEIPT", status="FAIL", actual="UNBOUND_CHANGE"
+        )
+    enabled = contract.operation == RESTORE_CANARY_COLLECTION
+    before: dict[str, JsonValue] = {
+        "collection_enabled": not enabled,
+        "generation": capture.target_generation,
+    }
+    after: dict[str, JsonValue] = {
+        "collection_enabled": enabled,
+        "generation": capture.target_generation + 1,
+    }
+    try:
+        receipt = CanaryReceipt.model_validate(operation.receipt)
+    except ValidationError:
+        return Check(
+            name="CANARY_EXECUTION_RECEIPT", status="FAIL", actual="INVALID_RECEIPT"
+        )
+    passes = (
+        observation.canary_operation_sampled is enabled
+        and receipt.attempt_id == execution_attempt_id
+        and operation.accepted_at <= receipt.committed_at <= operation.deadline
+        and event.occurred_at >= receipt.committed_at
+        and same(receipt.before.model_dump(), before)
+        and same(receipt.after.model_dump(), after)
+        and same(event.before_state, before)
+        and same(event.after_state, after)
+        and any(
+            row.resource == contract.target and same(row.state, before)
+            for row in capture.resource_states
+        )
+        and any(
+            row.resource == contract.target and same(row.state, after)
+            for row in observation.states
+        )
+    )
+    return Check(name="CANARY_EXECUTION_RECEIPT", status="PASS" if passes else "FAIL")

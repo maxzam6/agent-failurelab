@@ -2,7 +2,7 @@
 
 from uuid import UUID
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, JsonValue
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, JsonValue
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
@@ -10,6 +10,7 @@ from runtime.authority import ResourceIdentity
 from runtime.preflight_capture import PreflightCapture, ResourceState
 from runtime.preflight_review import Event
 from runtime.read_receipt import source_digest
+from sandbox.diagnostic_canary import CANARY_STATE, samples
 from sandbox.events import DEPLOYMENT
 from sandbox.models import (
     change_event_counter,
@@ -45,6 +46,9 @@ class Observation(BaseModel):
     operations: tuple[OperationObservation, ...]
     events: tuple[Event, ...]
     problem: str | None = None
+    canary_operation_sampled: bool | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     def digest(self) -> str:
         return source_digest(self.model_dump(mode="json"))
@@ -64,14 +68,13 @@ def observe(
         for row in capture.resource_states
     }
     coverage = _coverage(session, needed)
-    state, generation, _ = _deployments(session, params)
     states = []
     for key, resource in sorted(needed.items()):
-        value = (
-            {**state, "generation": generation}
-            if key == DEPLOYMENT[:2]
-            else _resource_state(session, key)[0]
-        )
+        if key == DEPLOYMENT[:2]:
+            state, generation, _ = _deployments(session, params)
+            value = {**state, "generation": generation}
+        else:
+            value, _ = _resource_state(session, key)
         states.append(ResourceState(resource=resource, state=value))
     active = session.scalars(
         select(deployments.c.deployment_id)
@@ -108,8 +111,17 @@ def observe(
         problem = "SANDBOX_COVERAGE_UNVERIFIED"
     elif len(rows) > 128:
         problem = "OPERATION_WINDOW_EXHAUSTED"
+    canary_operation_sampled = None
+    if (capture.target.resource_type, capture.target.resource_id) == CANARY_STATE[:2]:
+        canary_operation_sampled = (
+            session.scalar(
+                select(samples.c.sample_id).where(samples.c.sample_id == execution_id)
+            )
+            == execution_id
+        )
     return Observation(
         environment_id=environment,
+        canary_operation_sampled=canary_operation_sampled,
         event_cursor=high,
         coverage_digest=coverage_digest,
         states=tuple(states),

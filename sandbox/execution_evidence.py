@@ -33,11 +33,30 @@ class CommittedReceipt(BaseModel):
     after: DeploymentState
 
 
+class CanaryState(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    collection_enabled: bool
+    generation: int
+
+
+class CanaryReceipt(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    attempt_id: UUID
+    committed_at: AwareDatetime
+    effect: Literal["CANARY_COLLECTION_CHANGED"]
+    before: CanaryState
+    after: CanaryState
+
+
 class NoEffectReceipt(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     closed_at: AwareDatetime
-    reason: Literal["DEADLINE_EXPIRED", "STALE_OR_INELIGIBLE_DEPLOYMENT"]
+    reason: Literal[
+        "DEADLINE_EXPIRED",
+        "STALE_OR_INELIGIBLE_DEPLOYMENT",
+        "STALE_OR_INELIGIBLE_CANARY",
+    ]
 
 
 class ExecutionEvidence(BaseModel):

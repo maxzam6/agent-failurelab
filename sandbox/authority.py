@@ -6,6 +6,7 @@ from typing import cast
 from pydantic import JsonValue
 
 from runtime.authority import (
+    AuthorityDecision,
     Capability,
     Criticality,
     Effect,
@@ -18,6 +19,11 @@ from runtime.authority import (
     ValidatedParameters,
     WriteRule,
 )
+from sandbox.diagnostic_canary import (
+    CANARY_STATE,
+    PAUSE_CANARY_COLLECTION,
+    RESTORE_CANARY_COLLECTION,
+)
 from sandbox.events import (
     BROKER_PARTITION,
     COVERAGE,
@@ -26,11 +32,36 @@ from sandbox.events import (
     PROCESS,
     PROJECT,
 )
-from sandbox.operations import BusinessRequest
+from sandbox.operations import BusinessRequest, CanaryBusinessRequest
 from sandbox.scenario import BROKER, ORDER_API
 
 ROLLBACK = "ROLLBACK_DEPLOYMENT"
 READ_STATE = "READ_STATE"
+CANARY_RESTORE_CONTRACT = (
+    "sandbox.diagnostic-canary-restore",
+    "1",
+    RESTORE_CANARY_COLLECTION,
+)
+
+
+def is_canary_autonomous_decision(decision: AuthorityDecision) -> bool:
+    contract = decision.effect_contract
+    return bool(
+        contract
+        and (contract.contract_id, contract.version, contract.operation)
+        == CANARY_RESTORE_CONTRACT
+        and contract.reversible is True
+        and (contract.target.resource_type, contract.target.resource_id)
+        == CANARY_STATE[:2]
+        and decision.target == contract.target
+        and decision.operation == contract.operation
+        and decision.risk == "R1"
+        and decision.access == "WRITE"
+        and decision.required_authorization == "POLICY"
+        and decision.disposition == "ELIGIBLE"
+        and decision.contract_status == "MATCHED"
+    )
+
 
 _CRITICALITY: dict[str, Criticality] = {
     "DEPLOYMENT": "IMPORTANT",
@@ -128,7 +159,55 @@ def _rollback(environment: str) -> WriteRule:
     return WriteRule(contract, _validate_rollback)
 
 
-def sandbox_resource_registry(environments: Iterable[str]) -> ResourceRegistry:
+def _validate_canary(proposal: OperationProposal) -> ValidatedParameters:
+    if set(proposal.parameters) != {"expected_generation"}:
+        raise ValueError("Expected the canary generation")
+    request = CanaryBusinessRequest.model_validate(
+        {
+            "environment_id": proposal.target.environment_id,
+            "resource_id": proposal.target.resource_id,
+            "action": proposal.operation,
+            **proposal.parameters,
+        }
+    )
+    return ValidatedParameters(
+        {"expected_generation": request.expected_generation}, request.fingerprint()
+    )
+
+
+def _canary_contract(target: ResourceIdentity, *, restore: bool) -> WriteRule:
+    action = RESTORE_CANARY_COLLECTION if restore else PAUSE_CANARY_COLLECTION
+    contract = EffectContract(
+        contract_id="sandbox.diagnostic-canary-restore"
+        if restore
+        else "sandbox.diagnostic-canary-pause",
+        version="1",
+        operation=action,
+        target=target,
+        reversible=True,
+        effects=(
+            Effect(
+                kind="DIRECT_CHANGE",
+                resource=target,
+                fields=(
+                    EffectField(
+                        name="collection_enabled",
+                        constraint="EQUALS",
+                        terminal_value=restore,
+                    ),
+                    EffectField(
+                        name="generation", constraint="EXPECTED_GENERATION_PLUS_ONE"
+                    ),
+                ),
+            ),
+        ),
+    )
+    return WriteRule(contract, _validate_canary)
+
+
+def sandbox_resource_registry(
+    environments: Iterable[str], *, autonomous_canary: bool = False
+) -> ResourceRegistry:
     resources = []
     rules = []
     readable = {DEPLOYMENT, PROCESS, OFFSET, PROJECT, BROKER_PARTITION}
@@ -162,4 +241,24 @@ def sandbox_resource_registry(environments: Iterable[str]) -> ResourceRegistry:
                 )
             )
         rules.append(_rollback(environment))
+        if autonomous_canary:
+            target = _resource(environment, *CANARY_STATE[:2])
+            resources.append(
+                Resource(
+                    identity=target,
+                    criticality="LOW",
+                    supported_operations=(
+                        Capability(operation=READ_STATE, access="READ"),
+                        Capability(operation=RESTORE_CANARY_COLLECTION, access="WRITE"),
+                        Capability(operation=PAUSE_CANARY_COLLECTION, access="WRITE"),
+                    ),
+                    observation_coverage="COMPLETE_WITHIN_CONTRACT",
+                )
+            )
+            rules.extend(
+                (
+                    _canary_contract(target, restore=True),
+                    _canary_contract(target, restore=False),
+                )
+            )
     return ResourceRegistry(resources, rules)

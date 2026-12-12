@@ -31,6 +31,21 @@ class BusinessRequest(BaseModel):
         ).hexdigest()
 
 
+class CanaryBusinessRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    environment_id: Identifier
+    resource_id: Literal["sandbox-diagnostic-canary"]
+    action: Literal["RESTORE_CANARY_COLLECTION", "PAUSE_CANARY_COLLECTION"]
+    expected_generation: Annotated[int, Field(ge=0, lt=2**53)]
+
+    def fingerprint(self) -> str:
+        return sha256(
+            dumps(self.model_dump(), sort_keys=True, separators=(",", ":")).encode(
+                "ascii"
+            )
+        ).hexdigest()
+
+
 class OperationRequest(BusinessRequest):
     operation_id: UUID
     attempt_id: UUID
@@ -41,4 +56,17 @@ class OperationRequest(BusinessRequest):
     def business(self) -> BusinessRequest:
         return BusinessRequest.model_validate(
             self.model_dump(include=set(BusinessRequest.model_fields))
+        )
+
+
+class CanaryOperationRequest(CanaryBusinessRequest):
+    operation_id: UUID
+    attempt_id: UUID
+    idempotency_key: Identifier
+    payload_hash: Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
+    deadline: AwareDatetime
+
+    def business(self) -> CanaryBusinessRequest:
+        return CanaryBusinessRequest.model_validate(
+            self.model_dump(include=set(CanaryBusinessRequest.model_fields))
         )

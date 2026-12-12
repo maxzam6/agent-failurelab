@@ -262,7 +262,7 @@ class DecisionOrchestrator:
         service_id: str,
         initial_skill: str | None = None,
         completion_policy: Literal[
-            "CORRELATION", "EVIDENCE_REPORT"
+            "CORRELATION", "EVIDENCE_REPORT", "CANARY_REPORT"
         ] = "EVIDENCE_REPORT",
         trace: ExecutionTrace | None = None,
         scenario_label: str | None = None,
@@ -1993,6 +1993,34 @@ class DecisionOrchestrator:
                 "Use unique Claim IDs and bind each Claim to a current Ledger Finding.",
                 output={"invalid_claim_ids": bad_claims},
             )
+        if self._completion_policy == "CANARY_REPORT" and handoff.readiness == "READY":
+            captures = {
+                ref
+                for ref, artifact in rows.items()
+                if artifact.execution_id == self.lease.execution_id
+                and artifact.producer_kind == "RUNTIME"
+                and artifact.source == "capture"
+            }
+            linked = set().union(*(findings[ref] for ref in selected))
+            declared_preconditions = {
+                ref for check in handoff.preconditions for ref in check.evidence_refs
+            }
+            if (
+                len(evidence) != 1
+                or not evidence <= captures & report_refs & linked
+                or not declared_preconditions <= evidence
+            ):
+                raise DecisionRejected(
+                    "CANARY_HANDOFF_EVIDENCE_MISMATCH",
+                    "In repair.evidence_refs use exactly the Runtime Capture UUID. Keep the tool "
+                    "observation in the report's evidence_refs. Select a Finding linked to that "
+                    "Capture. Any repair.preconditions.evidence_refs must also use only the Capture.",
+                    output={
+                        "valid_repair_capture_ids": [
+                            str(ref) for ref in sorted(captures)
+                        ]
+                    },
+                )
         if not rollback:
             return frozenset()
         await self._check_bound_baseline_link(decision, ledger, persisted_ledger, rows)
@@ -2097,6 +2125,19 @@ class DecisionOrchestrator:
                     "initial_service_id": self._service_id,
                     "required_distinct_sources": 2,
                 },
+            )
+        if self._completion_policy == "CANARY_REPORT" and not any(
+            row.artifact_type == "OBSERVATION"
+            and row.producer_kind == "TOOL"
+            and row.producer_id in self._tool_stores
+            and row.source == "inspect_diagnostic_canary"
+            and isinstance(row.content, dict)
+            and row.content.get("service_id") == self._service_id
+            for row in evidence
+        ):
+            raise DecisionRejected(
+                "CANARY_OBSERVATION_REQUIRED",
+                "Read inspect_diagnostic_canary and cite its persisted observation in the report.",
             )
         persisted_ledger = ledger = await self.read_ledger()
         try:

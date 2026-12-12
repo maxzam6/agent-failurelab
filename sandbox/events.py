@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import func, select, tuple_, update
 from sqlalchemy.orm import Session
 
+from sandbox.diagnostic_canary import CANARY_STATE, read_canary
 from sandbox.models import change_event_counter, change_events
 from sandbox.observations import ReadSession, require_reader
 from sandbox.scenario import CONSUMER, GROUP, PROJECTION, TOPIC
@@ -143,6 +144,11 @@ def coverage_rows(
     latest = {
         (row.resource_type, row.resource_id): row.last for row in session.execute(query)
     }
+    coverage = COVERAGE
+    if (scope is None or CANARY_STATE[:2] in scope) and read_canary(
+        session
+    ) is not None:
+        coverage += ((CANARY_STATE, "sandbox.operations", "COMPLETE_WITHIN_CONTRACT"),)
     return [
         {
             "resource_type": kind,
@@ -152,7 +158,7 @@ def coverage_rows(
             "coverage_status": status,
             "last_event_sequence": latest.get((kind, key)),
         }
-        for (kind, key, event), source, status in COVERAGE
+        for (kind, key, event), source, status in coverage
         if scope is None or (kind, key) in scope
     ]
 

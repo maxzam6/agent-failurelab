@@ -241,8 +241,14 @@ class SimulatedExecutionAdapter:
 
         if mode == "FAILED":
             record.authority_status = "FAILED"
-            record.observed_state = {"active_deployment": "consumer-v2", "version": "v2"}
-            record.raw_response = {"accepted": False, "error": "SIMULATED_EXECUTION_FAILED"}
+            record.observed_state = {
+                "active_deployment": "consumer-v2",
+                "version": "v2",
+            }
+            record.raw_response = {
+                "accepted": False,
+                "error": "SIMULATED_EXECUTION_FAILED",
+            }
             return ExternalExecutionOutcome(
                 outcome_status="FAILED",
                 external_authority=ExternalAuthorityResult.build(
@@ -568,17 +574,24 @@ class RepairExecutionDispatcher:
                     tx, "CONSUMED_GRANT_UNAVAILABLE", permit=permit
                 )
             if not tx.now < min(grant.expires_at, permit.expires_at):
-                return self._authorization._result(
-                    tx, "PERMIT_EXPIRED", permit=permit
-                )
+                return self._authorization._result(tx, "PERMIT_EXPIRED", permit=permit)
             state = tx.state.proposal_authorizations.get(permit.binding.proposal_id)
+            if grant.authorization_basis == "AUTONOMOUS_POLICY":
+                # Recovery may inspect and converge receipts, but never redispatch
+                # an autonomous write after its outcome becomes uncertain.
+                return self._authorization._result(
+                    tx, "AUTONOMOUS_REDISPATCH_FORBIDDEN", permit=permit
+                )
             if (
                 state is None
                 or state.approver not in self._authorization._operators
                 or not self._authorization._approval_matches(tx, grant, state)
             ):
                 return self._authorization._result(
-                    tx, "HUMAN_APPROVAL_REVOKED_OR_UNVERIFIED", state=state, permit=permit
+                    tx,
+                    "HUMAN_APPROVAL_REVOKED_OR_UNVERIFIED",
+                    state=state,
+                    permit=permit,
                 )
             try:
                 decision, capture_binding = self._authorization._revalidate_grant(
@@ -679,7 +692,12 @@ class RepairExecutionDispatcher:
             )
 
         if permit_check.outcome != "APPROVED":
-            if checkpoint.stage not in {"BLOCKED", "FAILED", "MANUAL_ESCALATION", "VERIFIED"}:
+            if checkpoint.stage not in {
+                "BLOCKED",
+                "FAILED",
+                "MANUAL_ESCALATION",
+                "VERIFIED",
+            }:
                 checkpoint = await self._checkpoints.advance(
                     task_id=task_id,
                     checkpoint_id=checkpoint.checkpoint_id,
@@ -730,6 +748,17 @@ class RepairExecutionDispatcher:
         }
         if checkpoint.stage in order:
             idx = order[checkpoint.stage]
+            if (
+                ctx.permit.policy_decision_id is not None
+                and checkpoint.stage == "PREPARED"
+            ):
+                idx = 1
+                target_stage, position, extra = transitions[1]
+                transitions[1] = (
+                    target_stage,
+                    position,
+                    {**extra, "reason": "AUTONOMOUS_POLICY_VERIFIED"},
+                )
             for target_stage, position, extra in transitions[idx:]:
                 checkpoint = await self._checkpoints.advance(
                     task_id=task_id,
@@ -1151,7 +1180,10 @@ class RepairExecutionDispatcher:
                 ended_stage = "EXECUTION_RECEIPT_RECORDED"
             elif outcome.outcome_status == "PARTIAL":
                 ended_stage = "MANUAL_ESCALATION"
-            elif outcome.outcome_status in {"TIMEOUT", "UNKNOWN_OUTCOME"} or outcome.unknown_outcome:
+            elif (
+                outcome.outcome_status in {"TIMEOUT", "UNKNOWN_OUTCOME"}
+                or outcome.unknown_outcome
+            ):
                 ended_stage = "UNKNOWN_OUTCOME"
             else:
                 ended_stage = "FAILED"
@@ -1211,7 +1243,10 @@ class RepairExecutionDispatcher:
                 next_position = "partial_execution_escalation"
                 next_reason = outcome.reason or "PARTIAL_EXECUTION_REQUIRES_HUMAN"
                 result_status = "MANUAL_ESCALATION"
-            elif outcome.outcome_status in {"TIMEOUT", "UNKNOWN_OUTCOME"} or outcome.unknown_outcome:
+            elif (
+                outcome.outcome_status in {"TIMEOUT", "UNKNOWN_OUTCOME"}
+                or outcome.unknown_outcome
+            ):
                 next_stage = "UNKNOWN_OUTCOME"
                 next_position = "unknown_outcome_awaiting_recovery"
                 next_reason = outcome.reason or "UNKNOWN_EXECUTION_OUTCOME"

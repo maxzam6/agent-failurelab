@@ -1,4 +1,4 @@
-"""Private storage for the isolated rollback executor and historical fault harness."""
+"""Private storage for authorized operations in the isolated Sandbox."""
 
 from datetime import timedelta
 from uuid import UUID
@@ -8,9 +8,16 @@ from sqlalchemy import func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
+from sandbox.diagnostic_canary import (
+    CANARY_STATE,
+    RESTORE_CANARY_COLLECTION,
+    canary,
+    collect_sample,
+    read_canary,
+)
 from sandbox.events import DEPLOYMENT, Change, append_changes
-from sandbox.models import deployments, operations, services
-from sandbox.operations import OperationRequest
+from sandbox.models import deployments, operations, sandbox_fixture, services
+from sandbox.operations import CanaryOperationRequest, OperationRequest
 from sandbox.scenario import CONSUMER
 
 MAX_WINDOW = timedelta(minutes=15)
@@ -36,7 +43,15 @@ def _operation(session: Session, operation_id: UUID, *, lock=False):
     )
 
 
-def _reserve_operation(session: Session, request: OperationRequest):
+def _reserve_operation(
+    session: Session, request: OperationRequest | CanaryOperationRequest
+):
+    if isinstance(request, CanaryOperationRequest) and (
+        request.business().fingerprint() != request.payload_hash
+        or session.scalar(select(sandbox_fixture.c.environment_id))
+        != request.environment_id
+    ):
+        raise OperationRejected(409, "OPERATION_BINDING_CONFLICT")
     match = or_(
         operations.c.operation_id == request.operation_id,
         operations.c.idempotency_key == request.idempotency_key,
@@ -153,8 +168,44 @@ def _change(session: Session, request: OperationRequest):
     }, True
 
 
-def _finish_reserved(session: Session, request: OperationRequest):
-    receipt, committed = _change(session, request)
+def _change_canary(session: Session, request: CanaryOperationRequest):
+    state = read_canary(session, lock=True)
+    enabled = request.action == RESTORE_CANARY_COLLECTION
+    now = _clock(session)
+    if now >= request.deadline:
+        return {"reason": "DEADLINE_EXPIRED", "closed_at": now}, False
+    if (
+        state is None
+        or state.generation != request.expected_generation
+        or state.collection_enabled == enabled
+    ):
+        return {"reason": "STALE_OR_INELIGIBLE_CANARY", "closed_at": now}, False
+    before = {
+        "collection_enabled": state.collection_enabled,
+        "generation": state.generation,
+    }
+    after = {"collection_enabled": enabled, "generation": state.generation + 1}
+    session.execute(update(canary).where(canary.c.singleton == 1).values(**after))
+    if enabled and not collect_sample(session, sample_id=request.operation_id):
+        raise RuntimeError("Canary collection did not resume")
+    return {
+        "attempt_id": request.attempt_id,
+        "committed_at": _clock(session),
+        "effect": "CANARY_COLLECTION_CHANGED",
+        "before": before,
+        "after": after,
+    }, True
+
+
+def _finish_reserved(
+    session: Session, request: OperationRequest | CanaryOperationRequest
+):
+    if isinstance(request, CanaryOperationRequest):
+        resource = CANARY_STATE
+        receipt, committed = _change_canary(session, request)
+    else:
+        resource = DEPLOYMENT
+        receipt, committed = _change(session, request)
     state = "COMMITTED" if committed else "CLOSED_NO_EFFECT"
     session.execute(
         update(operations)
@@ -166,7 +217,7 @@ def _finish_reserved(session: Session, request: OperationRequest):
             session,
             "sandbox.operations",
             Change(
-                DEPLOYMENT,
+                resource,
                 receipt["before"],
                 receipt["after"],
                 operation_id=request.operation_id,

@@ -2,6 +2,7 @@
 
 from sqlalchemy import (
     BigInteger,
+    Boolean,
     CheckConstraint,
     Column,
     DateTime,
@@ -182,4 +183,23 @@ change_events = Table(
     Column("occurred_at", DateTime(timezone=True), nullable=False),
     Column("schema_version", Integer, nullable=False),
     Index("change_events_by_resource", "resource_type", "resource_id", "sequence"),
+)
+
+
+diagnostic_canary = Table(
+    "diagnostic_canary",
+    metadata,
+    Column("singleton", Integer, primary_key=True),
+    Column("collection_enabled", Boolean, nullable=False),
+    Column("generation", BigInteger, nullable=False),
+    CheckConstraint(
+        "singleton = 1 AND generation >= 0", name="diagnostic_canary_valid"
+    ),
+)
+
+diagnostic_canary_samples = Table(
+    "diagnostic_canary_samples",
+    metadata,
+    Column("sample_id", Uuid, primary_key=True),
+    Column("observed_at", DateTime(timezone=True), nullable=False),
 )

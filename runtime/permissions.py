@@ -48,6 +48,7 @@ from runtime.permission_models import (
     Outcome,
     PermissionState,
     ProposalAuthorization,
+    ProposalBinding,
     Result,
     Review,
     Scope,
@@ -644,7 +645,9 @@ class PermissionRuntime:
 
         def work(tx: _Transaction) -> ConfirmationExecutionContext:
             if tx.state.confirmation_agent != principal:
-                raise PermissionError("Confirmation principal does not match task state")
+                raise PermissionError(
+                    "Confirmation principal does not match task state"
+                )
             batch_row = tx.session.get(PermissionEventRow, batch_id)
             if (
                 batch_row is None
@@ -722,7 +725,9 @@ class PermissionRuntime:
 
         def work(tx: _Transaction) -> ConfirmationIdentityBinding:
             if tx.state.confirmation_agent != confirmation_agent:
-                raise PermissionError("Confirmation principal does not match task state")
+                raise PermissionError(
+                    "Confirmation principal does not match task state"
+                )
             batch_row = tx.session.get(PermissionEventRow, batch_id)
             turn_event_id = uuid5(batch_id, TURN_EVENT)
             attested_event_id = uuid5(batch_id, ATTESTED_EVENT)
@@ -864,7 +869,9 @@ class PermissionRuntime:
             return binding
 
         try:
-            return await self._run(task_id, work, actor=self._system, require_sample=True)
+            return await self._run(
+                task_id, work, actor=self._system, require_sample=True
+            )
         finally:
             self.close_confirmation_context(execution_context)
 
@@ -1315,6 +1322,8 @@ class PermissionRuntime:
         review_ref: UUID | None = None,
         *,
         human: ProposalAuthorization | None = None,
+        autonomous: ProposalBinding | None = None,
+        authorization_deadline: datetime | None = None,
         action_id: str | None = None,
         capture_artifact_id: UUID | None = None,
         capture_digest: str | None = None,
@@ -1327,16 +1336,45 @@ class PermissionRuntime:
             and decision.operation
             and decision.payload_hash
         )
-        assert (tx.state.initial or human) and tx.state.snapshot
+        assert (tx.state.initial or human or autonomous) and tx.state.snapshot
+        if autonomous is not None and (
+            human is not None
+            or challenge is not None
+            or decision.risk != "R1"
+            or decision.required_authorization != "POLICY"
+            or decision.effect_contract.reversible is not True
+            or not action_id
+            or capture_artifact_id is None
+            or capture_digest is None
+            or authorization_deadline is None
+            or authorization_deadline <= tx.now
+        ):
+            raise PermissionError("AUTONOMOUS_POLICY_BINDING_INVALID")
         tx.state.boundary_version += 1
         ids = {
             "request_id": challenge.request_id if challenge else None,
             "challenge_id": challenge.challenge_id if challenge else None,
         }
         grant_id = uuid4()
+        policy_binding = (
+            {
+                "authorization_basis": "AUTONOMOUS_POLICY",
+                "proposal": autonomous.model_dump(mode="json"),
+                "action_id": action_id,
+                "capture_artifact_id": capture_artifact_id,
+                "capture_digest": capture_digest,
+                "fingerprint": decision.payload_hash,
+            }
+            if autonomous is not None
+            else {}
+        )
         decision_ref = tx.emit(
             "RUNTIME_AUTHORITY_DECIDED",
+            event_id=uuid5(autonomous.proposal_id, "autonomous-policy-v1")
+            if autonomous
+            else None,
             **ids,
+            **policy_binding,
             outcome="APPROVED",
             grant_id=grant_id,
             reason="VALIDATED_HUMAN_APPROVAL_AND_EVIDENCE"
@@ -1351,6 +1389,8 @@ class PermissionRuntime:
             deadline = min(challenge.expires_at, tx.now + timedelta(seconds=ttl))
         else:
             deadline = tx.now + timedelta(seconds=ttl)
+        if authorization_deadline is not None:
+            deadline = min(deadline, authorization_deadline)
         grant = Grant(
             snapshot_id=tx.state.snapshot.snapshot_id
             if tx.state.snapshot.capture
@@ -1381,10 +1421,11 @@ class PermissionRuntime:
             boundary_version=tx.state.boundary_version,
             valid_from=tx.now,
             expires_at=deadline,
+            authorization_basis="AUTONOMOUS_POLICY" if autonomous else None,
             human_approval_id=human.approval_id if human else None,
-            repair_proposal=human.binding if human else None,
+            repair_proposal=human.binding if human else autonomous,
             action_id=action_id,
-            effect_contract=decision.effect_contract if human else None,
+            effect_contract=decision.effect_contract if human or autonomous else None,
             capture_artifact_id=capture_artifact_id,
             capture_digest=capture_digest,
         )

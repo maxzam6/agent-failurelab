@@ -18,6 +18,7 @@ from runtime.preflight_review import (
     EventReview,
     ObservationRule,
 )
+from sandbox.diagnostic_canary import CANARY_STATE, PAUSE_CANARY_COLLECTION, read_canary
 from sandbox.events import BROKER_PARTITION, OFFSET, read_event_page
 from sandbox.models import change_event_counter, sandbox_fixture
 from sandbox.preflight import _coverage, _coverage_digest, _deployments, read_operations
@@ -46,9 +47,18 @@ def review_preflight(
     coverage = _coverage(session, needed)
     digest = _coverage_digest(coverage)
     operations = read_operations(session, capture.target, now)
-    _, generation, eligible = _deployments(
-        session, decision.normalized_parameters or {}
-    )
+    params = decision.normalized_parameters or {}
+    if (capture.target.resource_type, capture.target.resource_id) == CANARY_STATE[:2]:
+        state = read_canary(session)
+        generation = state.generation if state else None
+        eligible = bool(
+            state
+            and state.generation == params.get("expected_generation")
+            and state.collection_enabled
+            is (decision.operation == PAUSE_CANARY_COLLECTION)
+        )
+    else:
+        _, generation, eligible = _deployments(session, params)
     rules = _rules(capture, decision)
     index = {
         (rule.resource.resource_type, rule.resource.resource_id): rule for rule in rules

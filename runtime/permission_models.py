@@ -217,6 +217,9 @@ class Grant(Record):
     expires_at: AwareDatetime
     used: int = 0
     status: Literal["ACTIVE", "EXPIRED", "REVOKED", "EXHAUSTED"] = "ACTIVE"
+    authorization_basis: Literal["AUTONOMOUS_POLICY"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     human_approval_id: UUID | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
@@ -240,7 +243,12 @@ class ExecutionPermit(Record):
     execution_id: UUID
     grant_id: UUID
     task_id: UUID
-    approval_id: UUID
+    approval_id: UUID | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    policy_decision_id: UUID | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     binding: ProposalBinding
     action_id: str
     operation: OperationProposal

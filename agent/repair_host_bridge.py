@@ -61,6 +61,7 @@ from runtime.repair_confirmation import (
 )
 from runtime.result_store import RepairSource
 from runtime.service import PostgresRuntime
+from sandbox.authority import is_canary_autonomous_decision
 from sandbox.events import OFFSET
 
 if TYPE_CHECKING:
@@ -76,7 +77,9 @@ class CaptureBinding(Proposal):
     capture_ref: UUID
     capture_digest: Digest
     environment_id: str
-    offset: Annotated[int, Field(ge=0, strict=True)]
+    offset: Annotated[int, Field(ge=0, strict=True)] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     task_id: UUID
     action_node_id: UUID
     investigation_execution_id: UUID
@@ -407,12 +410,17 @@ def extract_capture_binding(
     confirmation: VerifiedConfirmationEvidence | None = None,
 ) -> tuple[CaptureBinding, PreflightCapture]:
     """Derive a single verified PreflightCapture binding from the verified preparation."""
+    canary = is_canary_autonomous_decision(decision)
+    capture_check = (
+        "CANARY_PREFLIGHT_CAPTURE_REQUIRED"
+        if canary
+        else "ROLLBACK_PREFLIGHT_CAPTURE_REQUIRED"
+    )
     captures = next(
         (
             check.evidence_refs
             for check in preparation.preconditions
-            if check.check == "ROLLBACK_PREFLIGHT_CAPTURE_REQUIRED"
-            and check.state == "MET"
+            if check.check == capture_check and check.state == "MET"
         ),
         [],
     )
@@ -456,9 +464,9 @@ def extract_capture_binding(
         and type(lag := row.state.get("lag")) is int
         and lag > 0
     }
-    if len(offsets) != 1:
+    if not canary and len(offsets) != 1:
         raise BridgeRejection("PREFLIGHT_CAPTURE_OFFSET_UNAVAILABLE")
-    offset = next(iter(offsets))
+    offset = None if canary else next(iter(offsets))
     capture_digest = source_digest(capture.model_dump(mode="json"))
     req = preparation.request
     binding = CaptureBinding(
@@ -528,13 +536,16 @@ def revalidate_prepared_in_session(
       and only attested ACKNOWLEDGED_RESIDUAL_RISK findings clear their non-hard
       blocker.
     """
+    canary = is_canary_autonomous_decision(decision)
+    if canary and confirmation_batch_id is not None:
+        raise BridgeRejection("CANARY_CONFIRMATION_BATCH_NOT_ALLOWED")
     if confirmation_batch_id is None:
         current = preview_repair_evidence(
             source, request, decision, trusted_sources=trusted_sources
         )
         if (
             current.blockers
-            or not current.claim_adjudication_id
+            or (not canary and not current.claim_adjudication_id)
             or not current.verified_evidence_refs
         ):
             return current, None, None, None
@@ -743,6 +754,11 @@ def build_proposal_draft(
         if handoff and handoff.unresolved_risks
         else ["Broader operational recovery requires post-repair verification."]
     )
+    policy_basis = (
+        "under Runtime policy authority."
+        if is_canary_autonomous_decision(decision)
+        else "only after explicit human approval."
+    )
     return ProposeRepair(
         decision="PROPOSE",
         candidate=CandidatePlan(
@@ -750,7 +766,7 @@ def build_proposal_draft(
             goal=(
                 f"Execute registered {summary.operation} on "
                 f"{summary.target.environment_id}/{summary.target.resource_id} "
-                f"only after explicit human approval."
+                f"{policy_basis}"
             ),
             expected_generation=expected_gen,
             finding_refs=list(preparation.finding_refs),
@@ -768,7 +784,9 @@ def build_proposal_draft(
             advisory_risk=summary.actual_risk,
         ),
         selection_reason=(
-            "Frozen Plan B deterministic Prepare and contract verification passed."
+            "Deterministic canary Prepare and contract verification passed."
+            if is_canary_autonomous_decision(decision)
+            else "Frozen Plan B deterministic Prepare and contract verification passed."
         ),
         alternatives=[],
         hold_conditions=[
@@ -899,7 +917,10 @@ def validate_and_normalize_draft(
     expected_gen = summary.parameters.get("expected_generation")
     if plan.action_id != summary.action_id:
         raise BridgeRejection("PROPOSAL_DRAFT_ACTION_MISMATCH")
-    if plan.expected_generation is not None and plan.expected_generation != expected_gen:
+    if (
+        plan.expected_generation is not None
+        and plan.expected_generation != expected_gen
+    ):
         raise BridgeRejection("PROPOSAL_DRAFT_GENERATION_MISMATCH")
     if set(plan.finding_refs) != set(preparation.finding_refs):
         raise BridgeRejection("PROPOSAL_DRAFT_FINDINGS_MISMATCH")
@@ -997,7 +1018,8 @@ async def publish_prepared_proposal(
     request = preparation.request.model_copy(deep=True)
     decision = authority.assess(request.candidate)
     contract = decision.effect_contract
-    if (
+    canary = is_canary_autonomous_decision(decision)
+    if not canary and (
         contract is None
         or (contract.contract_id, contract.version, contract.operation)
         != ROLLBACK_PREPARE_CONTRACT
@@ -1053,7 +1075,9 @@ async def publish_prepared_proposal(
         return source, verified, binding, capture, confirmation
 
     source, verified, binding, capture, _ = await store._run(verify_from_db)
-    verified.next_required_action = "REQUEST_HUMAN_APPROVAL"
+    verified.next_required_action = (
+        "REQUEST_AUTHORIZATION" if canary else "REQUEST_HUMAN_APPROVAL"
+    )
     proposal_draft, summary, advisory = validate_and_normalize_draft(
         draft,
         source,
