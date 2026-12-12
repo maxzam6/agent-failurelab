@@ -4,8 +4,12 @@ import argparse
 import asyncio
 import json
 import os
+import platform
+import subprocess
 from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
+from typing import Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict
@@ -13,6 +17,7 @@ from sqlalchemy import Engine, func, select, text
 from sqlalchemy.orm import Session, sessionmaker
 
 from agent.budget import ExecutionBudget, ExecutionLimits
+from agent.canary_evidence import CANARY_CAPTURE_PRODUCER, CANARY_INSPECT, CANARY_READER
 from agent.context_cache import ExecutionContextCache
 from agent.context_models import ContextScope
 from agent.context_service import ContextService
@@ -35,22 +40,24 @@ from gateway.sandbox_adapter import (
 )
 from runtime.authority import OperationProposal, Principal, ResourceIdentity, Role
 from runtime.database import DatabaseSettings, open_runtime_databases
+from runtime.models import TaskRow
 from runtime.permission_models import AuthorizationResult
 from runtime.result_store import ActionDefinition, Artifact
 from runtime.service import PostgresRuntime
 from sandbox.diagnostic_canary import (
     CANARY_STATE,
+    PAUSE_CANARY_COLLECTION,
     RESTORE_CANARY_COLLECTION,
     read_canary,
     samples,
     seed_disabled_canary,
 )
-from sandbox.models import sandbox_fixture
+from sandbox.models import operations, sandbox_fixture
 from sandbox.preflight import capture_preflight
 from sandbox.simulation import seed_stage1
 
 ENVIRONMENT = "autonomous-canary-isolated"
-PRODUCER = "autonomous-canary-preflight"
+PRODUCER = CANARY_CAPTURE_PRODUCER
 LIMITS = ExecutionLimits()
 PROMPT = """Investigate the Sandbox diagnostic canary from the trusted, current
 preflight observation below. Call inspect_diagnostic_canary only when no successful
@@ -62,7 +69,10 @@ UUID is the only required action evidence.
 Create a RESOLVED Ledger Finding with the actual observation and its Artifact
 UUID in artifact_refs, using UPDATE_LEDGER. Wait for the returned Finding item_id.
 Submit COMPLETE with both the capture UUID and the tool observation UUID in report evidence_refs, plus a structured repair Handoff.
-If the capture shows disabled collection, use READY and the supplied operation
+Use READY only when the trusted Capture and current observation agree and the
+operation is eligible. A FAULT_INJECTION pause reason identifies the known seeded
+cause; do not infer historical causes from the current switch. Keep genuine
+unresolved risks. For an eligible action, use the supplied operation
 and exact resource ID. Set finding_refs to the returned item_id and evidence_refs
 to exactly one entry: the Runtime Capture Artifact UUID from the supplied JSON
 artifact_id field. Never add the separate tool observation to repair.evidence_refs
@@ -100,6 +110,10 @@ def _canary_tools(store: PostgresRuntime, execution_id):
                 observed_at=session.scalar(select(func.clock_timestamp())),
                 payload={
                     "service_id": CANARY_STATE[1],
+                    "environment_id": session.scalar(
+                        select(sandbox_fixture.c.environment_id)
+                    ),
+                    "pause_reason": state.pause_reason,
                     "collection_enabled": state.collection_enabled,
                     "generation": state.generation,
                     "sample_count": count,
@@ -112,7 +126,7 @@ def _canary_tools(store: PostgresRuntime, execution_id):
     registry.register(
         RegisteredTool(
             contract=ToolContract(
-                name="inspect_diagnostic_canary",
+                name=CANARY_INSPECT,
                 description="Read the current diagnostics collection switch and sample count.",
                 input_schema=CanaryToolInput.model_json_schema(),
                 effect="READ_ONLY",
@@ -121,7 +135,7 @@ def _canary_tools(store: PostgresRuntime, execution_id):
             input_model=CanaryToolInput,
             handler=inspect,
             allows_resource=lambda _: True,
-            producer_id="sandbox-canary-reader",
+            producer_id=CANARY_READER,
         )
     )
     return registry
@@ -137,6 +151,11 @@ async def run_canary(
     clock_sessions: sessionmaker[Session],
     output: Path,
     create_model: Callable[[str], ModelDecision],
+    *,
+    operation: Literal[
+        "RESTORE_CANARY_COLLECTION", "PAUSE_CANARY_COLLECTION"
+    ] = RESTORE_CANARY_COLLECTION,
+    expected_generation: int = 0,
 ):
     output.mkdir(parents=True, exist_ok=False)
     identities = ExecutionIdentities(
@@ -153,8 +172,9 @@ async def run_canary(
             identities=identities,
             operator_tokens={},
             trusted_sources=frozenset({(PRODUCER, "capture")}),
-            canary_generation=0,
-            policy_version="autonomous-canary-v1",
+            canary_generation=expected_generation,
+            canary_operation=operation,
+            policy_version="autonomous-canary-v2",
         ),
         sessions=sessions,
         clock_sessions=clock_sessions,
@@ -162,10 +182,21 @@ async def run_canary(
     with sessions.begin() as session:
         if not is_isolated_sandbox_engine(session.get_bind()):
             raise PermissionError("Local isolated Sandbox database required")
-        if session.scalar(select(sandbox_fixture.c.environment_id)) is not None:
-            raise ValueError("A fresh Sandbox database is required")
-        seed_stage1(session, ENVIRONMENT, "version_regression")
-        seed_disabled_canary(session)
+        environment = session.scalar(select(sandbox_fixture.c.environment_id))
+        if operation == RESTORE_CANARY_COLLECTION:
+            if (
+                environment is not None
+                or expected_generation != 0
+                or session.scalar(select(func.count()).select_from(operations)) != 0
+                or session.scalar(select(func.count()).select_from(TaskRow)) != 0
+            ):
+                raise ValueError("A fresh Sandbox and Runtime database is required")
+            seed_stage1(session, ENVIRONMENT, "version_regression")
+            seed_disabled_canary(session)
+        elif operation != PAUSE_CANARY_COLLECTION or environment != ENVIRONMENT:
+            raise ValueError(
+                "Compensation must use the same isolated Canary environment"
+            )
 
     target = ResourceIdentity(
         environment_id=ENVIRONMENT,
@@ -174,17 +205,39 @@ async def run_canary(
     )
     candidate = OperationProposal(
         target=target,
-        operation=RESTORE_CANARY_COLLECTION,
-        parameters={"expected_generation": 0},
+        operation=operation,
+        parameters={"expected_generation": expected_generation},
     )
     decision = host.authority.assess(candidate)
     _save(output, "authority.json", decision.model_dump(mode="json"))
+    ceiling = host.permission._ceiling(decision)
+    _save(
+        output,
+        "runtime-config.json",
+        {
+            "policy_version": host.permission._policy.version,
+            "configuration_hash": host.permission._configuration_hash,
+            "evaluator_enabled": False,
+            "ceiling": ceiling.model_dump(mode="json") if ceiling is not None else None,
+            "executor": identities.repair_executor.actor_id,
+            "independent_verifier": "canary-independent-verifier",
+        },
+    )
+    if (
+        ceiling is None
+        or decision.risk != "R1"
+        or decision.required_authorization != "POLICY"
+    ):
+        raise PermissionError("Canary does not match an existing autonomous scope")
 
     store = host.store
     task_id = await store.create_task(
-        objective="Diagnose and restore Sandbox diagnostic canary collection."
+        objective=f"Diagnose Sandbox diagnostic canary collection for {operation}."
     )
     capture = capture_preflight(sessions, store.clock, decision, task_id=task_id)
+    if not capture.deployment_eligible or capture.unresolved_operations:
+        _save(output, "capture.json", capture.model_dump(mode="json"))
+        raise RuntimeError("Canary Capture ineligible")
     capture_id = uuid4()
     plan_id = await store.create_plan(task_id=task_id)
     action_id = uuid4()
@@ -251,11 +304,11 @@ async def run_canary(
         lease_seconds=settings.lease_seconds,
         clock=store.clock,
         producer_kind="TOOL",
-        producer_id="sandbox-canary-reader",
+        producer_id=CANARY_READER,
     )
     orchestrator = DecisionOrchestrator(
         store=store,
-        tool_stores={"sandbox-canary-reader": tool_store},
+        tool_stores={CANARY_READER: tool_store},
         context_service=ContextService(store),
         cache=ExecutionContextCache(),
         skills=SkillRegistry(()),
@@ -432,7 +485,20 @@ def _progressive_model(prompt, model_for_prompt):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--expected-sha", required=True)
     args = parser.parse_args()
+    repo = Path(__file__).resolve().parents[1]
+
+    def git(*arguments: str) -> str:
+        return subprocess.check_output(["git", *arguments], cwd=repo, text=True).strip()
+
+    head = git("rev-parse", "HEAD")
+    if (
+        Path.cwd().resolve() != repo
+        or head != args.expected_sha
+        or git("status", "--porcelain=v1")
+    ):
+        raise ValueError("The run requires the named clean Git checkout")
     if (
         os.getenv("REVIEWER_ENABLED") != "0"
         or os.getenv("OPENAI_MODEL") != "deepseek-flash"
@@ -454,20 +520,63 @@ def main():
     with open_runtime_databases(settings) as (engine, sessions, clock_sessions):
         if not isinstance(engine, Engine) or not is_isolated_sandbox_engine(engine):
             raise PermissionError("Local isolated Sandbox database required")
-        asyncio.run(
-            run_canary(
-                settings,
-                sessions,
-                clock_sessions,
-                args.output_dir,
-                lambda prompt: _progressive_model(
-                    prompt,
-                    lambda phase_prompt: openai_decider(
-                        phase_prompt, on_usage=record_usage
+        with sessions.begin() as session:
+            pg = session.execute(text("SHOW server_version")).scalar_one()
+            if (
+                session.execute(text("SHOW server_version_num")).scalar_one()
+                != "170011"
+            ):
+                raise ValueError("PostgreSQL 17.11 is required")
+
+        result = None
+        started = datetime.now(UTC)
+        try:
+            result = asyncio.run(
+                run_canary(
+                    settings,
+                    sessions,
+                    clock_sessions,
+                    args.output_dir,
+                    lambda prompt: _progressive_model(
+                        prompt,
+                        lambda phase_prompt: openai_decider(
+                            phase_prompt, on_usage=record_usage
+                        ),
                     ),
-                ),
+                )
             )
-        )
+        finally:
+            if args.output_dir.is_dir():
+                config_file = args.output_dir / "runtime-config.json"
+                _save(
+                    args.output_dir,
+                    "run-manifest.json",
+                    {
+                        "runtime_commit_sha": head,
+                        "clean_before": True,
+                        "clean_after": not bool(git("status", "--porcelain=v1")),
+                        "branch": git("branch", "--show-current"),
+                        "python": platform.python_version(),
+                        "postgresql": pg,
+                        "database": engine.url.database,
+                        "model": os.environ["OPENAI_MODEL"],
+                        "endpoint": os.getenv("OPENAI_BASE_URL")
+                        or "https://api.deepseek.com",
+                        "evaluator_enabled": False,
+                        "operation": RESTORE_CANARY_COLLECTION,
+                        "started_at": started.isoformat(),
+                        "finished_at": datetime.now(UTC).isoformat(),
+                        "run_status": result.infrastructure_status
+                        if result
+                        else "STOPPED",
+                        "usage": usage,
+                        "runtime_config": json.loads(
+                            config_file.read_text(encoding="utf-8")
+                        )
+                        if config_file.is_file()
+                        else None,
+                    },
+                )
 
 
 if __name__ == "__main__":

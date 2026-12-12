@@ -37,6 +37,7 @@ class CanaryState(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     collection_enabled: bool
     generation: int
+    pause_reason: str
 
 
 class CanaryReceipt(BaseModel):

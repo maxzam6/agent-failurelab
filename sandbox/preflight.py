@@ -24,6 +24,7 @@ from sandbox.diagnostic_canary import (
     CANARY_STATE,
     PAUSE_CANARY_COLLECTION,
     RESTORE_CANARY_COLLECTION,
+    canary_state_allows_operation,
     read_canary,
 )
 from sandbox.events import (
@@ -129,9 +130,13 @@ def capture_preflight(
                 state, generation, eligible = _deployments(session, params)
             elif key == CANARY_STATE[:2]:
                 state, generation = _resource_state(session, key)
-                eligible = generation == params["expected_generation"] and state[
-                    "collection_enabled"
-                ] is (decision.operation == PAUSE_CANARY_COLLECTION)
+                eligible = generation == params[
+                    "expected_generation"
+                ] and canary_state_allows_operation(
+                    state["collection_enabled"],
+                    state["pause_reason"],
+                    decision.operation or "",
+                )
             else:
                 state, generation = _resource_state(session, key)
             observed_fields = set(state)
@@ -232,6 +237,7 @@ def _resource_state(session, key):
         return {
             "collection_enabled": current.collection_enabled,
             "generation": current.generation,
+            "pause_reason": current.pause_reason,
         }, current.generation
     if key in {PROCESS[:2], PROJECT[:2]}:
         row = session.execute(

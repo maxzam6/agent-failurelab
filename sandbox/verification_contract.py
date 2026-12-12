@@ -8,7 +8,11 @@ from pydantic import BaseModel, ConfigDict, JsonValue, ValidationError
 from runtime.authority import EffectContract
 from runtime.preflight_capture import PreflightCapture
 from runtime.read_receipt import source_digest
-from sandbox.diagnostic_canary import CANARY_STATE, RESTORE_CANARY_COLLECTION
+from sandbox.diagnostic_canary import (
+    CANARY_STATE,
+    RESTORE_CANARY_COLLECTION,
+    canary_state_allows_operation,
+)
 from sandbox.events import DEPLOYMENT
 from sandbox.execution_evidence import CanaryReceipt, CommittedReceipt
 from sandbox.verification_observer import Observation, resource_key
@@ -215,20 +219,31 @@ def verify_canary_operation(
         or event.attempt_id != execution_attempt_id
         or (event.resource_type, event.resource_id, event.event_type) != CANARY_STATE
         or event.source != "sandbox.operations"
-        or set(event.changed_fields) != {"collection_enabled", "generation"}
+        or set(event.changed_fields)
+        != {"collection_enabled", "generation", "pause_reason"}
         or operation.receipt is None
     ):
         return Check(
             name="CANARY_EXECUTION_RECEIPT", status="FAIL", actual="UNBOUND_CHANGE"
         )
     enabled = contract.operation == RESTORE_CANARY_COLLECTION
+    prior = next(
+        (
+            row.state
+            for row in capture.resource_states
+            if row.resource == contract.target
+        ),
+        {},
+    )
     before: dict[str, JsonValue] = {
         "collection_enabled": not enabled,
         "generation": capture.target_generation,
+        "pause_reason": prior.get("pause_reason"),
     }
     after: dict[str, JsonValue] = {
         "collection_enabled": enabled,
         "generation": capture.target_generation + 1,
+        "pause_reason": "NONE" if enabled else "COMPENSATION",
     }
     try:
         receipt = CanaryReceipt.model_validate(operation.receipt)
@@ -246,11 +261,19 @@ def verify_canary_operation(
         and same(event.before_state, before)
         and same(event.after_state, after)
         and any(
-            row.resource == contract.target and same(row.state, before)
+            row.resource == contract.target
+            and canary_state_allows_operation(
+                row.state.get("collection_enabled"),
+                row.state.get("pause_reason"),
+                contract.operation,
+            )
+            and same({key: row.state.get(key) for key in before}, before)
             for row in capture.resource_states
         )
         and any(
-            row.resource == contract.target and same(row.state, after)
+            row.resource == contract.target
+            and row.state.get("pause_reason") == ("NONE" if enabled else "COMPENSATION")
+            and same({key: row.state.get(key) for key in after}, after)
             for row in observation.states
         )
     )

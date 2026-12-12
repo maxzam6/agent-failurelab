@@ -11,6 +11,11 @@ from pydantic import JsonValue, ValidationError
 from sqlalchemy.exc import DBAPIError, IntegrityError, SQLAlchemyError
 
 from agent.budget import ExecutionBudget
+from agent.canary_evidence import (
+    CanaryEvidenceError,
+    declared_canary_risks,
+    validate_canary_handoff,
+)
 from agent.context_cache import (
     CacheEntryTooLarge,
     CacheHit,
@@ -60,6 +65,7 @@ from gateway.sandbox_tools import (
     ServicePage,
     metrics_query_key,
 )
+from runtime.authority import OperationProposal
 from runtime.preflight_capture import PreflightCapture
 from runtime.repair_claims import REQUIRED_PREDICATES
 from runtime.result_store import (
@@ -1810,9 +1816,18 @@ class DecisionOrchestrator:
             decision.repair,
             findings=findings,
             observations={
-                str(ref) for ref in self._observation_refs.keys() | capture_refs
+                str(ref)
+                for ref in self._observation_refs.keys()
+                | (
+                    capture_refs
+                    if self._completion_policy != "CANARY_REPORT"
+                    else frozenset()
+                )
             },
             report_refs={str(ref) for ref in refs},
+            canary_validated=bool(capture_refs)
+            if self._completion_policy == "CANARY_REPORT"
+            else None,
         )
         if reviewed:
             if checked["readiness"] != "READY" and (
@@ -1994,33 +2009,40 @@ class DecisionOrchestrator:
                 output={"invalid_claim_ids": bad_claims},
             )
         if self._completion_policy == "CANARY_REPORT" and handoff.readiness == "READY":
-            captures = {
-                ref
-                for ref, artifact in rows.items()
-                if artifact.execution_id == self.lease.execution_id
-                and artifact.producer_kind == "RUNTIME"
-                and artifact.source == "capture"
-            }
-            linked = set().union(*(findings[ref] for ref in selected))
-            declared_preconditions = {
-                ref for check in handoff.preconditions for ref in check.evidence_refs
-            }
-            if (
-                len(evidence) != 1
-                or not evidence <= captures & report_refs & linked
-                or not declared_preconditions <= evidence
-            ):
-                raise DecisionRejected(
-                    "CANARY_HANDOFF_EVIDENCE_MISMATCH",
-                    "In repair.evidence_refs use exactly the Runtime Capture UUID. Keep the tool "
-                    "observation in the report's evidence_refs. Select a Finding linked to that "
-                    "Capture. Any repair.preconditions.evidence_refs must also use only the Capture.",
-                    output={
-                        "valid_repair_capture_ids": [
-                            str(ref) for ref in sorted(captures)
-                        ]
-                    },
+            action = await self.store.get_action_node(
+                task_id=self.scope.task_id,
+                plan_version_id=self.scope.plan_version_id,
+                action_node_id=self.scope.action_node_id,
+            )
+            try:
+                candidate = OperationProposal.model_validate(
+                    action.required_state["repair_candidate"]
                 )
+                report_rows = await self._artifacts(
+                    decision.evidence_refs, valid_only=True
+                )
+                capture_ref = validate_canary_handoff(
+                    handoff,
+                    candidate,
+                    ledger,
+                    (*rows.values(), *report_rows),
+                    decision.evidence_refs,
+                    task_id=self.scope.task_id,
+                    execution_id=self.lease.execution_id,
+                )
+            except CanaryEvidenceError as exc:
+                raise DecisionRejected(
+                    str(exc),
+                    "Cite only the scoped Runtime Capture in repair.evidence_refs and link it to every selected "
+                    "resolved Finding. Include the matching Canary tool observation in the report. "
+                    "Keep any unresolved risks and declare NOT_READY if they remain.",
+                ) from exc
+            except (ValidationError, KeyError, TypeError) as exc:
+                raise DecisionRejected(
+                    "CANARY_CANDIDATE_UNAVAILABLE",
+                    "A trusted Canary candidate is required.",
+                ) from exc
+            return frozenset({capture_ref})
         if not rollback:
             return frozenset()
         await self._check_bound_baseline_link(decision, ledger, persisted_ledger, rows)
@@ -2098,11 +2120,41 @@ class DecisionOrchestrator:
             )
         return frozenset(captures)
 
+    async def _retain_canary_risks(self, decision: Complete | Yield) -> list[str]:
+        if self._completion_policy != "CANARY_REPORT":
+            return []
+        current = decision.repair.unresolved_risks if decision.repair else []
+        if current:
+            risks: list[JsonValue] = [*sorted(set(current))]
+            await self._append(
+                "DECISION",
+                "canary-risk-declaration",
+                {"unresolved_risks": risks},
+                artifact_id=uuid5(
+                    self.lease.execution_id,
+                    json.dumps(["canary-risk-declaration", risks]),
+                ),
+            )
+        history = await self.store.list_artifacts(
+            task_id=self.scope.task_id,
+            action_node_id=self.scope.action_node_id,
+            execution_id=self.scope.execution_id,
+        )
+        open_risks = declared_canary_risks(
+            history, self._agent_producer, self.lease.execution_id
+        )
+        if open_risks and decision.repair is not None:
+            decision.repair = decision.repair.model_copy(
+                update={"unresolved_risks": open_risks}
+            )
+        return open_risks
+
     async def _complete(self, decision: Complete) -> DecisionResult:
         # Confirm ownership against the database before evaluating evidence; final writes recheck fencing.
         if not await self.renew_lease():
             raise ActionWriterConflict("Execution is stopping.")
         await self.check_baseline_capture_binding()
+        risks = await self._retain_canary_risks(decision)
         evidence = await self._artifacts(decision.evidence_refs, valid_only=True)
         if self._completion_policy == "CORRELATION" and not verify_consumer_regression(
             evidence, self._service_id, self._tool_stores.keys()
@@ -2160,6 +2212,8 @@ class DecisionOrchestrator:
                 decision, ledger, decision.evidence_refs, capture_refs=captures
             )
             content.update(repair)
+            if risks:
+                content["unresolved_safety_risks"] = list(risks)
             if self._completion_policy == "EVIDENCE_REPORT":
                 if not content["unresolved_items"]:
                     raise DecisionRejected(
@@ -2357,12 +2411,14 @@ class DecisionOrchestrator:
                 ledger = await self._save_ledger_update(update)
         except LedgerRevisionConflict:
             return self._conflict(await self.read_ledger(), decision.type)
+        risks = await self._retain_canary_risks(decision)
         repair = self._repair_handoff(decision, ledger, refs)
         artifact = await self._append(
             "DECISION",
             "agent",
             {
                 **repair,
+                **({"unresolved_safety_risks": [*risks]} if risks else {}),
                 "reason": decision.reason,
                 **({"wait_for": decision.wait_for} if decision.wait_for else {}),
                 "ledger_revision": ledger.revision,

@@ -29,6 +29,7 @@ from agent.repair_host import (
     load_operator_tokens_from_env,
 )
 from agent.repair_host_bridge import ExecutionIdentities
+from gateway.independent_verifier import VERIFICATION_RECEIPT_EVENT, VerificationReceipt
 from gateway.sandbox_tools import SANDBOX_PRODUCER
 from runtime.authority import (
     OperationAuthority,
@@ -43,7 +44,9 @@ from runtime.database import (
     create_database,
     open_runtime_databases,
 )
+from runtime.models import ExecutionCheckpointRow, PermissionEventRow
 from runtime.permission_models import AutonomyPolicy, Ceiling, Snapshot
+from runtime.preflight_capture import PreflightCapture
 from runtime.service import PostgresRuntime
 from sandbox.authority import ROLLBACK, sandbox_resource_registry
 from sandbox.broker_provenance import (
@@ -53,11 +56,13 @@ from sandbox.broker_provenance import (
 )
 from sandbox.diagnostic_canary import (
     CANARY_STATE,
+    PAUSE_CANARY_COLLECTION,
     RESTORE_CANARY_COLLECTION,
+    canary_eligible,
     read_canary,
 )
 from sandbox.events import DEPLOYMENT
-from sandbox.models import services
+from sandbox.models import operations, services
 from sandbox.preflight_review import review_preflight
 
 DEFAULT_TRUSTED_SOURCES: frozenset[tuple[str, str]] = frozenset(
@@ -127,6 +132,9 @@ class HostSettings:
     trusted_sources: frozenset[tuple[str, str]] = DEFAULT_TRUSTED_SOURCES
     rollback_generations: tuple[int, ...] = (1, 2, 3, 4)
     canary_generation: int | None = None
+    canary_operation: Literal[
+        "RESTORE_CANARY_COLLECTION", "PAUSE_CANARY_COLLECTION"
+    ] = RESTORE_CANARY_COLLECTION
     policy_version: str = "host-v1"
     snapshot_max_age: int = 300
     evidence_max_age: int = 300
@@ -136,6 +144,11 @@ class HostSettings:
     def __post_init__(self) -> None:
         if not self.environment_id or not self.environment_id.strip():
             raise ValueError("FAILURELAB_ENVIRONMENT_ID must be non-empty")
+        if self.canary_operation not in (
+            RESTORE_CANARY_COLLECTION,
+            PAUSE_CANARY_COLLECTION,
+        ):
+            raise ValueError("Unknown diagnostic canary action")
         if self.canary_generation is not None and (
             type(self.canary_generation) is not int
             or not 0 <= self.canary_generation < 2**53
@@ -224,6 +237,59 @@ def _rollback_ceilings(
     )
 
 
+def _verified_restore_for_pause(session: Session, capture: PreflightCapture) -> bool:
+    observations = session.execute(
+        select(
+            PermissionEventRow.data,
+            ExecutionCheckpointRow.execution_id,
+            ExecutionCheckpointRow.checkpoint_id,
+            PermissionEventRow.event_id,
+            operations.c.payload_hash,
+        )
+        .join(
+            ExecutionCheckpointRow,
+            ExecutionCheckpointRow.verification_id == PermissionEventRow.event_id,
+        )
+        .join(
+            operations, operations.c.operation_id == ExecutionCheckpointRow.execution_id
+        )
+        .where(
+            ExecutionCheckpointRow.stage == "VERIFIED",
+            PermissionEventRow.task_id == ExecutionCheckpointRow.task_id,
+            PermissionEventRow.kind == VERIFICATION_RECEIPT_EVENT,
+            operations.c.state == "COMMITTED",
+            operations.c.request["environment_id"].astext == capture.environment_id,
+            operations.c.request["resource_id"].astext == capture.target.resource_id,
+            operations.c.request["action"].astext == RESTORE_CANARY_COLLECTION,
+            operations.c.receipt["after"]["generation"].astext
+            == str(capture.target_generation),
+            operations.c.receipt["after"]["pause_reason"].astext == "NONE",
+        )
+        .limit(2)
+    ).all()
+    if len(observations) != 1:
+        return False
+    data, execution_id, checkpoint_id, verification_id, fingerprint = observations[0]
+    try:
+        receipt = VerificationReceipt.model_validate_json(
+            json.dumps(data.get("receipt"))
+        )
+    except ValueError:
+        return False
+    return bool(
+        receipt.digest_valid()
+        and receipt.execution_id == execution_id
+        and receipt.checkpoint_id == checkpoint_id
+        and receipt.verification_id == verification_id
+        and receipt.operation_fingerprint == fingerprint
+        and capture.environment_id in receipt.verifier.environments
+        and receipt.verdict == "VERIFIED"
+        and receipt.infrastructure_status == "LIVE_VERIFIED"
+        and not receipt.simulated
+        and receipt.verifier.can_execute
+    )
+
+
 def build_host_from_settings(
     settings: HostSettings,
     *,
@@ -255,10 +321,13 @@ def build_host_from_settings(
             == CANARY_STATE[:2]
         ):
             state = read_canary(session)
-            return bool(
-                state
-                and not state.collection_enabled
-                and state.generation == capture.target_generation
+            return canary_eligible(
+                state,
+                operation=settings.canary_operation,
+                generation=capture.target_generation,
+            ) and (
+                settings.canary_operation != PAUSE_CANARY_COLLECTION
+                or _verified_restore_for_pause(session, capture)
             )
         generation = session.scalar(
             select(services.c.generation).where(
@@ -284,7 +353,7 @@ def build_host_from_settings(
                         resource_type=CANARY_STATE[0],
                         resource_id=CANARY_STATE[1],
                     ),
-                    operation=RESTORE_CANARY_COLLECTION,
+                    operation=settings.canary_operation,
                     parameters={"expected_generation": settings.canary_generation},
                 ),
                 max_uses=1,

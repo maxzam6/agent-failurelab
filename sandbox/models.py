@@ -192,6 +192,12 @@ diagnostic_canary = Table(
     Column("singleton", Integer, primary_key=True),
     Column("collection_enabled", Boolean, nullable=False),
     Column("generation", BigInteger, nullable=False),
+    Column("pause_reason", String(24), server_default="UNKNOWN", nullable=False),
+    CheckConstraint(
+        "pause_reason IN ('UNKNOWN', 'FAULT_INJECTION', 'COMPENSATION', 'NONE', "
+        "'MAINTENANCE_LOCK', 'OPERATOR_PAUSE', 'SAFETY_DISABLED')",
+        name="diagnostic_canary_pause_reason",
+    ),
     CheckConstraint(
         "singleton = 1 AND generation >= 0", name="diagnostic_canary_valid"
     ),

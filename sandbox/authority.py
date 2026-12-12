@@ -39,9 +39,20 @@ ROLLBACK = "ROLLBACK_DEPLOYMENT"
 READ_STATE = "READ_STATE"
 CANARY_RESTORE_CONTRACT = (
     "sandbox.diagnostic-canary-restore",
-    "1",
+    "2",
     RESTORE_CANARY_COLLECTION,
 )
+
+
+CANARY_PAUSE_CONTRACT = (
+    "sandbox.diagnostic-canary-pause",
+    "2",
+    PAUSE_CANARY_COLLECTION,
+)
+CANARY_CONTRACTS = {
+    RESTORE_CANARY_COLLECTION: CANARY_RESTORE_CONTRACT,
+    PAUSE_CANARY_COLLECTION: CANARY_PAUSE_CONTRACT,
+}
 
 
 def is_canary_autonomous_decision(decision: AuthorityDecision) -> bool:
@@ -49,7 +60,7 @@ def is_canary_autonomous_decision(decision: AuthorityDecision) -> bool:
     return bool(
         contract
         and (contract.contract_id, contract.version, contract.operation)
-        == CANARY_RESTORE_CONTRACT
+        == CANARY_CONTRACTS.get(contract.operation)
         and contract.reversible is True
         and (contract.target.resource_type, contract.target.resource_id)
         == CANARY_STATE[:2]
@@ -181,7 +192,7 @@ def _canary_contract(target: ResourceIdentity, *, restore: bool) -> WriteRule:
         contract_id="sandbox.diagnostic-canary-restore"
         if restore
         else "sandbox.diagnostic-canary-pause",
-        version="1",
+        version="2",
         operation=action,
         target=target,
         reversible=True,
@@ -197,6 +208,11 @@ def _canary_contract(target: ResourceIdentity, *, restore: bool) -> WriteRule:
                     ),
                     EffectField(
                         name="generation", constraint="EXPECTED_GENERATION_PLUS_ONE"
+                    ),
+                    EffectField(
+                        name="pause_reason",
+                        constraint="EQUALS",
+                        terminal_value="NONE" if restore else "COMPENSATION",
                     ),
                 ),
             ),

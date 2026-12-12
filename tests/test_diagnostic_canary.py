@@ -5,8 +5,10 @@ from uuid import uuid4
 
 import pytest
 from clock_timeline import clock_for
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 
+from agent.canary_evidence import CanaryEvidenceError, validate_canary_handoff
+from agent.decisions import RepairHandoff
 from evaluation import autonomous_canary_e2e
 from evaluation.autonomous_canary_e2e import run_canary
 from gateway.sandbox_adapter import SandboxExecutionAdapter
@@ -24,6 +26,7 @@ from sandbox.diagnostic_canary import (
     CANARY_STATE,
     PAUSE_CANARY_COLLECTION,
     RESTORE_CANARY_COLLECTION,
+    canary,
     collect_sample,
     read_canary,
     samples,
@@ -146,7 +149,7 @@ def test_canary_storage_restore_replay_and_compensation(database):
         assert _finish_reserved(session, request)
 
     with sessions.begin() as session:
-        assert read_canary(session) == (True, 1)
+        assert read_canary(session) == (True, 1, "NONE")
         assert not _reserve_operation(session, request)
         assert session.scalar(select(func.count()).select_from(samples)) == 1
         committed = session.execute(select(operations)).mappings().one()
@@ -154,6 +157,7 @@ def test_canary_storage_restore_replay_and_compensation(database):
         assert committed["receipt"]["after"] == {
             "generation": 1,
             "collection_enabled": True,
+            "pause_reason": "NONE",
         }
         event = session.execute(select(change_events)).mappings().one()
         assert event["operation_id"] == operation_id
@@ -201,14 +205,26 @@ def test_canary_storage_restore_replay_and_compensation(database):
         assert _finish_reserved(session, request)
 
     with sessions.begin() as session:
-        assert read_canary(session) == (False, 2)
+        assert read_canary(session) == (False, 2, "COMPENSATION")
         assert not collect_sample(session)
         assert session.scalar(select(func.count()).select_from(samples)) == 1
 
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("anyio_backend", ["asyncio"])
-@pytest.mark.parametrize("mode", ["success", "stale", "unknown"])
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "success",
+        "stale",
+        "unknown",
+        "risk",
+        "SAFETY_DISABLED",
+        "OPERATOR_PAUSE",
+        "MAINTENANCE_LOCK",
+        "UNKNOWN",
+    ],
+)
 async def test_canary_formal_autonomous_dispatch_and_independent_verification(
     database, tmp_path, monkeypatch, test_time, mode
 ):
@@ -216,13 +232,15 @@ async def test_canary_formal_autonomous_dispatch_and_independent_verification(
     output = tmp_path / "canary"
 
     def create_model(prompt):
-        capture_id = json.loads(prompt.splitlines()[-1])["artifact_id"]
+        scope = json.loads(prompt.splitlines()[-1])
+        capture_id = scope["artifact_id"]
+        operation = scope["operation"]
 
         observation = None
-        proposed_report = False
+        report_count = 0
 
         def decide(context):
-            nonlocal observation, proposed_report
+            nonlocal observation, report_count
             previous = context.get("last_result")
             if observation is None:
                 if not previous:
@@ -249,16 +267,27 @@ async def test_canary_formal_autonomous_dispatch_and_independent_verification(
                         }
                     ],
                 }
-            action_refs = [capture_id] if proposed_report else [capture_id, observation]
-            proposed_report = True
+            report_count += 1
+            action_refs = (
+                [capture_id, observation]
+                if report_count == 1 and mode != "risk"
+                else [capture_id]
+            )
+            if mode == "risk":
+                readiness = "READY" if report_count < 3 else "NOT_READY"
+                risks = ["Cause not documented"] if report_count == 1 else []
+            else:
+                readiness = "READY"
+                risks = []
             return {
                 "type": "COMPLETE",
                 "conclusion": "The isolated diagnostic canary is disabled at generation 0.",
                 "evidence_refs": [capture_id, observation],
                 "unresolved_items": [],
                 "repair": {
-                    "readiness": "READY",
-                    "action_type": RESTORE_CANARY_COLLECTION,
+                    "readiness": readiness,
+                    "action_type": operation,
+                    "unresolved_risks": risks,
                     "target": CANARY_STATE[1],
                     "finding_refs": [items[0]["item_id"]],
                     "evidence_refs": action_refs,
@@ -295,6 +324,15 @@ async def test_canary_formal_autonomous_dispatch_and_independent_verification(
 
         monkeypatch.setattr(RepairHost, "authorize_autonomous", after_expiry)
     attempts = []
+    held_modes = {"SAFETY_DISABLED", "OPERATOR_PAUSE", "MAINTENANCE_LOCK", "UNKNOWN"}
+    if mode in held_modes:
+        seed_canary = autonomous_canary_e2e.seed_disabled_canary
+
+        def seed_held(session):
+            seed_canary(session)
+            session.execute(update(canary).values(pause_reason=mode))
+
+        monkeypatch.setattr(autonomous_canary_e2e, "seed_disabled_canary", seed_held)
     if mode == "unknown":
 
         async def lose_outcome(self, intent):
@@ -305,16 +343,27 @@ async def test_canary_formal_autonomous_dispatch_and_independent_verification(
 
     settings = DatabaseSettings(engine.url.render_as_string(hide_password=False))
     if mode != "success":
-        message = (
-            "Autonomous authorization stopped"
-            if mode == "stale"
-            else "Dispatch stopped"
-        )
+        message = {
+            "stale": "Autonomous authorization stopped",
+            "unknown": "Dispatch stopped",
+            "risk": "Prepare stopped",
+        }.get(mode, "Canary Capture ineligible")
         with pytest.raises(RuntimeError, match=message):
             await run_canary(settings, sessions, sessions, output, create_model)
         with sessions.begin() as session:
-            assert read_canary(session) == (False, 0)
+            held_reason = mode if mode in held_modes else "FAULT_INJECTION"
+            assert read_canary(session) == (False, 0, held_reason)
             assert session.scalar(select(func.count()).select_from(operations)) == 0
+        if mode == "risk":
+            report = json.loads((output / "report.json").read_text(encoding="utf-8"))[
+                "content"
+            ]
+            assert report["unresolved_safety_risks"] == ["Cause not documented"]
+            assert report["repair_readiness"]["proposal"]["unresolved_risks"] == [
+                "Cause not documented"
+            ]
+            trace = (output / "investigation.trace.jsonl").read_text(encoding="utf-8")
+            assert trace.count('"code": "CANARY_UNRESOLVED_RISKS"') >= 2
         if mode == "unknown":
             assert len(attempts) == 1
             assert (output / "recovery.json").is_file()
@@ -342,7 +391,7 @@ async def test_canary_formal_autonomous_dispatch_and_independent_verification(
     assert not result.receipt.simulated
     assert result.receipt.verifier.actor_id == "canary-independent-verifier"
     with sessions.begin() as session:
-        assert read_canary(session) == (True, 1)
+        assert read_canary(session) == (True, 1, "NONE")
         assert session.scalar(select(func.count()).select_from(operations)) == 1
         kinds = list(session.scalars(select(PermissionEventRow.kind)))
         assert kinds.count("EXECUTION_PERMIT_CONSUMED") == 1
@@ -360,3 +409,123 @@ async def test_canary_formal_autonomous_dispatch_and_independent_verification(
             if row.data.get("authorization_basis") == "AUTONOMOUS_POLICY"
         ]
         assert event.data["actor"]["role"] == "SYSTEM_SERVICE"
+
+    source = await host.store.read_repair_source(
+        task_id=result.checkpoint.task_id,
+        action_node_id=result.checkpoint.action_node_id,
+        execution_id=result.checkpoint.investigation_execution_id,
+    )
+    assert source.execution is not None
+    report = next(
+        row
+        for row in source.artifacts
+        if str(row.artifact_id) in source.execution.output_refs
+    )
+    assert isinstance(report.content, dict)
+    readiness = report.content["repair_readiness"]
+    assert isinstance(readiness, dict) and readiness["readiness"] == "READY"
+    handoff = RepairHandoff.model_validate_json(json.dumps(readiness["proposal"]))
+    capture_id = handoff.evidence_refs[0]
+    report_refs = report.references
+    tool_id = next(
+        row.artifact_id
+        for row in source.artifacts
+        if row.source == "inspect_diagnostic_canary"
+        and row.artifact_type == "OBSERVATION"
+    )
+    ids = {
+        "task_id": result.checkpoint.task_id,
+        "execution_id": result.checkpoint.investigation_execution_id,
+    }
+    assert (
+        validate_canary_handoff(
+            handoff,
+            permit.operation,
+            source.ledger,
+            source.artifacts,
+            report_refs,
+            **ids,
+        )
+        == capture_id
+    )
+    no_link = source.ledger.model_copy(
+        update={
+            "items": [
+                item.model_copy(update={"artifact_refs": []})
+                for item in source.ledger.items
+            ]
+        }
+    )
+    for failure, ledger, artifacts, refs in (
+        (
+            "CANARY_PREFLIGHT_CAPTURE_REQUIRED",
+            source.ledger,
+            [row for row in source.artifacts if row.artifact_id != capture_id],
+            report_refs,
+        ),
+        ("CANARY_FINDING_CAPTURE_MISMATCH", no_link, source.artifacts, report_refs),
+        (
+            "CANARY_OBSERVATION_REQUIRED",
+            source.ledger,
+            source.artifacts,
+            [ref for ref in report_refs if ref != tool_id],
+        ),
+        (
+            "CANARY_OBSERVATION_REQUIRED",
+            source.ledger,
+            [
+                row.model_copy(update={"execution_id": uuid4()})
+                if row.artifact_id == tool_id
+                else row
+                for row in source.artifacts
+            ],
+            report_refs,
+        ),
+        (
+            "CANARY_OBSERVATION_SCOPE_MISMATCH",
+            source.ledger,
+            [
+                row.model_copy(
+                    update={"content": {"environment_id": "wrong-environment"}}
+                )
+                if row.artifact_id == tool_id
+                else row
+                for row in source.artifacts
+            ],
+            report_refs,
+        ),
+    ):
+        with pytest.raises(CanaryEvidenceError, match=failure):
+            validate_canary_handoff(
+                handoff, permit.operation, ledger, artifacts, refs, **ids
+            )
+
+    compensation_candidate = permit.operation.model_copy(
+        update={
+            "operation": PAUSE_CANARY_COLLECTION,
+            "parameters": {"expected_generation": 1},
+        }
+    )
+    assert host.authority.assess(compensation_candidate).risk == "R1"
+    assert (
+        host.permission._ceiling(host.authority.assess(compensation_candidate)) is None
+    )
+
+    compensated = await run_canary(
+        settings,
+        sessions,
+        sessions,
+        tmp_path / "compensated",
+        create_model,
+        operation=PAUSE_CANARY_COLLECTION,
+        expected_generation=1,
+    )
+    assert compensated.checkpoint.stage == "VERIFIED"
+    assert compensated.infrastructure_status == "LIVE_VERIFIED"
+    with sessions.begin() as session:
+        assert read_canary(session) == (False, 2, "COMPENSATION")
+        assert session.scalar(select(func.count()).select_from(operations)) == 2
+        assert session.scalar(select(func.count()).select_from(samples)) == 1
+        kinds = list(session.scalars(select(PermissionEventRow.kind)))
+        assert kinds.count("EXECUTION_PERMIT_CONSUMED") == 2
+        assert "HUMAN_REPAIR_APPROVAL_DECIDED" not in kinds

@@ -8,6 +8,11 @@ from uuid import UUID, uuid5
 from pydantic import Field, JsonValue, StrictBool, ValidationError
 from sqlalchemy.exc import NoResultFound
 
+from agent.canary_evidence import (
+    CanaryEvidenceError,
+    declared_canary_risks,
+    validate_canary_handoff,
+)
 from agent.claim_adjudication import ClaimMaterial, adjudicate_claims
 from agent.decisions import Proposal, RepairHandoff, RepairPrecondition, ScopeExpansion
 from gateway.sandbox_tools import SANDBOX_PRODUCER
@@ -57,7 +62,31 @@ def assess_repair(
     findings: dict[str, set[str]],
     observations: set[str],
     report_refs: set[str],
+    canary_validated: bool | None = None,
 ) -> dict[str, JsonValue]:
+    if canary_validated is not None:
+        ready = (
+            canary_validated and not plan.unresolved_risks and plan.readiness == "READY"
+        )
+        readiness = (
+            "READY"
+            if ready
+            else ("BLOCKED" if plan.readiness == "BLOCKED" else "NOT_READY")
+        )
+        checks = []
+        if plan.unresolved_risks:
+            checks.append("UNRESOLVED_SAFETY_RISKS")
+        if readiness != plan.readiness:
+            checks.append("DECLARED_READINESS_NOT_CONFIRMED")
+        return {
+            "declared_readiness": plan.readiness,
+            "readiness": readiness,
+            "checks": checks,
+            "finding_refs": [str(ref) for ref in plan.finding_refs],
+            "proposal": plan.model_dump(mode="json"),
+            "execution_state": "NOT_APPLICABLE",
+            "recovery_status": "NOT_APPLICABLE",
+        }
     evidence = {str(ref) for ref in plan.evidence_refs}
     finding_ids = {str(ref) for ref in plan.finding_refs}
     if not finding_ids:
@@ -659,7 +688,7 @@ def _prepare_from_report(
         result.blockers.append(PrepareBlocker(code=code, artifact_refs=[ref]))
 
     if is_canary_autonomous_decision(result.authority):
-        _check_canary_preconditions(result, handoff, items, by_id)
+        _check_canary_preconditions(result, handoff, source, report)
         return None
 
     available = [artifact for artifact in source.artifacts if trusted(artifact)]
@@ -702,67 +731,51 @@ def _prepare_from_report(
     )
 
 
-def _check_canary_preconditions(result, handoff, items, by_id) -> None:
+def _check_canary_preconditions(
+    result: RepairPreparation,
+    handoff: RepairHandoff,
+    source: RepairSource,
+    report: Artifact,
+) -> None:
     request = result.request
-    decision = result.authority
-    contract = decision.effect_contract
-    if (
-        handoff.readiness != "READY"
-        or handoff.claims
-        or result.blockers
-        or contract is None
-        or len(result.verified_evidence_refs) != 1
-        or any(
-            items[ref].status.partition(":")[0].strip().upper() != "RESOLVED"
-            for ref in result.finding_refs
-        )
+    if declared_canary_risks(
+        source.artifacts, report.producer_id, request.investigation_execution_id
     ):
-        result.blockers.append(PrepareBlocker(code="CANARY_HANDOFF_INCOMPLETE"))
+        result.blockers.append(PrepareBlocker(code="CANARY_UNRESOLVED_RISKS"))
         return
-    ref = result.verified_evidence_refs[0]
-    artifact = by_id[ref]
+    readiness = (
+        report.content.get("repair_readiness")
+        if isinstance(report.content, dict)
+        else None
+    )
+    if not isinstance(readiness, dict) or readiness.get("readiness") != "READY":
+        result.blockers.append(PrepareBlocker(code="CANARY_REPORT_NOT_READY"))
+        return
     try:
-        if artifact.producer_kind != "RUNTIME" or artifact.source != "capture":
-            raise ValueError("Expected Runtime Capture")
-        if not isinstance(artifact.content, dict):
-            raise TypeError("Expected structured Capture")
-        capture = PreflightCapture.model_validate(
-            artifact.content.get("preflight_capture")
+        ref = validate_canary_handoff(
+            handoff,
+            request.candidate,
+            source.ledger,
+            (
+                row
+                for row in source.artifacts
+                if row.artifact_id not in source.invalid_artifact_ids
+            ),
+            report.references,
+            task_id=request.task_id,
+            execution_id=request.investigation_execution_id,
         )
-        generation = request.candidate.parameters["expected_generation"]
-        if (
-            capture.task_id != request.task_id
-            or capture.environment_id != contract.target.environment_id
-            or capture.operation_fingerprint != decision.payload_hash
-            or capture.target != contract.target
-            or (capture.contract_id, capture.contract_version)
-            != (contract.contract_id, contract.version)
-            or not capture.deployment_eligible
-            or capture.unresolved_operations
-            or len(capture.resource_states) != 1
-            or capture.resource_states[0].resource != capture.target
-            or capture.resource_states[0].state
-            != {"collection_enabled": False, "generation": generation}
-            or len(capture.resource_generations) != 1
-            or capture.target_generation != generation
-            or len(capture.observation_coverage) != 1
-            or capture.observation_coverage[0].resource != capture.target
-            or capture.observation_coverage[0].coverage_status
-            != "COMPLETE_WITHIN_CONTRACT"
-        ):
-            raise ValueError("Capture does not bind the disabled canary")
-    except (ValueError, TypeError, StopIteration):
-        result.blockers.append(
-            PrepareBlocker(
-                code="CANARY_PREFLIGHT_CAPTURE_REQUIRED", artifact_refs=[ref]
+    except CanaryEvidenceError as exc:
+        result.blockers.append(PrepareBlocker(code=str(exc)))
+        return
+    if not result.blockers:
+        result.preconditions.append(
+            RepairPrecondition(
+                check="CANARY_PREFLIGHT_CAPTURE_REQUIRED",
+                state="MET",
+                evidence_refs=[ref],
             )
         )
-        return
-    result.preconditions.append(
-        RepairPrecondition(
-            check="CANARY_PREFLIGHT_CAPTURE_REQUIRED", state="MET", evidence_refs=[ref]
-        )
-    )
 
 
 def _broker_scope_findings(

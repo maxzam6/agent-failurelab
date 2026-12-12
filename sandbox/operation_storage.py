@@ -12,6 +12,7 @@ from sandbox.diagnostic_canary import (
     CANARY_STATE,
     RESTORE_CANARY_COLLECTION,
     canary,
+    canary_eligible,
     collect_sample,
     read_canary,
 )
@@ -174,17 +175,20 @@ def _change_canary(session: Session, request: CanaryOperationRequest):
     now = _clock(session)
     if now >= request.deadline:
         return {"reason": "DEADLINE_EXPIRED", "closed_at": now}, False
-    if (
-        state is None
-        or state.generation != request.expected_generation
-        or state.collection_enabled == enabled
+    if state is None or not canary_eligible(
+        state, operation=request.action, generation=request.expected_generation
     ):
         return {"reason": "STALE_OR_INELIGIBLE_CANARY", "closed_at": now}, False
     before = {
         "collection_enabled": state.collection_enabled,
         "generation": state.generation,
+        "pause_reason": state.pause_reason,
     }
-    after = {"collection_enabled": enabled, "generation": state.generation + 1}
+    after = {
+        "collection_enabled": enabled,
+        "generation": state.generation + 1,
+        "pause_reason": "NONE" if enabled else "COMPENSATION",
+    }
     session.execute(update(canary).where(canary.c.singleton == 1).values(**after))
     if enabled and not collect_sample(session, sample_id=request.operation_id):
         raise RuntimeError("Canary collection did not resume")

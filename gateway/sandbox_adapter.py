@@ -29,6 +29,7 @@ from runtime.service import PostgresRuntime
 from sandbox.authority import ROLLBACK
 from sandbox.diagnostic_canary import (
     CANARY_STATE,
+    PAUSE_CANARY_COLLECTION,
     RESTORE_CANARY_COLLECTION,
     read_canary,
 )
@@ -95,9 +96,9 @@ class SandboxExecutionAdapter:
         rollback = (
             target_key == DEPLOYMENT[:2] and intent.operation.operation == ROLLBACK
         )
-        canary = (
-            target_key == CANARY_STATE[:2]
-            and intent.operation.operation == RESTORE_CANARY_COLLECTION
+        canary = target_key == CANARY_STATE[:2] and intent.operation.operation in (
+            RESTORE_CANARY_COLLECTION,
+            PAUSE_CANARY_COLLECTION,
         )
         if fixture_env != target.environment_id or not (rollback or canary):
             raise ValueError("SANDBOX_OPERATION_OUT_OF_SCOPE")
@@ -254,9 +255,11 @@ class SandboxExecutionAdapter:
                         simulated=False,
                     ),
                     reason=(
-                        "SANDBOX_CANARY_RESTORED"
-                        if isinstance(request, CanaryOperationRequest)
-                        else "SANDBOX_ROLLBACK_COMMITTED"
+                        {
+                            RESTORE_CANARY_COLLECTION: "SANDBOX_CANARY_RESTORED",
+                            PAUSE_CANARY_COLLECTION: "SANDBOX_CANARY_PAUSED",
+                            ROLLBACK: "SANDBOX_ROLLBACK_COMMITTED",
+                        }[request.action]
                     ),
                 )
             if row["state"] == "CLOSED_NO_EFFECT":
@@ -321,7 +324,8 @@ class SandboxExecutionAdapter:
             row = _operation(session, execution_id)
             if (row is None and read_canary(session) is not None) or (
                 row is not None
-                and row["request"].get("action") == RESTORE_CANARY_COLLECTION
+                and row["request"].get("action")
+                in (RESTORE_CANARY_COLLECTION, PAUSE_CANARY_COLLECTION)
             ):
                 return ExternalAuthorityResult.build(
                     system_name=self.system_name,
