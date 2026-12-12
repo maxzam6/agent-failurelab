@@ -3,6 +3,12 @@ import { createRoot } from "react-dom/client";
 import "./style.css";
 
 type Status = "PENDING" | "RUNNING" | "COMPLETE" | "BLOCKED" | "FAILED" | "VERIFIED";
+type Lab = {
+  scenario?: "CANARY_R1" | "ROLLBACK_R3";
+  status: string;
+  reason?: string;
+  proposal?: { task_id: string; proposal_id: string; expires_at: string };
+};
 type Activity = { id: string; at: string; kind: string; actor?: string; detail: Record<string, unknown> };
 type Task = { task_id: string; agent: string; phase: string; status: Status; updated_at: string;
   timeline: { phase: string; status: Status }[]; activity?: Activity[];
@@ -39,6 +45,7 @@ async function api<T>(path: string, token: string, body?: object, signal?: Abort
 
 function App() {
   const [token, setToken] = useState("");
+  const [lab, setLab] = useState<Lab>();
   const [tasks, setTasks] = useState<Task[]>([]);
   const [selected, setSelected] = useState("");
   const [task, setTask] = useState<Task>();
@@ -56,7 +63,11 @@ function App() {
     const request = <T,>(path: string) => api<T>(path, token, undefined, controller.signal);
     async function poll() {
       try {
-        const list = await request<Task[]>("/dashboard/tasks");
+        const [list, session] = await Promise.all([
+          request<Task[]>("/dashboard/tasks"),
+          request<Lab>("/dashboard/lab"),
+        ]);
+        if (!controller.signal.aborted) setLab(session);
         if (controller.signal.aborted) return;
         setTasks(list);
         const id = selected || list[0]?.task_id;
@@ -98,8 +109,23 @@ function App() {
   }
   function disconnect() {
     setToken(""); setTasks([]); setTask(undefined); setSelected("");
-    setError(""); setProposal(undefined); setReason(""); setNotice("");
+    setError(""); setProposal(undefined); setReason(""); setNotice(""); setLab(undefined);
   }
+  async function startRun() {
+    if (!lab?.scenario || busy) return;
+    setBusy(true);
+    setNotice("");
+    try {
+      setLab(await api<Lab>("/dashboard/lab/start", token, { scenario: lab.scenario }));
+      setNotice("Real model run started.");
+    } catch (err) {
+      setNotice((err as Error).message);
+    } finally {
+      setBusy(false);
+      setRefresh(value => value + 1);
+    }
+  }
+
   async function decide(action: "APPROVED" | "REJECTED" | "revoke") {
     if (!task || !proposal || !reason.trim() || busy) return;
     setBusy(true);
@@ -111,6 +137,15 @@ function App() {
           { version: proposal.binding.version, decision: action, reason: reason.trim() },
       );
       setNotice([result.outcome, result.reason, result.grant_id && "Grant " + result.grant_id].filter(Boolean).join(" · "));
+      if (action === "APPROVED" && result.reason === "HUMAN_APPROVED" && result.grant_id &&
+          lab?.proposal?.proposal_id === proposal.binding.proposal_id && lab.proposal.task_id === task.task_id) {
+        try {
+          setLab(await api<Lab>("/dashboard/lab/continue", token, { grant_id: result.grant_id }));
+          setNotice("Approved · isolated execution and verification started.");
+        } catch (err) {
+          setNotice("Approved · execution did not start: " + (err as Error).message);
+        }
+      }
       setReason("");
     } catch (err) {
       setNotice((err as Error).message);
@@ -133,6 +168,21 @@ function App() {
         <button>Connect</button>
       </form></section> : <>
       {error && <p className="alert" role="alert">{error}</p>}
+      <section className="panel" aria-labelledby="lab">
+        <div className="section-head">
+          <h2 id="lab">Run a real-model test</h2>
+          {lab && <Badge value={lab.status} />}
+        </div>
+        {lab?.scenario ? <>
+          <p className="muted">{lab.scenario === "CANARY_R1" ? "R1 · Restore Canary collection" : "R3 · Version Regression rollback"}</p>
+          {lab.status === "READY" && <button className="mt-3" disabled={busy} onClick={() => void startRun()}>Start real model</button>}
+          {lab.status === "AWAITING_APPROVAL" && lab.proposal && <button className="mt-3" onClick={() => {
+            setSelected(lab.proposal!.task_id); setReason(""); setNotice("");
+          }}>Review R3 proposal</button>}
+          {lab.reason && <p className="alert">{lab.reason.includes(" ") ? lab.reason : human(lab.reason)}</p>}
+        </> : <p className="muted">Connect to a local acceptance Host with a fresh Sandbox to enable live runs.</p>}
+        {notice && <p role="status" className="notice">{notice}</p>}
+      </section>
       <section className="panel" aria-labelledby="overview"><div className="section-head">
         <h2 id="overview">Task overview</h2>
         <select aria-label="Task" value={selected} onChange={event => {
@@ -193,7 +243,6 @@ function App() {
                 </>}
               </>}
             </>}
-            {notice && <p role="status" className="notice">{notice}</p>}
           </section>
         </div>
       </>}

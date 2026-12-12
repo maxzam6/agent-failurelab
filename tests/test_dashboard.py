@@ -38,6 +38,13 @@ async def test_dashboard_reads_scoped_task_and_reports_formal_rejection(
         async with httpx.AsyncClient(
             transport=transport, base_url="http://host"
         ) as client:
+            assert (
+                await client.post(
+                    "/dashboard/lab/start", json={"scenario": "CANARY_R1"}
+                )
+            ).status_code == 401
+            lab = await client.get("/dashboard/lab", headers=OP_HEADER)
+            assert lab.status_code == 200 and lab.json() == {"status": "DISABLED"}
             assert (await client.get("/dashboard/tasks")).status_code == 401
             assert (
                 await client.get(dashboard, headers={"Authorization": "Bearer wrong"})

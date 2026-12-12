@@ -4,10 +4,11 @@ from datetime import UTC, datetime, timedelta
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from sqlalchemy import exists, select, text
 from sqlalchemy.orm import Session, aliased
 
+from agent.dashboard_lab import ContinueRun, DashboardLab, StartRun
 from agent.repair_approval_routes import require_bearer_credential
 from agent.repair_authorization import RepairAuthorization
 from runtime.authority import Principal
@@ -291,12 +292,48 @@ def dashboard_router(
     store: PostgresRuntime, authorization: RepairAuthorization, *, proposal_seconds: int
 ):
     router = APIRouter(prefix="/dashboard")
+    lab = DashboardLab(store)
 
     async def operator(credential: Annotated[str, Depends(require_bearer_credential)]):
         try:
             return await authorization._operator(credential)
         except PermissionError as exc:
             raise HTTPException(403, "Authenticated human operator required") from exc
+
+    def require_local(request: Request) -> None:
+        if request.client is None or request.client.host not in {"127.0.0.1", "::1"}:
+            raise HTTPException(403, "Local Sandbox Host required")
+
+    @router.get("/lab")
+    async def lab_status(
+        response: Response,
+        principal: Annotated[Principal, Depends(operator)],
+        _: Annotated[None, Depends(require_local)],
+    ):
+        response.headers["Cache-Control"] = "no-store"
+        return await lab.status(principal.environments)
+
+    @router.post("/lab/start", status_code=202)
+    async def lab_start(
+        command: StartRun,
+        principal: Annotated[Principal, Depends(operator)],
+        _: Annotated[None, Depends(require_local)],
+    ):
+        return await lab.start(command, principal.environments)
+
+    @router.post("/lab/continue", status_code=202)
+    async def lab_continue(
+        command: ContinueRun,
+        principal: Annotated[Principal, Depends(operator)],
+        credential: Annotated[str, Depends(require_bearer_credential)],
+        _: Annotated[None, Depends(require_local)],
+    ):
+        async def inspect(task_id, proposal_id):
+            return await authorization.inspect_proposal(
+                task_id, proposal_id, credential=credential
+            )
+
+        return await lab.continue_run(command, principal.environments, inspect=inspect)
 
     @router.get("/tasks")
     async def tasks(
