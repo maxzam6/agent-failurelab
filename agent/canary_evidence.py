@@ -1,6 +1,7 @@
 """Shared deterministic evidence contract for diagnostic-canary handoffs."""
 
-from collections.abc import Iterable
+import json
+from collections.abc import Iterable, Sequence
 from uuid import UUID
 
 from pydantic import ValidationError
@@ -8,7 +9,8 @@ from pydantic import ValidationError
 from agent.decisions import RepairHandoff
 from runtime.authority import OperationProposal
 from runtime.preflight_capture import PreflightCapture
-from runtime.result_store import ActionLedger, Artifact
+from runtime.repair_confirmation import AttestationProposal, ConfirmationBatch
+from runtime.result_store import ActionLedger, Artifact, LedgerItem, RepairSource
 from sandbox.authority import CANARY_CONTRACTS
 from sandbox.diagnostic_canary import CANARY_STATE, canary_state_allows_operation
 from sandbox.operations import CanaryBusinessRequest
@@ -16,6 +18,15 @@ from sandbox.operations import CanaryBusinessRequest
 CANARY_CAPTURE_PRODUCER = "autonomous-canary-preflight"
 CANARY_READER = "sandbox-canary-reader"
 CANARY_INSPECT = "inspect_diagnostic_canary"
+CANARY_OBSERVATION_QUESTION = (
+    "Does the current Canary observation corroborate the Capture?"
+)
+CANARY_OBSERVATION_PENDING = (
+    "The Canary observation has not been linked to this Finding."
+)
+CANARY_OBSERVATION_RESOLVED = (
+    "The scoped Canary observation corroborates the Runtime Capture."
+)
 
 
 class CanaryEvidenceError(ValueError):
@@ -61,7 +72,6 @@ def validate_canary_handoff(
     if not handoff.finding_refs or any(
         (item := findings.get(ref)) is None
         or not item.finding.strip()
-        or item.status.partition(":")[0].strip().upper() != "RESOLVED"
         or capture_ref not in item.artifact_refs
         for ref in handoff.finding_refs
     ):
@@ -170,3 +180,121 @@ def declared_canary_risks(
             if isinstance(risk, str)
         )
     )
+
+
+def _canary_batch_candidate(source: RepairSource) -> OperationProposal | None:
+    raw = source.action.required_state.get("repair_candidate")
+    if not isinstance(raw, dict) or raw.get("operation") not in tuple(CANARY_CONTRACTS):
+        return None
+    try:
+        return OperationProposal.model_validate(raw)
+    except ValidationError as exc:
+        raise CanaryEvidenceError("CANARY_CONFIRMATION_CANDIDATE_INVALID") from exc
+
+
+def resolve_canary_observation(
+    batch: ConfirmationBatch,
+    source: RepairSource,
+    before: LedgerItem,
+    refs: Iterable[UUID],
+) -> LedgerItem | None:
+    if (
+        before.question != CANARY_OBSERVATION_QUESTION
+        or before.finding != CANARY_OBSERVATION_PENDING
+        or before.status.partition(":")[0].strip().upper()
+        not in {"OPEN", "GAP", "PARTIAL", "PENDING", "UNRESOLVED", "HYPOTHESIS"}
+    ):
+        return None
+    try:
+        candidate = _canary_batch_candidate(source)
+        if candidate is None:
+            return None
+        report = next(
+            row
+            for row in source.artifacts
+            if row.artifact_id == batch.report_artifact_id
+            and row.execution_id == batch.execution_id
+            and row.artifact_type == "CONCLUSION"
+            and row.producer_kind == "AGENT"
+            and row.artifact_id not in source.invalid_artifact_ids
+        )
+        if not isinstance(report.content, dict):
+            return None
+        readiness = report.content.get("repair_readiness")
+        if not isinstance(readiness, dict) or readiness.get("readiness") != "READY":
+            return None
+        handoff = RepairHandoff.model_validate_json(
+            json.dumps(readiness.get("proposal"))
+        )
+        current_artifacts = [
+            row
+            for row in source.artifacts
+            if row.artifact_id not in source.invalid_artifact_ids
+        ]
+        capture_ref = validate_canary_handoff(
+            handoff,
+            candidate,
+            source.ledger,
+            current_artifacts,
+            report.references,
+            task_id=batch.task_id,
+            execution_id=batch.execution_id,
+        )
+        capture = next(
+            row for row in current_artifacts if row.artifact_id == capture_ref
+        )
+        assert isinstance(capture.content, dict)
+        parsed = PreflightCapture.model_validate(
+            capture.content.get("preflight_capture")
+        )
+        if parsed.operation_fingerprint != batch.operation_fingerprint:
+            return None
+    except (CanaryEvidenceError, ValidationError, StopIteration):
+        return None
+
+    pair = set(refs)
+    if (
+        capture_ref not in before.artifact_refs
+        or len(pair) != 2
+        or capture_ref not in pair
+    ):
+        return None
+    observation = next(iter(pair - {capture_ref}))
+    if (
+        observation in before.artifact_refs
+        or observation not in report.references
+        or not any(
+            row.artifact_id == observation
+            and row.execution_id == batch.execution_id
+            and row.artifact_type == "OBSERVATION"
+            and row.producer_kind == "TOOL"
+            and row.producer_id == CANARY_READER
+            and row.source == CANARY_INSPECT
+            for row in current_artifacts
+        )
+    ):
+        return None
+    return before.model_copy(
+        update={
+            "status": "RESOLVED",
+            "finding": CANARY_OBSERVATION_RESOLVED,
+            "artifact_refs": [*before.artifact_refs, observation],
+        }
+    )
+
+
+def validate_canary_acknowledgements(
+    batch: ConfirmationBatch,
+    source: RepairSource,
+    attestations: Sequence[AttestationProposal],
+) -> None:
+    if _canary_batch_candidate(source) is None:
+        return
+    items = {item.item_id: item for item in batch.items}
+    for entry in attestations:
+        if entry.disposition == "ACKNOWLEDGED_RESIDUAL_RISK":
+            item = items.get(entry.item_id)
+            if item is None or not set(entry.evidence_refs) <= set(
+                item.related_evidence_refs
+            ):
+                raise CanaryEvidenceError("CANARY_CONFIRMATION_EVIDENCE_MISMATCH")

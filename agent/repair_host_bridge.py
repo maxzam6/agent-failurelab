@@ -21,6 +21,7 @@ from pydantic import Field, JsonValue, ValidationError, model_validator
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
+from agent.canary_evidence import CanaryEvidenceError, validate_canary_acknowledgements
 from agent.decisions import Proposal, RepairHandoff
 from agent.repair import (
     ROLLBACK_PREPARE_CONTRACT,
@@ -386,11 +387,13 @@ def verify_confirmation_in_session(
             raise BridgeRejection("CONFIRMATION_IDENTITY_STATE_MISMATCH")
 
     try:
+        if is_canary_autonomous_decision(decision):
+            validate_canary_acknowledgements(batch, source, attestations)
         store._inspect_resolutions(session, batch, source, attestations, event.event_id)
-    except (ConfirmationRejected, ValidationError) as exc:
+    except (ConfirmationRejected, ValidationError, CanaryEvidenceError) as exc:
         raise BridgeRejection(
             str(exc)
-            if isinstance(exc, ConfirmationRejected)
+            if isinstance(exc, (ConfirmationRejected, CanaryEvidenceError))
             else "CONFIRMATION_RESOLUTION_PROOF_REQUIRED"
         ) from None
     return VerifiedConfirmationEvidence(
@@ -537,8 +540,6 @@ def revalidate_prepared_in_session(
       blocker.
     """
     canary = is_canary_autonomous_decision(decision)
-    if canary and confirmation_batch_id is not None:
-        raise BridgeRejection("CANARY_CONFIRMATION_BATCH_NOT_ALLOWED")
     if confirmation_batch_id is None:
         current = preview_repair_evidence(
             source, request, decision, trusted_sources=trusted_sources
@@ -594,6 +595,22 @@ def revalidate_prepared_in_session(
             source, request, decision, trusted_sources=trusted_sources
         )
 
+    if canary:
+        pending = {
+            ref
+            for blocker in current.blockers
+            if blocker.classification == "CONFIRMATION_REQUIRED"
+            for ref in blocker.finding_refs
+        }
+        # The frozen revision inspector has independently revalidated every
+        # RESOLVED proof. Such rows no longer appear in the current pending set.
+        resolved = {
+            entry.finding_id
+            for entry in confirmation.attestations
+            if entry.disposition == "RESOLVED"
+        }
+        if pending | resolved != {item.finding_id for item in batch.items}:
+            raise BridgeRejection("CONFIRMATION_COVERAGE_INVALID")
     acknowledged = {
         entry.finding_id
         for entry in confirmation.attestations
@@ -608,7 +625,7 @@ def revalidate_prepared_in_session(
     ]
     if (
         current.blockers
-        or not current.claim_adjudication_id
+        or (not canary and not current.claim_adjudication_id)
         or not current.verified_evidence_refs
     ):
         return current, None, None, confirmation
@@ -643,6 +660,7 @@ def build_authoritative_approval_summary(
     contract = decision.effect_contract
     if (
         contract is None
+        or contract.reversible is None
         or decision.normalized_parameters is None
         or not decision.payload_hash
         or decision.risk is None

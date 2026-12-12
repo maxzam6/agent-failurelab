@@ -21,6 +21,7 @@ from pydantic import BaseModel
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from agent.canary_evidence import CanaryEvidenceError, validate_canary_acknowledgements
 from agent.repair import (
     RepairPreparation,
     RepairPrepareRequest,
@@ -70,6 +71,7 @@ from runtime.authority import (
     Principal,
 )
 from runtime.checkpoints import CheckpointStore
+from runtime.confirmation_store import ConfirmationRejected
 from runtime.permission_models import (
     AutonomyPolicy,
     ConfirmationIdentityBinding,
@@ -186,11 +188,20 @@ class TrustedConfirmationRunner:
             or context.source_ledger_revision != batch.source_ledger_revision
         ):
             raise PermissionError("CONFIRMATION_CONTEXT_BATCH_MISMATCH")
+
+        async def investigate(view: ConfirmationInput) -> Sequence[AttestationProposal]:
+            proposed = await self._handler(view)
+            try:
+                validate_canary_acknowledgements(view.batch, view.source, proposed)
+            except CanaryEvidenceError as exc:
+                raise ConfirmationRejected(str(exc)) from exc
+            return proposed
+
         await run_confirmation_turn(
             store,
             batch,
             gateway=self._gateway,
-            investigate=self._handler,
+            investigate=investigate,
         )
 
 

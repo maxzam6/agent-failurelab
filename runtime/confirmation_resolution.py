@@ -102,9 +102,11 @@ def verified_resolution(
     before: LedgerItem,
     refs: Iterable[UUID],
 ) -> LedgerItem | None:
-    """Resolve only the exact record-level proposition and its anchored evidence."""
+    """Resolve only registered propositions with deterministically anchored evidence."""
     if before.question != RECORD_QUESTION or before.finding != RECORD_PENDING:
-        return None
+        from agent.canary_evidence import resolve_canary_observation
+
+        return resolve_canary_observation(batch, source, before, refs)
     artifacts = {
         row.artifact_id: row
         for row in source.artifacts

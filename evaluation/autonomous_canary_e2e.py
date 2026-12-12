@@ -77,6 +77,10 @@ and exact resource ID. Set finding_refs to the returned item_id and evidence_ref
 to exactly one entry: the Runtime Capture Artifact UUID from the supplied JSON
 artifact_id field. Never add the separate tool observation to repair.evidence_refs
 or repair.preconditions. The report's outer evidence_refs includes both UUIDs.
+For an eligible R1 Canary Handoff, explicitly supply risk LOW_REVERSIBLE,
+approval_required false, expected_effects, and verification_plan. Include
+a MET precondition supported by the same Runtime Capture UUID. The host
+checks these fields and independently decides authorization.
 This action has no Broker claims or deployment rollback.
 Use an empty unresolved_items list when no evidence gap remains. The host will
 independently assess and authorize the repair. You only investigate and report.

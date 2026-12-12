@@ -288,6 +288,17 @@ async def test_canary_formal_autonomous_dispatch_and_independent_verification(
                     "readiness": readiness,
                     "action_type": operation,
                     "unresolved_risks": risks,
+                    "risk": "LOW_REVERSIBLE",
+                    "approval_required": False,
+                    "expected_effects": ["Change the Canary collection switch."],
+                    "verification_plan": ["Read the committed Canary state."],
+                    "preconditions": [
+                        {
+                            "check": "Canary Capture valid",
+                            "state": "MET",
+                            "evidence_refs": [capture_id],
+                        }
+                    ],
                     "target": CANARY_STATE[1],
                     "finding_refs": [items[0]["item_id"]],
                     "evidence_refs": action_refs,

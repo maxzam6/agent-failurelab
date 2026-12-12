@@ -1825,9 +1825,11 @@ class DecisionOrchestrator:
                 )
             },
             report_refs={str(ref) for ref in refs},
-            canary_validated=bool(capture_refs)
-            if self._completion_policy == "CANARY_REPORT"
-            else None,
+            action_evidence=(
+                {str(ref) for ref in capture_refs}
+                if self._completion_policy == "CANARY_REPORT"
+                else None
+            ),
         )
         if reviewed:
             if checked["readiness"] != "READY" and (

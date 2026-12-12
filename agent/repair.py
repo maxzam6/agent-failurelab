@@ -62,31 +62,8 @@ def assess_repair(
     findings: dict[str, set[str]],
     observations: set[str],
     report_refs: set[str],
-    canary_validated: bool | None = None,
+    action_evidence: set[str] | None = None,
 ) -> dict[str, JsonValue]:
-    if canary_validated is not None:
-        ready = (
-            canary_validated and not plan.unresolved_risks and plan.readiness == "READY"
-        )
-        readiness = (
-            "READY"
-            if ready
-            else ("BLOCKED" if plan.readiness == "BLOCKED" else "NOT_READY")
-        )
-        checks = []
-        if plan.unresolved_risks:
-            checks.append("UNRESOLVED_SAFETY_RISKS")
-        if readiness != plan.readiness:
-            checks.append("DECLARED_READINESS_NOT_CONFIRMED")
-        return {
-            "declared_readiness": plan.readiness,
-            "readiness": readiness,
-            "checks": checks,
-            "finding_refs": [str(ref) for ref in plan.finding_refs],
-            "proposal": plan.model_dump(mode="json"),
-            "execution_state": "NOT_APPLICABLE",
-            "recovery_status": "NOT_APPLICABLE",
-        }
     evidence = {str(ref) for ref in plan.evidence_refs}
     finding_ids = {str(ref) for ref in plan.finding_refs}
     if not finding_ids:
@@ -97,7 +74,8 @@ def assess_repair(
         checks.append("ACTION_OR_TARGET_UNSPECIFIED")
     if not finding_ids or not finding_ids <= findings.keys():
         checks.append("FINDING_LINK_MISSING")
-    if not evidence or not evidence <= observations & linked & report_refs:
+    admissible = observations if action_evidence is None else action_evidence
+    if not evidence or not evidence <= admissible & linked & report_refs:
         checks.append("OBSERVATION_NOT_LINKED_IN_FINDING_AND_REPORT")
     if not plan.preconditions or any(
         check.state != "MET"
@@ -457,7 +435,7 @@ async def prepare_repair(
         result.claim_verdicts = []
         result.next_required_action = "REASSESS_SOURCE"
     elif (
-        material is not None
+        (material is not None or is_canary_autonomous_decision(result.authority))
         and result.blockers
         and all(b.classification == "CONFIRMATION_REQUIRED" for b in result.blockers)
     ):
@@ -480,7 +458,7 @@ async def _publish_confirmation(
     store: PostgresRuntime,
     result: RepairPreparation,
     source: RepairSource,
-    material: ClaimMaterial,
+    material: ClaimMaterial | None,
 ) -> RepairPreparation:
     request = result.request
     pending = {
@@ -495,7 +473,7 @@ async def _publish_confirmation(
     assert fingerprint is not None
     hard_claim_findings = {
         claim.finding_id
-        for claim in material.claims
+        for claim in (material.claims if material is not None else ())
         if claim.predicate in REQUIRED_PREDICATES
     }
     items = [
@@ -687,20 +665,41 @@ def _prepare_from_report(
             continue
         result.blockers.append(PrepareBlocker(code=code, artifact_refs=[ref]))
 
-    if is_canary_autonomous_decision(result.authority):
-        _check_canary_preconditions(result, handoff, source, report)
-        return None
-
+    canary = is_canary_autonomous_decision(result.authority)
     available = [artifact for artifact in source.artifacts if trusted(artifact)]
-    analyses = _check_rollback_preconditions(
-        result,
-        (by_id[ref] for ref in result.verified_evidence_refs),
-        available,
-    )
+    analyses: dict[UUID, SchemaVerification | ParserComparison] = {}
+    if canary:
+        _check_canary_preconditions(result, handoff, source, report)
+    else:
+        analyses = _check_rollback_preconditions(
+            result,
+            (by_id[ref] for ref in result.verified_evidence_refs),
+            available,
+        )
+    scope_rows = by_id
+    scope_observations = available
+    if canary:
+        scope_rows = {
+            ref: row
+            for ref, row in by_id.items()
+            if row.execution_id == request.investigation_execution_id
+            and ref not in source.invalid_artifact_ids
+        }
+        # Scope expansion is a relevance signal. It grants no trust to the
+        # Broker observation as evidence for the Canary action itself.
+        scope_observations = [
+            row
+            for row in scope_rows.values()
+            if row.artifact_type == "OBSERVATION"
+            and row.producer_kind == "TOOL"
+            and row.producer_id == SANDBOX_PRODUCER
+        ]
     action_findings = set(result.finding_refs) | _broker_scope_findings(
-        available, by_id
+        scope_observations, scope_rows
     )
     decisive = {ref for check in result.preconditions for ref in check.evidence_refs}
+    if canary:
+        decisive.update(result.verified_evidence_refs)
     for item in source.ledger.items:
         status = item.status.partition(":")[0].strip().upper()
         selected = item.item_id in result.finding_refs
@@ -709,6 +708,22 @@ def _prepare_from_report(
         )
         if relevant:
             action_findings.add(item.item_id)
+            if canary:
+                invalid = {
+                    ref
+                    for ref in item.artifact_refs
+                    if ref in source.invalid_artifact_ids
+                    or ref not in by_id
+                    or by_id[ref].execution_id != request.investigation_execution_id
+                }
+                if invalid:
+                    result.blockers.append(
+                        PrepareBlocker(
+                            code="ACTION_FINDING_EVIDENCE_INVALID",
+                            artifact_refs=sorted(invalid),
+                            finding_refs=[item.item_id],
+                        )
+                    )
         unresolved = status in {"GAP", "OPEN", "PENDING", "UNRESOLVED", "PARTIAL"}
         if selected and not unresolved and status not in {"RESOLVED", "HYPOTHESIS"}:
             result.blockers.append(
@@ -726,6 +741,8 @@ def _prepare_from_report(
                     finding_refs=[item.item_id],
                 )
             )
+    if canary:
+        return None
     return ClaimMaterial(
         handoff.claims, analyses, set(result.verified_evidence_refs), action_findings
     )
@@ -738,6 +755,20 @@ def _check_canary_preconditions(
     report: Artifact,
 ) -> None:
     request = result.request
+    try:
+        bound = OperationProposal.model_validate(
+            source.action.required_state.get("repair_candidate")
+        )
+    except ValidationError:
+        result.blockers.append(PrepareBlocker(code="CANARY_CANDIDATE_UNAVAILABLE"))
+        return
+    if (bound.target, bound.operation, bound.parameters) != (
+        request.candidate.target,
+        request.candidate.operation,
+        request.candidate.parameters,
+    ):
+        result.blockers.append(PrepareBlocker(code="HANDOFF_CANDIDATE_MISMATCH"))
+        return
     if declared_canary_risks(
         source.artifacts, report.producer_id, request.investigation_execution_id
     ):
@@ -767,6 +798,20 @@ def _check_canary_preconditions(
         )
     except CanaryEvidenceError as exc:
         result.blockers.append(PrepareBlocker(code=str(exc)))
+        return
+    checked = assess_repair(
+        handoff,
+        findings={
+            str(item.item_id): {str(evidence) for evidence in item.artifact_refs}
+            for item in source.ledger.items
+            if item.finding.strip()
+        },
+        observations=set(),
+        report_refs={str(evidence) for evidence in report.references},
+        action_evidence={str(ref)},
+    )
+    if checked["readiness"] != "READY":
+        result.blockers.append(PrepareBlocker(code="CANARY_REPORT_NOT_READY"))
         return
     if not result.blockers:
         result.preconditions.append(
