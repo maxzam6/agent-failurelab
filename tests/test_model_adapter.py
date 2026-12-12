@@ -394,3 +394,54 @@ async def test_output_at_token_limit_uses_provider_finish_reason(
         assert result == TruncatedModelOutput(finish_reason)
         assert response["adapter_result"] == "TRUNCATED"
         assert response["selected_proposal_id"] is None
+
+
+def test_model_context_preserves_const_repair_candidate_and_baseline_capture():
+    from agent.model_context import model_context
+
+    projected = model_context(
+        {
+            "action": {
+                "required_state": {
+                    "service_id": "order-event-consumer",
+                    "repair_candidate": {
+                        "operation": "ROLLBACK_DEPLOYMENT",
+                        "target": {
+                            "environment_id": "final-e2e-isolated",
+                            "resource_type": "DEPLOYMENT",
+                            "resource_id": "order-event-consumer",
+                        },
+                    },
+                }
+            },
+            "baseline_capture": {"artifact_ref": "capture-1"},
+            "tools": [
+                {
+                    "name": "read_broker_record",
+                    "description": "Read broker record",
+                    "input_schema": {
+                        "required": ["service_id", "topic"],
+                        "properties": {
+                            "service_id": {"const": "broker-simulator"},
+                            "topic": {"const": "order-events"},
+                        },
+                    },
+                }
+            ],
+            "ledger": {"revision": 0, "items": []},
+        }
+    )
+    assert projected["repair_candidate"] == {
+        "operation": "ROLLBACK_DEPLOYMENT",
+        "target": {
+            "environment_id": "final-e2e-isolated",
+            "resource_type": "DEPLOYMENT",
+            "resource_id": "order-event-consumer",
+        },
+    }
+    assert "repair_candidate" not in projected["action"]["required_state"]
+    assert projected["baseline_capture"] == {"artifact_ref": "capture-1"}
+    assert projected["tools"][0]["constraints"] == {
+        "service_id": {"const": "broker-simulator"},
+        "topic": {"const": "order-events"},
+    }

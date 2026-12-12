@@ -76,7 +76,10 @@ class CallTool(Proposal):
     type: Literal["CALL_TOOL"]
     tool_name: Name
     arguments: Annotated[dict[str, JsonValue], Field(max_length=16)]
-    expansion: ScopeExpansion | None = None
+    expansion: ScopeExpansion | None = Field(
+        default=None,
+        description="For a cross-service call, use an eligible Ledger item UUID, a trigger and a recovery reason.",
+    )
     refresh_reason: ShortText | None = Field(
         default=None,
         description="For a metrics re-read, state why an earlier snapshot is insufficient.",
@@ -145,7 +148,10 @@ class RepairPrecondition(Proposal):
 class RepairHandoff(Proposal):
     readiness: Literal["NOT_READY", "READY", "BLOCKED", "HUMAN_APPROVAL_REQUIRED"]
     action_type: Name | None = None
-    target: ShortText | None = None
+    target: ShortText | None = Field(
+        default=None,
+        description="Exact resource ID. If repair_candidate is present, copy its target.resource_id verbatim.",
+    )
     finding_refs: Refs = Field(default_factory=list)
     claims: list[RepairClaim] = Field(
         default_factory=list, max_length=24, exclude_if=lambda value: not value

@@ -20,7 +20,13 @@ from datetime import datetime
 from typing import Literal, Protocol
 from uuid import UUID, uuid5
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, model_validator
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    ValidationError,
+    model_validator,
+)
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
@@ -33,11 +39,13 @@ from runtime.permission_models import PermissionState
 from runtime.preflight_capture import PreflightCapture, ResourceState
 from runtime.read_receipt import Digest, source_digest
 from runtime.service import PostgresRuntime
+from sandbox.execution_evidence import CommittedReceipt
 from sandbox.verification_contract import (
     CONTRACT_VERSION,
     OBSERVER_VERSION,
     Check,
     Verdict,
+    downstream_and_scope,
     postconditions,
 )
 from sandbox.verification_observer import Observation
@@ -510,6 +518,98 @@ class IndependentExecutionVerifier:
         return receipt
 
     @staticmethod
+    def _live_sandbox_checks(
+        contract: EffectContract,
+        capture: PreflightCapture,
+        observation: Observation,
+        exec_receipt: ExecutionReceipt,
+    ) -> tuple[Check, ...]:
+        """Verify authoritative Sandbox business receipt and bounded downstream chain."""
+        matching_ops = [
+            op
+            for op in observation.operations
+            if op.operation_id == exec_receipt.execution_id
+        ]
+        if len(observation.operations) != 1 or len(matching_ops) != 1:
+            return (
+                Check(
+                    name="BUSINESS_EXECUTION_RECEIPT",
+                    status="FAIL",
+                    expected={"count": 1, "operation_id": str(exec_receipt.execution_id)},
+                    actual={
+                        "total_operations": len(observation.operations),
+                        "matching_operations": len(matching_ops),
+                    },
+                ),
+            )
+        op = matching_ops[0]
+        if (
+            op.idempotency_key != str(exec_receipt.execution_id)
+            or op.payload_hash != exec_receipt.operation_fingerprint
+            or op.state != "COMMITTED"
+            or op.receipt is None
+        ):
+            return (
+                Check(
+                    name="BUSINESS_EXECUTION_RECEIPT",
+                    status="FAIL",
+                    expected={
+                        "state": "COMMITTED",
+                        "payload_hash": exec_receipt.operation_fingerprint,
+                    },
+                    actual={
+                        "state": op.state,
+                        "payload_hash": op.payload_hash,
+                        "has_receipt": op.receipt is not None,
+                    },
+                ),
+            )
+        try:
+            committed = CommittedReceipt.model_validate(op.receipt)
+        except ValidationError:
+            return (
+                Check(
+                    name="BUSINESS_EXECUTION_RECEIPT",
+                    status="FAIL",
+                    expected="VALID_COMMITTED_RECEIPT",
+                    actual="INVALID_RECEIPT_SCHEMA",
+                ),
+            )
+
+        receipt_check = Check(
+            name="BUSINESS_EXECUTION_RECEIPT",
+            status="PASS",
+            expected="COMMITTED",
+            actual=op.state,
+        )
+        primary_events = [
+            ev
+            for ev in observation.events
+            if ev.operation_id == exec_receipt.execution_id
+            and ev.source == "sandbox.operations"
+        ]
+        if len(primary_events) != 1:
+            return (
+                receipt_check,
+                Check(
+                    name="PRIMARY_DEPLOYMENT_CHANGE_EVENT",
+                    status="FAIL",
+                    expected=1,
+                    actual=len(primary_events),
+                ),
+            )
+        scope_check, chain_check = downstream_and_scope(
+            contract,
+            capture,
+            observation,
+            exec_receipt.execution_id,
+            committed.attempt_id,
+            primary_events[0].event_id,
+            committed,
+        )
+        return (receipt_check, scope_check, chain_check)
+
+    @staticmethod
     def _stage_and_position(
         verdict: Verdict, *, simulated: bool
     ) -> tuple[Literal["VERIFIED", "FAILED", "MANUAL_ESCALATION"], str]:
@@ -686,6 +786,13 @@ class IndependentExecutionVerifier:
                 reason = "VERIFICATION_COVERAGE_MISMATCH"
             else:
                 checks = postconditions(contract, capture, observation)
+                if not obs_response.simulated:
+                    checks = (
+                        *checks,
+                        *self._live_sandbox_checks(
+                            contract, capture, observation, exec_receipt
+                        ),
+                    )
                 if any(check.status == "FAIL" for check in checks):
                     failed_names = [
                         check.name for check in checks if check.status == "FAIL"

@@ -102,6 +102,7 @@ LOGS_TOOL = "query_service_logs"
 HEALTH_TOOL = "get_service_health"
 DEPLOYMENTS_TOOL = "get_deployment_history"
 BROKER_SCHEMA_REJECTION = "EVENT_SCHEMA_REJECTED"
+BASELINE_CAPTURE_QUESTION = "What baseline state was captured for consumer rollback?"
 
 
 def _write_ack_unknown(error: BaseException) -> bool:
@@ -292,6 +293,7 @@ class DecisionOrchestrator:
         )
         if initial_skill is not None and self.selected_skill is None:
             raise ValueError("The trusted initial Skill must be registered.")
+        self._baseline_capture: tuple[Artifact, PreflightCapture] | None = None
         self._artifact_refs: list[UUID] = []
         self._observation_refs: dict[UUID, str] = {}
         self._observations: list[Artifact] = []
@@ -305,6 +307,177 @@ class DecisionOrchestrator:
         self._lease_lock = asyncio.Lock()
         self.finalized = False
         self.stopping = False
+
+    def bind_baseline_capture(
+        self, artifact: Artifact, *, trusted_producer_id: str
+    ) -> None:
+        """Declare the host-selected persisted Capture for this investigation only."""
+        if (
+            self._baseline_capture is not None
+            or artifact.execution_id != self.lease.execution_id
+            or artifact.artifact_type != "OBSERVATION"
+            or artifact.source != "capture"
+            or artifact.producer_kind != "RUNTIME"
+            or artifact.producer_id != trusted_producer_id
+            or not isinstance(artifact.content, dict)
+        ):
+            raise ValueError(
+                "Expected one Runtime baseline Observation from this execution."
+            )
+        capture = PreflightCapture.model_validate(
+            artifact.content.get("preflight_capture")
+        )
+        if (
+            capture.task_id != self.scope.task_id
+            or capture.target.resource_id != self._service_id
+            or capture.target.resource_type != "DEPLOYMENT"
+            or capture.contract_id != "sandbox.consumer-rollback"
+        ):
+            raise ValueError("Baseline Capture does not match the investigation scope.")
+        self._baseline_capture = (artifact.model_copy(deep=True), capture)
+
+    async def check_baseline_capture_binding(
+        self, required_state: Mapping[str, JsonValue] | None = None
+    ) -> None:
+        """Enforce an explicit host declaration before using model decisions."""
+        if required_state is None:
+            action = await self.store.get_action_node(
+                task_id=self.scope.task_id,
+                plan_version_id=self.scope.plan_version_id,
+                action_node_id=self.scope.action_node_id,
+            )
+            required_state = action.required_state
+        if "baseline_capture_artifact_id" not in required_state:
+            return
+
+        declared = required_state["baseline_capture_artifact_id"]
+        try:
+            ref = UUID(declared) if isinstance(declared, str) else None
+        except ValueError:
+            ref = None
+        if ref is None:
+            raise DecisionRejected(
+                "BASELINE_CAPTURE_BINDING_INVALID",
+                "Action must declare a valid baseline_capture_artifact_id.",
+            )
+        if self._baseline_capture is None:
+            raise DecisionRejected(
+                "BASELINE_CAPTURE_BINDING_REQUIRED",
+                "Host must bind the declared Baseline Capture before investigation.",
+            )
+        artifact, _ = self._baseline_capture
+        if ref == artifact.artifact_id:
+            rows = await self.store.list_artifacts(
+                task_id=self.scope.task_id,
+                action_node_id=self.scope.action_node_id,
+                execution_id=self.scope.execution_id,
+                artifact_ids=(ref,),
+                valid_only=True,
+            )
+            if rows == [artifact]:
+                return
+        raise DecisionRejected(
+            "BASELINE_CAPTURE_BINDING_INVALID",
+            "Host binding must match the declared and valid Baseline Capture in this execution.",
+        )
+
+    async def baseline_capture_context(
+        self, ledger: ActionLedger
+    ) -> dict[str, JsonValue] | None:
+        if self._baseline_capture is None:
+            return None
+        artifact, capture = self._baseline_capture
+        candidates = [
+            item
+            for item in ledger.items
+            if item.status.strip().upper() != "OBSOLETE"
+            and _question_key(item.question) == _question_key(BASELINE_CAPTURE_QUESTION)
+        ]
+        evidence_refs = {
+            ref
+            for item in candidates
+            for ref in item.artifact_refs
+            if ref != artifact.artifact_id
+        }
+        broker_refs: set[UUID] = set()
+        if evidence_refs:
+            broker_sources = BROKER_ANALYSES | {BROKER_RECORD_TOOL}
+            rows = await self.store.list_artifacts(
+                task_id=self.scope.task_id,
+                action_node_id=self.scope.action_node_id,
+                artifact_ids=tuple(evidence_refs),
+            )
+            broker_refs = {
+                row.artifact_id for row in rows if row.source in broker_sources
+            }
+        mixed_ids = {
+            item.item_id
+            for item in candidates
+            if broker_refs.intersection(item.artifact_refs)
+        }
+        linked: list[JsonValue] = [
+            str(item.item_id)
+            for item in candidates
+            if item.item_id not in mixed_ids
+            and item.finding.strip()
+            and artifact.artifact_id in item.artifact_refs
+        ]
+        if mixed_ids:
+            finding_instruction = (
+                "For each item_id in mixed_finding_ids, use UPDATE_LEDGER with UPDATE to remove Broker references "
+                "only, including the original record and its analyses. Preserve the original Capture artifact_ref "
+                "and all other valid baseline evidence. Keep Broker evidence in separate Findings. After cleanup, "
+                "reuse an existing clean Finding that already links the Capture if available. Otherwise, UPDATE "
+                "an existing finding_ids item to link the original Capture. ADD a Baseline Finding only when "
+                "finding_ids is empty. Select one valid Baseline Finding for the handoff."
+            )
+        elif linked:
+            finding_instruction = "Reuse an item from linked_finding_ids. Do not ADD another Baseline Finding."
+        elif candidates:
+            finding_instruction = (
+                "Use UPDATE_LEDGER with UPDATE on an existing finding_ids item_id. "
+                "Describe the captured deployment state, retain baseline evidence already cited, "
+                "and add the original artifact_ref to artifact_refs. Do not ADD another Baseline Finding."
+            )
+        else:
+            finding_instruction = (
+                "If a Baseline Finding already cites this Capture under a different question, "
+                "use UPDATE_LEDGER with UPDATE on its existing item_id and copy finding_question "
+                "verbatim into changes.question. Do not ADD a replacement. Otherwise, use "
+                "UPDATE_LEDGER with ADD once and copy finding_question verbatim into ADD.question. "
+                "Do not rephrase it or add words. Describe the captured deployment state in finding "
+                "and put the original artifact_ref in artifact_refs. Other Findings may use "
+                "natural-language questions."
+            )
+        return {
+            "artifact_ref": str(artifact.artifact_id),
+            "artifact_type": artifact.artifact_type,
+            "source": artifact.source,
+            "producer_kind": artifact.producer_kind,
+            "producer_id": artifact.producer_id,
+            "purpose": "Captured rollback baseline state, separate from Broker and causal findings.",
+            "captured_deployment": next(
+                (
+                    state.state
+                    for state in capture.resource_states
+                    if state.resource == capture.target
+                ),
+                {},
+            ),
+            "deployment_eligible": capture.deployment_eligible,
+            "finding_question": BASELINE_CAPTURE_QUESTION,
+            "finding_ids": [str(item.item_id) for item in candidates],
+            "linked_finding_ids": linked,
+            "mixed_finding_ids": [
+                str(item.item_id) for item in candidates if item.item_id in mixed_ids
+            ],
+            "instruction": (
+                f"Before closing a rollback evidence handoff, {finding_instruction} "
+                "Select the Baseline Finding in repair.finding_refs and cite the same Artifact ID "
+                "in the report and repair.evidence_refs. Keep the Capture separate from Broker "
+                "Claim Findings and preserve historical evidence."
+            ),
+        }
 
     async def renew_lease(self) -> bool:
         # A committed finish releases the lease. Wait until its outcome has been
@@ -1657,8 +1830,109 @@ class DecisionOrchestrator:
             }
         return {"repair_readiness": checked}
 
+    async def _check_bound_baseline_link(
+        self,
+        decision: Complete,
+        ledger: ActionLedger,
+        persisted_ledger: ActionLedger,
+        rows: Mapping[UUID, Artifact],
+    ) -> None:
+        handoff = decision.repair
+        if self._baseline_capture is None or handoff is None:
+            return
+        artifact, _ = self._baseline_capture
+        ref = artifact.artifact_id
+        if not (
+            handoff.readiness in {"READY", "HUMAN_APPROVAL_REQUIRED"}
+            or handoff.claims
+            or ref in handoff.evidence_refs
+            or BROKER_ANALYSES.issubset(self._observation_refs.values())
+        ):
+            return
+        [stored] = await self._artifacts([ref], valid_only=True)
+        if stored != artifact:
+            raise DecisionRejected(
+                "HANDOFF_BASELINE_CAPTURE_INVALID",
+                "The host-bound Capture no longer matches the persisted Runtime Observation.",
+            )
+        selected = set(handoff.finding_refs)
+        claim_findings = {claim.finding_id for claim in handoff.claims}
+        linked: set[UUID] = set()
+        misplaced: set[UUID] = set()
+        question_corrections: list[JsonValue] = []
+        persisted_ids = {item.item_id for item in persisted_ledger.items}
+        broker_sources = BROKER_ANALYSES | {BROKER_RECORD_TOOL}
+        for item in ledger.items:
+            if (
+                item.status.strip().upper() == "OBSOLETE"
+                or ref not in item.artifact_refs
+            ):
+                continue
+            if (
+                not item.finding.strip()
+                or item.item_id in claim_findings
+                or any(
+                    rows[evidence].source in broker_sources
+                    for evidence in item.artifact_refs
+                )
+            ):
+                misplaced.add(item.item_id)
+                continue
+            if _question_key(item.question) == _question_key(BASELINE_CAPTURE_QUESTION):
+                linked.add(item.item_id)
+                continue
+            misplaced.add(item.item_id)
+            if item.item_id in persisted_ids:
+                question_corrections.append(
+                    {
+                        "item_id": str(item.item_id),
+                        "field": "question",
+                        "actual_question": item.question,
+                        "expected_question": BASELINE_CAPTURE_QUESTION,
+                    }
+                )
+        missing: list[JsonValue] = []
+        if not linked & selected:
+            missing.append("selected_baseline_finding.artifact_refs")
+        if ref not in decision.evidence_refs:
+            missing.append("evidence_refs")
+        if ref not in handoff.evidence_refs:
+            missing.append("repair.evidence_refs")
+        if missing or misplaced:
+            message = (
+                "Use a separate baseline Finding and cite the same Capture in the report "
+                "and Handoff. Select that Finding and remove the Capture from unrelated Findings."
+            )
+            if question_corrections:
+                message = (
+                    "Baseline Finding question does not match the required wording. For each "
+                    "item_id in baseline_question_corrections, use UPDATE_LEDGER with UPDATE and "
+                    "copy expected_question verbatim into changes.question on that item_id. "
+                    "Keep the original Capture reference. Do not ADD a replacement or duplicate Finding. "
+                    "Select the corrected Finding in repair.finding_refs."
+                )
+            raise DecisionRejected(
+                "BASELINE_CAPTURE_NOT_LINKED",
+                message,
+                output={
+                    "baseline_capture": await self.baseline_capture_context(
+                        persisted_ledger
+                    ),
+                    "ledger_revision": persisted_ledger.revision,
+                    "missing_links": missing,
+                    **(
+                        {"baseline_question_corrections": question_corrections}
+                        if question_corrections
+                        else {}
+                    ),
+                    "misplaced_finding_ids": [
+                        str(item) for item in sorted(misplaced & persisted_ids)
+                    ],
+                },
+            )
+
     async def _check_complete_evidence(
-        self, decision: Complete, ledger: ActionLedger
+        self, decision: Complete, ledger: ActionLedger, persisted_ledger: ActionLedger
     ) -> frozenset[UUID]:
         active = {
             item.item_id: item
@@ -1721,6 +1995,7 @@ class DecisionOrchestrator:
             )
         if not rollback:
             return frozenset()
+        await self._check_bound_baseline_link(decision, ledger, persisted_ledger, rows)
         scoped = {
             ref
             for ref, row in rows.items()
@@ -1799,6 +2074,7 @@ class DecisionOrchestrator:
         # Confirm ownership against the database before evaluating evidence; final writes recheck fencing.
         if not await self.renew_lease():
             raise ActionWriterConflict("Execution is stopping.")
+        await self.check_baseline_capture_binding()
         evidence = await self._artifacts(decision.evidence_refs, valid_only=True)
         if self._completion_policy == "CORRELATION" and not verify_consumer_regression(
             evidence, self._service_id, self._tool_stores.keys()
@@ -1822,7 +2098,7 @@ class DecisionOrchestrator:
                     "required_distinct_sources": 2,
                 },
             )
-        ledger = await self.read_ledger()
+        persisted_ledger = ledger = await self.read_ledger()
         try:
             update = None
             if decision.ledger_patch is not None:
@@ -1833,7 +2109,9 @@ class DecisionOrchestrator:
                     update={"revision": ledger.revision + 1, "items": update.items}
                 )
             self._check_broker_handoff(ledger, decision.evidence_refs)
-            captures = await self._check_complete_evidence(decision, ledger)
+            captures = await self._check_complete_evidence(
+                decision, ledger, persisted_ledger
+            )
             content = self._diagnosis_content(decision, ledger)
             if isinstance(content, DecisionResult):
                 return content

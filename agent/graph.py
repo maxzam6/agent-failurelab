@@ -116,6 +116,7 @@ class _Loop:
         )
         if len(executions) != 1 or executions[0].execution_status != "RUNNING":
             raise RuntimeError("Expected one running execution.")
+        await self.agent.check_baseline_capture_binding(action.required_state)
         if os.getenv("REVIEWER_ENABLED") == "1":
             from agent.active_review import ActiveReview
 
@@ -158,6 +159,9 @@ class _Loop:
             self.stop = "CLOSING_BUDGET_EXHAUSTED"
             return {}
         ledger = await self._tracked(self.agent.read_ledger())
+        baseline_capture = await self._tracked(
+            self.agent.baseline_capture_context(ledger)
+        )
         if self.agent.stopping:
             return {}
         if self.closing:
@@ -176,6 +180,7 @@ class _Loop:
             ],
             "budget": budget.remaining(),
             "investigation_progress": progress,
+            "baseline_capture": baseline_capture,
             "selected_skill": self.agent.selected_skill.model_dump(mode="json")
             if self.agent.selected_skill
             else None,
@@ -187,7 +192,14 @@ class _Loop:
             "request the stored result by cache_ref or ARTIFACTS by artifact ID. "
             "Use service_health and deployments_seen for observations already gathered. "
             "Leave optional page limit unset unless needed. For a new service, "
-            "set expansion.item_id from scope.expansion_item_ids and give a short reason. "
+            "set expansion.item_id from investigation_progress.scope.expansion_item_ids. "
+            "Before read_broker_record: read Consumer logs, then UPDATE_LEDGER with an OPEN "
+            "item whose artifact_refs contain the current log Observation ID. Use that item's "
+            "eligible UUID from investigation_progress.scope.expansion_item_ids. In arguments set "
+            "service_id=broker-simulator, topic=order-events, and the observed partition and offset. "
+            "Put expansion beside arguments with item_id, trigger CHANGES_RECOMMENDATION or "
+            "CONTRADICTORY_EVIDENCE, and a reason explaining how this record could change recovery. "
+            "Use order-event-consumer for Consumer reads. Logs do not replace the original record. "
             "Describe a single snapshot with values and source timestamps, without "
             "claiming a trend or stall duration. Keep leading causes conditional and "
             "do not rule out untested explanations. "

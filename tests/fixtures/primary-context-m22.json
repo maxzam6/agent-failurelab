@@ -58,10 +58,10 @@
   },
   "representative": {
     "input": {
-      "task_goal": "订单投影落后",
+      "task_goal": "\u8ba2\u5355\u6295\u5f71\u843d\u540e",
       "action": {
         "action_type": "DIAGNOSE",
-        "goal": "订单投影落后",
+        "goal": "\u8ba2\u5355\u6295\u5f71\u843d\u540e",
         "description": "Read-only alert investigation.",
         "required_state": {},
         "preconditions": [],
@@ -333,8 +333,8 @@
     },
     "expected_digest": "c324c9a655b16b8d502f8e9b726806b639a6fcbff49a42a51290c023f4168f09"
   },
-  "investigator_guidance": "27406151a2754cdecacf8cd11d75362777625e151e946b24290dae1e2906132c",
-  "operational_guidance": "555ec131bbb8f9aa5c82669cf60c54f9ff6cd6088da4a701080ef56109131880",
-  "tools_digest": "61d284b114eb7e603f6b739207eef210ec812d940c19cd43ebed6284bcd9855f",
-  "closing_digest": "2e27f5098d1dfb691b5a4641dec1d0d503ad058419a68b8c0afb0151c5c536ee"
+  "investigator_guidance": "45a60ec36a914521e808d8f00263ba8506d98cbcdeda5c3c5265a9be7c0d3993",
+  "operational_guidance": "38d308474c049a2e6d4d9d054a8c7f7c3e86563f65d9a11ec61858984986587d",
+  "tools_digest": "ac2133bca977c880ee72ba4e5940de224477abeafca9fb9a2d06ad71401eed42",
+  "closing_digest": "7c2f1e43ed71121b09726ae938f0a75cbfd51cf264421daa26b7cf49141d78f6"
 }

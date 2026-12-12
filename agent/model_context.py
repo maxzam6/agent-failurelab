@@ -38,7 +38,12 @@ def _tool_catalog(value: object) -> list[dict[str, object]]:
             for field, definition in properties.items()
             if (
                 limits := _pick(
-                    _mapping(definition), "minimum", "maximum", "format", "enum"
+                    _mapping(definition),
+                    "minimum",
+                    "maximum",
+                    "format",
+                    "enum",
+                    "const",
                 )
             )
         }
@@ -125,16 +130,44 @@ def model_context(context: dict[str, object]) -> dict[str, object]:
     closing = context.get("closing")
     skill = _mapping(context.get("selected_skill"))
     logs = _rows(progress.get("log_coverage"))
+    action = _mapping(context.get("action"))
+    required_state = _mapping(action.get("required_state"))
+    candidate = _mapping(required_state.get("repair_candidate"))
+    operation = candidate.get("operation")
+    target = _pick(
+        _mapping(candidate.get("target")),
+        "resource_type",
+        "resource_id",
+        "environment_id",
+    )
+    if "repair_candidate" in required_state:
+        action = {
+            **action,
+            "required_state": {
+                key: value
+                for key, value in required_state.items()
+                if key != "repair_candidate"
+            },
+        }
     return {
+        **({"action": action} if context.get("action") is not None else {}),
+        **(
+            {"repair_candidate": {"operation": operation, "target": target}}
+            if isinstance(operation, str)
+            and operation
+            and len(target) == 3
+            and all(isinstance(value, str) and value for value in target.values())
+            else {}
+        ),
         **_pick(
             context,
             "task_goal",
-            "action",
             "now",
             "budget",
             "constraints",
             "closing",
             "evidence_rules",
+            "baseline_capture",
             "pending_ledger_repair",
             "schema_feedback",
             "reviewer_feedback",
