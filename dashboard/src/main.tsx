@@ -7,6 +7,7 @@ type Lab = {
   scenario?: "CANARY_R1" | "ROLLBACK_R3";
   status: string;
   reason?: string;
+  usage?: { requests: number; input_tokens: number; output_tokens: number };
   proposal?: { task_id: string; proposal_id: string; expires_at: string };
 };
 type Activity = { id: string; at: string; kind: string; actor?: string; detail: Record<string, unknown> };
@@ -67,8 +68,8 @@ function App() {
           request<Task[]>("/dashboard/tasks"),
           request<Lab>("/dashboard/lab"),
         ]);
-        if (!controller.signal.aborted) setLab(session);
         if (controller.signal.aborted) return;
+        setLab(session);
         setTasks(list);
         const id = selected || list[0]?.task_id;
         if (id && !selected) { setSelected(id); return; }
@@ -117,7 +118,6 @@ function App() {
     setNotice("");
     try {
       setLab(await api<Lab>("/dashboard/lab/start", token, { scenario: lab.scenario }));
-      setNotice("Real model run started.");
     } catch (err) {
       setNotice((err as Error).message);
     } finally {
@@ -141,9 +141,9 @@ function App() {
           lab?.proposal?.proposal_id === proposal.binding.proposal_id && lab.proposal.task_id === task.task_id) {
         try {
           setLab(await api<Lab>("/dashboard/lab/continue", token, { grant_id: result.grant_id }));
-          setNotice("Approved · isolated execution and verification started.");
+          setNotice("Proposal approved. Follow execution in the timeline.");
         } catch (err) {
-          setNotice("Approved · execution did not start: " + (err as Error).message);
+          setNotice("Approved · check execution status before taking further action. " + (err as Error).message);
         }
       }
       setReason("");
@@ -175,6 +175,9 @@ function App() {
         </div>
         {lab?.scenario ? <>
           <p className="muted">{lab.scenario === "CANARY_R1" ? "R1 · Restore Canary collection" : "R3 · Version Regression rollback"}</p>
+          {lab.usage && <p className="muted" aria-live="polite">
+            {lab.usage.requests} model calls · {lab.usage.input_tokens.toLocaleString()} input tokens · {lab.usage.output_tokens.toLocaleString()} output tokens
+          </p>}
           {lab.status === "READY" && <button className="mt-3" disabled={busy} onClick={() => void startRun()}>Start real model</button>}
           {lab.status === "AWAITING_APPROVAL" && lab.proposal && <button className="mt-3" onClick={() => {
             setSelected(lab.proposal!.task_id); setReason(""); setNotice("");

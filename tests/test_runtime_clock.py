@@ -4,7 +4,7 @@ import asyncio
 import json
 import os
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
 
@@ -197,7 +197,11 @@ async def test_isolated_clock_pool_is_shared_by_concurrent_runtimes(
         assert {row.observation["instance"] for row in events} == {str(clock.instance)}
         assert {row.observation["health"] for row in events} == {"HEALTHY"}
         assert state.health == "HEALTHY"
-        assert state.watermark.isoformat() == events[-1].observation["utc"]
+        # PostgreSQL renders timestamptz in the session zone. The journal uses UTC.
+        assert state.watermark is not None
+        assert (
+            state.watermark.astimezone(UTC).isoformat() == events[-1].observation["utc"]
+        )
 
 
 def export(sessions, case, *, faults=(), actions=None, complete=(), raw=None):

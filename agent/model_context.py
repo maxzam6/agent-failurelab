@@ -166,13 +166,20 @@ def model_context(context: dict[str, object]) -> dict[str, object]:
             "budget",
             "constraints",
             "closing",
-            "evidence_rules",
             "baseline_capture",
             "pending_ledger_repair",
             "schema_feedback",
             "reviewer_feedback",
             "authorized_service_ids",
             "authorized_group_ids",
+        ),
+        **(
+            {
+                "evidence_rules": "Compare the Capture with investigation_progress.canary_observation. "
+                "Only the latter records a successful tool read. Preserve conflicts and missing evidence."
+            }
+            if progress.get("completion_policy") == "CANARY_REPORT"
+            else _pick(context, "evidence_rules")
         ),
         **({"tools": _tool_catalog(context.get("tools"))} if not closing else {}),
         **(
@@ -224,6 +231,7 @@ def model_context(context: dict[str, object]) -> dict[str, object]:
                 "scope",
                 "unresolved_item_ids",
                 "broker_evidence_refs",
+                "canary_observation",
             ),
             "log_coverage": [
                 entry

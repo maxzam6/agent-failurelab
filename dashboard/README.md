@@ -17,3 +17,11 @@ Start a dedicated local Host on a newly provisioned PostgreSQL 17.11 Sandbox wit
 Once the page shows **READY**, click **Start real model**. A run reserves that Sandbox profile once. For R3, use **Review R3 proposal** and the original **Approve** or **Reject** actions. An approval from this Dashboard continues with the formal Grant, the existing Dispatcher and independent verification. An expired Proposal or uncertain execution requires a new decision outside the run.
 
 The artifact directory holds run traces and worker logs. A fresh database is required for another run.
+
+## Interpreting a run
+
+The Host and worker use the same isolated database. When both variables are set, `RUNTIME_DATABASE_URL` takes precedence over `DATABASE_URL`. The model credential is only passed to the investigation worker.
+
+For R1, the dashboard shows reported request and token counts as the run progresses. A completed run needs matching execution and independent verification receipts, scope and checkpoint. A missing response can mean a write already committed. Check the operation, checkpoint and recovery record before considering any further action. The Host will not retry the write.
+
+For R3, approving a proposal and completing execution are separate events. The dashboard checks the approval against the current grant, operation fingerprint, capture and ledger revision before launching the pinned executor. After a lost response, check the task timeline and receipts before acting.

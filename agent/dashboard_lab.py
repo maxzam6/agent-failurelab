@@ -12,10 +12,12 @@ from typing import Literal
 from uuid import UUID
 
 from fastapi import HTTPException
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import AwareDatetime, BaseModel, ConfigDict, ValidationError
 from sqlalchemy import make_url, text
 from sqlalchemy.exc import ArgumentError
 
+from gateway.execution_receipts import ExecutionReceipt
+from gateway.independent_verifier import VerificationReceipt
 from gateway.sandbox_adapter import ISOLATED_DB_PATTERN, is_isolated_sandbox_engine
 from runtime.models import PermissionStateRow
 from runtime.permission_models import PermissionState
@@ -42,14 +44,19 @@ class ProposalSummary(BaseModel):
     capture_artifact_id: UUID
     operation_fingerprint: str
     ledger_revision: int
-    expires_at: datetime
+    expires_at: AwareDatetime
 
 
 class DashboardLab:
     def __init__(self, store: PostgresRuntime):
         self.store = store
+        # All workers, including the Canary CLI which only reads DATABASE_URL,
+        # must share the exact database the Host validates.
+        self.database_url = (
+            os.getenv("RUNTIME_DATABASE_URL") or os.getenv("DATABASE_URL") or ""
+        )
         self.profile = os.getenv("FAILURELAB_DASHBOARD_SCENARIO")
-        self.environment = os.getenv("FAILURELAB_ENVIRONMENT_ID")
+        self.environment = os.getenv("FAILURELAB_ENVIRONMENT_ID", "").strip() or None
         root = os.getenv("FAILURELAB_DASHBOARD_RUNS")
         self.root = Path(root).resolve() if root else None
         self.running: asyncio.Task[None] | None = None
@@ -61,9 +68,12 @@ class DashboardLab:
             raise HTTPException(
                 409, "Configure an isolated artifact directory outside the worktree"
             )
-        url = make_url(
-            os.getenv("RUNTIME_DATABASE_URL") or os.getenv("DATABASE_URL") or ""
-        )
+        try:
+            url = make_url(self.database_url)
+        except (ArgumentError, ValueError) as exc:
+            raise HTTPException(
+                409, "Configure a local isolated Sandbox database"
+            ) from exc
         if not url.database or not ISOLATED_DB_PATTERN.fullmatch(url.database):
             raise HTTPException(409, "Configure a fresh isolated Sandbox database")
         scenario: Scenario = (
@@ -77,7 +87,8 @@ class DashboardLab:
         if not path.is_file():
             return {}
         try:
-            return json.loads(path.read_text(encoding="utf-8"))
+            data = json.loads(path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
         except (ValueError, OSError):
             return {}
 
@@ -106,6 +117,64 @@ class DashboardLab:
         except (KeyError, TypeError, ValidationError):
             return None
 
+    @classmethod
+    def _canary_verified(cls, artifacts: Path) -> bool:
+        # A summary flag alone must never display an independently verified run.
+        try:
+            receipt = ExecutionReceipt.model_validate_json(
+                (artifacts / "execution-receipt.json").read_bytes()
+            )
+            verification = VerificationReceipt.model_validate_json(
+                (artifacts / "verification-receipt.json").read_bytes()
+            )
+        except (OSError, ValidationError):
+            return False
+        checkpoint = cls._load(artifacts / "checkpoint.json")
+        scope = cls._load(artifacts / "scope.json")
+        return (
+            receipt.digest_valid()
+            and not receipt.simulated
+            and not receipt.external_authority.simulated
+            and receipt.external_authority.authority_status == "COMMITTED"
+            and receipt.outcome_status == "SUCCEEDED"
+            and receipt.operation == "RESTORE_CANARY_COLLECTION"
+            and verification.digest_valid()
+            and not verification.simulated
+            and verification.infrastructure_status == "LIVE_VERIFIED"
+            and verification.verdict == "VERIFIED"
+            and bool(verification.checks)
+            and all(check.status == "PASS" for check in verification.checks)
+            and verification.execution_receipt_id == receipt.receipt_id
+            and verification.executor_actor_id == receipt.executor.actor_id
+            and checkpoint.get("stage") == "VERIFIED"
+            and checkpoint.get("attempt_id") == str(receipt.attempt_id)
+            and checkpoint.get("ledger_revision") == receipt.ledger_revision
+            and checkpoint.get("proposal_version") == receipt.proposal_version
+            and checkpoint.get("verification_id") == str(verification.verification_id)
+            and checkpoint.get("receipt_id") == str(receipt.receipt_id)
+            and scope.get("task_id") == str(receipt.task_id)
+            and scope.get("execution_id") == str(receipt.investigation_execution_id)
+            and scope.get("capture_artifact_id") == str(receipt.capture_artifact_id)
+            and all(
+                getattr(receipt, field) == getattr(verification, field)
+                and checkpoint.get(field) == str(getattr(receipt, field))
+                for field in (
+                    "task_id",
+                    "checkpoint_id",
+                    "execution_id",
+                    "proposal_id",
+                    "grant_id",
+                    "permit_id",
+                    "operation_fingerprint",
+                    "capture_artifact_id",
+                    "capture_digest",
+                    "investigation_execution_id",
+                    "plan_version_id",
+                    "action_node_id",
+                )
+            )
+        )
+
     def view(self, environments: tuple[str, ...]) -> dict:
         if not self.environment or self.environment not in environments:
             return {"status": "DISABLED"}
@@ -115,9 +184,36 @@ class DashboardLab:
             return {"status": "DISABLED"}
         state = self._load(folder / "state.json")
         status = state.get("status", "READY" if not folder.exists() else "STOPPED")
+        reason = state.get("reason")
+        if (
+            not isinstance(status, str)
+            or status
+            not in {"READY", "RUNNING", "AWAITING_APPROVAL", "VERIFIED", "STOPPED"}
+            or (status == "READY" and folder.exists())
+        ):
+            status, reason = "STOPPED", "REVIEW_RUN_ARTIFACTS"
+        if not isinstance(reason, str):
+            reason = None
         if status == "RUNNING" and (self.running is None or self.running.done()):
-            status = "STOPPED"
-        proposal = self._proposal(folder)
+            status, reason = "STOPPED", "RUN_INTERRUPTED_CHECK_RECEIPTS"
+        proposal = self._proposal(folder) if scenario == "ROLLBACK_R3" else None
+        if status == "AWAITING_APPROVAL" and proposal is None:
+            status, reason = "STOPPED", "PROPOSAL_UNAVAILABLE"
+        metrics = {}
+        if scenario == "CANARY_R1" and folder.exists():
+            artifacts = folder / "artifacts"
+            usage = self._load(artifacts / "provider-usage.json")
+            fields = ("requests", "input_tokens", "output_tokens")
+            if all(type(usage.get(key)) is int and usage[key] >= 0 for key in fields):
+                metrics["usage"] = {key: usage[key] for key in fields}
+            if status == "VERIFIED" and not self._canary_verified(artifacts):
+                status, reason = "STOPPED", "REVIEW_VERIFICATION_RECEIPTS"
+            if (
+                status == "STOPPED"
+                and self._load(artifacts / "dispatch.json").get("status")
+                == "UNKNOWN_OUTCOME"
+            ):
+                reason = "Execution outcome unknown. Check the Sandbox and receipts manually before any further action."
         if (
             status == "AWAITING_APPROVAL"
             and proposal
@@ -127,24 +223,30 @@ class DashboardLab:
         return {
             "scenario": scenario,
             "status": status,
-            "reason": state.get("reason"),
+            "reason": reason,
+            **metrics,
             "proposal": proposal,
         }
 
     async def status(self, environments: tuple[str, ...]) -> dict:
         result = self.view(environments)
+        if result["status"] == "AWAITING_APPROVAL":
+            proposal = result["proposal"]
+
+            state = await self._permissions(proposal.task_id)
+            approval = (
+                state.proposal_authorizations.get(proposal.proposal_id)
+                if state
+                else None
+            )
+            decision = approval.status if approval else None
+            if decision in ("REJECTED", "INVALIDATED", "APPROVED"):
+                return {**result, "status": decision}
         if result["status"] != "READY":
             return result
         try:
             scenario, _, database = self.configuration()
-            if not os.getenv("DEEPSEEK_API_KEY"):
-                raise HTTPException(
-                    409, "DeepSeek credentials are not configured on the Host"
-                )
-            if scenario == "ROLLBACK_R3":
-                self.command("PREPARE")
-                self.command("EXECUTE")
-            await self._database_preflight(scenario, database)
+            await self._preflight(scenario, database)
         except HTTPException as exc:
             return {**result, "status": "BLOCKED", "reason": exc.detail}
         return result
@@ -170,9 +272,7 @@ class DashboardLab:
         def check(session):
             session.execute(text("SET TRANSACTION READ ONLY"))
             engine = session.get_bind()
-            url = make_url(
-                os.getenv("RUNTIME_DATABASE_URL") or os.getenv("DATABASE_URL") or ""
-            )
+            url = make_url(self.database_url)
             actual = engine.url
             if (
                 not is_isolated_sandbox_engine(engine)
@@ -213,7 +313,7 @@ class DashboardLab:
 
         await self.store._run(check)
 
-    def _environment(self) -> dict[str, str]:
+    def _environment(self, *, continuation: bool = False) -> dict[str, str]:
         # Allow only runtime settings and OS essentials; approval credentials
         # are owned by the formal Host process.
         allowed = {
@@ -227,8 +327,6 @@ class DashboardLab:
             "LOCALAPPDATA",
             "PATHEXT",
             "COMSPEC",
-            "DATABASE_URL",
-            "RUNTIME_DATABASE_URL",
             "RUNTIME_LEASE_SECONDS",
             "RUNTIME_STATEMENT_TIMEOUT_MS",
             "RUNTIME_LOCK_TIMEOUT_MS",
@@ -243,7 +341,10 @@ class DashboardLab:
         env = {
             key: value for key, value in os.environ.items() if key.upper() in allowed
         }
-        if key := os.getenv("DEEPSEEK_API_KEY"):
+        env["DATABASE_URL"] = env["RUNTIME_DATABASE_URL"] = self.database_url
+        if self.environment:
+            env["FAILURELAB_ENVIRONMENT_ID"] = self.environment
+        if not continuation and (key := os.getenv("DEEPSEEK_API_KEY", "").strip()):
             env["OPENAI_API_KEY"] = key
         env.update(
             OPENAI_MODEL="deepseek-flash",
@@ -266,27 +367,34 @@ class DashboardLab:
     ) -> None:
         self._save(folder, "RUNNING")
 
+        env = self._environment(continuation=continuation)
+
         def invoke() -> tuple[str, str | None]:
             logname = "execution.log" if continuation else "model.log"
             with (folder / logname).open("xb") as log:
                 result = subprocess.run(
                     [sys.executable, "-B", *args],
                     cwd=WORKTREE,
-                    env=self._environment(),
+                    env=env,
                     stdout=log,
                     stderr=subprocess.STDOUT,
                     timeout=180,
                     check=False,
                 )
             if result.returncode:
-                return "STOPPED", "RUNNER_EXITED"
+                return (
+                    "STOPPED",
+                    "CHECK_EXECUTION_RECEIPTS" if continuation else "RUNNER_EXITED",
+                )
             if continuation:
                 verification = self._load(folder / "verification.json")
                 if verification.get("status") == "LIVE_VERIFIED":
                     return "VERIFIED", None
                 return "STOPPED", "REVIEW_EXECUTION_RECEIPTS"
-            if self._proposal(folder):
-                return "AWAITING_APPROVAL", None
+            if self.profile == "ROLLBACK_R3":
+                if self._proposal(folder):
+                    return "AWAITING_APPROVAL", None
+                return "STOPPED", "PROPOSAL_UNAVAILABLE"
             manifest = self._load(folder / "artifacts" / "run-manifest.json")
             if manifest.get("run_status") == "LIVE_VERIFIED":
                 return "VERIFIED", None
@@ -295,11 +403,36 @@ class DashboardLab:
         async def run() -> None:
             try:
                 status, reason = await asyncio.to_thread(invoke)
+            except subprocess.TimeoutExpired:
+                status, reason = "STOPPED", "RUNNER_TIMEOUT_CHECK_RECEIPTS"
             except (OSError, subprocess.SubprocessError):
-                status, reason = "STOPPED", "RUNNER_FAILED_OR_TIMED_OUT"
+                status, reason = "STOPPED", "RUNNER_FAILED"
             self._save(folder, status, reason)
 
         self.running = asyncio.create_task(run())
+
+    async def _preflight(self, scenario: Scenario, database: str) -> str:
+        if not os.getenv("DEEPSEEK_API_KEY", "").strip():
+            raise HTTPException(
+                409, "DeepSeek credentials are not configured on the Host"
+            )
+        if scenario == "CANARY_R1" and self.environment != "autonomous-canary-isolated":
+            raise HTTPException(409, "Use the Canary acceptance environment")
+        if scenario == "ROLLBACK_R3":
+            self.command("PREPARE")
+            self.command("EXECUTE")
+        try:
+            if await asyncio.to_thread(self._git, "status", "--porcelain=v1"):
+                raise HTTPException(
+                    409, "Commit local source changes before running live"
+                )
+            sha = await asyncio.to_thread(self._git, "rev-parse", "HEAD")
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise HTTPException(
+                409, "Unable to validate the local Git checkout"
+            ) from exc
+        await self._database_preflight(scenario, database)
+        return sha
 
     async def start(self, cmd: StartRun, environments: tuple[str, ...]) -> dict:
         if self.environment not in environments:
@@ -309,18 +442,9 @@ class DashboardLab:
             raise HTTPException(409, "Scenario does not match this Host")
         if folder.exists():
             raise HTTPException(409, "This isolated run has already been started")
-        if not os.getenv("DEEPSEEK_API_KEY"):
-            raise HTTPException(
-                409, "DeepSeek credentials are not configured on the Host"
-            )
-        if await asyncio.to_thread(self._git, "status", "--porcelain=v1"):
-            raise HTTPException(409, "Commit local source changes before running live")
-        sha = await asyncio.to_thread(self._git, "rev-parse", "HEAD")
-        await self._database_preflight(scenario, db)
+        sha = await self._preflight(scenario, db)
         output = str(folder / "artifacts")
         if scenario == "CANARY_R1":
-            if self.environment != "autonomous-canary-isolated":
-                raise HTTPException(409, "Use the Canary acceptance environment")
             args = [
                 "-m",
                 "evaluation.autonomous_canary_e2e",
@@ -330,7 +454,6 @@ class DashboardLab:
                 sha,
             ]
         else:
-            self.command("EXECUTE")
             args = [
                 str(self.command("PREPARE")),
                 "--isolated-db",
@@ -349,33 +472,40 @@ class DashboardLab:
         self._launch(folder, args)
         return self.view(environments)
 
-    async def _approved_grant(self, proposal: ProposalSummary) -> UUID | None:
+    async def _permissions(self, task_id: UUID) -> PermissionState | None:
         def query(session):
             session.execute(text("SET TRANSACTION READ ONLY"))
-            row = session.get(PermissionStateRow, proposal.task_id)
+            row = session.get(PermissionStateRow, task_id)
             if row is None:
                 return None
-            state = PermissionState.model_validate(row.state)
-            approval = state.proposal_authorizations.get(proposal.proposal_id)
-            if (
-                approval is None
-                or approval.status != "APPROVED"
-                or not approval.grant_id
-            ):
-                return None
-            grant = state.grants.get(approval.grant_id)
-            if (
-                grant is None
-                or grant.status != "ACTIVE"
-                or grant.used
-                or grant.repair_proposal != approval.binding
-                or grant.human_approval_id != approval.approval_id
-                or grant.expires_at <= datetime.now(UTC)
-            ):
-                return None
-            return grant.grant_id
+            return PermissionState.model_validate_json(json.dumps(row.state))
 
         return await self.store._run(query)
+
+    async def _approved_grant(self, proposal: ProposalSummary) -> UUID | None:
+        state = await self._permissions(proposal.task_id)
+        if state is None:
+            return None
+        approval = state.proposal_authorizations.get(proposal.proposal_id)
+        if approval is None or approval.status != "APPROVED" or not approval.grant_id:
+            return None
+        grant = state.grants.get(approval.grant_id)
+        if (
+            grant is None
+            or grant.status != "ACTIVE"
+            or grant.used
+            or not approval.approval_id
+            or grant.grant_id != approval.grant_id
+            or grant.task_id != proposal.task_id
+            or grant.capture_artifact_id != proposal.capture_artifact_id
+            or grant.fingerprint != proposal.operation_fingerprint
+            or grant.scope.proposal.target.environment_id != self.environment
+            or grant.repair_proposal != approval.binding
+            or grant.human_approval_id != approval.approval_id
+            or grant.expires_at <= datetime.now(UTC)
+        ):
+            return None
+        return grant.grant_id
 
     async def continue_run(
         self, cmd: ContinueRun, environments: tuple[str, ...], *, inspect
@@ -393,7 +523,16 @@ class DashboardLab:
         inspected = await inspect(proposal.task_id, proposal.proposal_id)
         if inspected["status"] != "APPROVED":
             raise HTTPException(409, "The formal Host has not approved this Proposal")
-        if await self._approved_grant(proposal) != cmd.grant_id:
+        binding = inspected.get("proposal", {}).get("capture_binding")
+        if (
+            not isinstance(binding, dict)
+            or binding.get("task_id") != str(proposal.task_id)
+            or binding.get("capture_artifact_id") != str(proposal.capture_artifact_id)
+            or binding.get("operation_fingerprint") != proposal.operation_fingerprint
+            or binding.get("ledger_revision") != proposal.ledger_revision
+            or binding.get("environment_id") != self.environment
+            or await self._approved_grant(proposal) != cmd.grant_id
+        ):
             raise HTTPException(409, "Grant does not match the approved Proposal")
         script = self.command("EXECUTE")
         try:

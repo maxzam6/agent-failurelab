@@ -5,6 +5,8 @@ from datetime import timedelta
 from uuid import UUID, uuid4
 
 import pytest
+from alembic.config import Config
+from alembic.script import ScriptDirectory
 from clock_timeline import TEST_UTC, clock_for
 from sqlalchemy import Connection, Engine, event, select, text
 from sqlalchemy.exc import DBAPIError, IntegrityError
@@ -116,9 +118,19 @@ async def test_schema_and_migration(
         assert set(tables) == {table.name for table in Base.metadata.tables.values()}
         assert len(tables) == 13
         assert "execution_checkpoints" in tables
+        migrations = ScriptDirectory.from_config(Config("alembic.ini"))
+        assert conn.scalars(text("SELECT version_num FROM alembic_version")).all() == [
+            migrations.get_current_head()
+        ]
         assert (
-            conn.scalar(text("SELECT version_num FROM alembic_version"))
-            == "0008_execution_checkpoints"
+            conn.scalar(
+                text(
+                    "SELECT is_nullable FROM information_schema.columns "
+                    "WHERE table_schema='sandbox' AND table_name='diagnostic_canary' "
+                    "AND column_name='pause_reason'"
+                )
+            )
+            == "NO"
         )
     contract: ResultStore = runtime
     assert contract is runtime

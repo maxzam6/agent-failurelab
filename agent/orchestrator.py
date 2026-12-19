@@ -12,6 +12,8 @@ from sqlalchemy.exc import DBAPIError, IntegrityError, SQLAlchemyError
 
 from agent.budget import ExecutionBudget
 from agent.canary_evidence import (
+    CANARY_INSPECT,
+    CANARY_READER,
     CanaryEvidenceError,
     declared_canary_risks,
     validate_canary_handoff,
@@ -501,7 +503,54 @@ class DecisionOrchestrator:
             action_node_id=self.scope.action_node_id,
         )
 
+    def _canary_read(self, evidence: list[Artifact]) -> dict[str, JsonValue] | None:
+        """Project a persisted tool observation, never the candidate or Capture."""
+        for row in reversed(evidence):
+            data = row.content
+            if (
+                row.execution_id == self.lease.execution_id
+                and row.artifact_type == "OBSERVATION"
+                and row.producer_kind == "TOOL"
+                and row.producer_id == CANARY_READER
+                and row.producer_id in self._tool_stores
+                and row.source == CANARY_INSPECT
+                and isinstance(data, dict)
+                and data.get("service_id") == self._service_id
+                and "error_code" not in data
+            ):
+                return {
+                    "artifact_ref": str(row.artifact_id),
+                    **{
+                        key: data.get(key)
+                        for key in (
+                            "service_id",
+                            "environment_id",
+                            "collection_enabled",
+                            "pause_reason",
+                            "generation",
+                            "sample_count",
+                            "completeness",
+                        )
+                    },
+                }
+        return None
+
     def investigation_progress(self, ledger: ActionLedger) -> dict[str, JsonValue]:
+        if self._completion_policy == "CANARY_REPORT":
+            observation = self._canary_read(self._observations)
+            # A limited report can describe a mismatch. READY still requires the
+            # independent comparison against the bound Capture at submission.
+            return {
+                "completion_policy": self._completion_policy,
+                "report_ready": observation is not None,
+                "evidence_floor": "CANARY_OBSERVED" if observation else "NOT_YET_MET",
+                "canary_observation": observation,
+                "unresolved_item_ids": [
+                    str(item.item_id)
+                    for item in ledger.items
+                    if _unresolved_ledger_item(item)
+                ],
+            }
         match = consumer_regression_match(
             self._observations, self._service_id, self._tool_stores.keys()
         )
@@ -1574,6 +1623,13 @@ class DecisionOrchestrator:
     async def _prepare_ledger_update(
         self, patch: LedgerPatch, ledger: ActionLedger
     ) -> LedgerUpdate:
+        if self._completion_policy == "CANARY_REPORT" and not self._canary_read(
+            self._observations
+        ):
+            raise DecisionRejected(
+                "CANARY_OBSERVATION_REQUIRED",
+                "Read inspect_diagnostic_canary before writing a Finding. A Capture alone cannot confirm the current state.",
+            )
         trace_event(
             "ledger_patch_proposed",
             patch=patch.model_dump(mode="json", exclude_unset=True),
@@ -2180,14 +2236,8 @@ class DecisionOrchestrator:
                     "required_distinct_sources": 2,
                 },
             )
-        if self._completion_policy == "CANARY_REPORT" and not any(
-            row.artifact_type == "OBSERVATION"
-            and row.producer_kind == "TOOL"
-            and row.producer_id in self._tool_stores
-            and row.source == "inspect_diagnostic_canary"
-            and isinstance(row.content, dict)
-            and row.content.get("service_id") == self._service_id
-            for row in evidence
+        if self._completion_policy == "CANARY_REPORT" and not self._canary_read(
+            evidence
         ):
             raise DecisionRejected(
                 "CANARY_OBSERVATION_REQUIRED",

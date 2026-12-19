@@ -59,31 +59,26 @@ from sandbox.simulation import seed_stage1
 ENVIRONMENT = "autonomous-canary-isolated"
 PRODUCER = CANARY_CAPTURE_PRODUCER
 LIMITS = ExecutionLimits()
-PROMPT = """Investigate the Sandbox diagnostic canary from the trusted, current
-preflight observation below. Call inspect_diagnostic_canary only when no successful
-observation is available. Once it succeeds, use that evidence to determine whether
-collection is disabled and which
-registered repair applies. This observation is already persisted. Its Artifact
-UUID is the only required action evidence.
-
-Create a RESOLVED Ledger Finding with the actual observation and its Artifact
-UUID in artifact_refs, using UPDATE_LEDGER. Wait for the returned Finding item_id.
-Submit COMPLETE with both the capture UUID and the tool observation UUID in report evidence_refs, plus a structured repair Handoff.
-Use READY only when the trusted Capture and current observation agree and the
-operation is eligible. A FAULT_INJECTION pause reason identifies the known seeded
-cause; do not infer historical causes from the current switch. Keep genuine
-unresolved risks. For an eligible action, use the supplied operation
-and exact resource ID. Set finding_refs to the returned item_id and evidence_refs
-to exactly one entry: the Runtime Capture Artifact UUID from the supplied JSON
-artifact_id field. Never add the separate tool observation to repair.evidence_refs
-or repair.preconditions. The report's outer evidence_refs includes both UUIDs.
-For an eligible R1 Canary Handoff, explicitly supply risk LOW_REVERSIBLE,
-approval_required false, expected_effects, and verification_plan. Include
-a MET precondition supported by the same Runtime Capture UUID. The host
-checks these fields and independently decides authorization.
-This action has no Broker claims or deployment rollback.
-Use an empty unresolved_items list when no evidence gap remains. The host will
-independently assess and authorize the repair. You only investigate and report.
+PROMPT = """Read-only Canary investigation. Make one decision per turn.
+1. The JSON below is a Runtime Capture, not a tool read. First CALL_TOOL
+inspect_diagnostic_canary with arguments {}. If evidence is unavailable, YIELD
+with the dependency. Never infer the current switch from the requested action.
+2. Compare the persisted canary_observation to the Capture for the same service,
+environment, generation, collection_enabled and pause_reason. Do not repeat
+the read. On a complete match, UPDATE_LEDGER at the current revision with a
+concise RESOLVED Finding citing both artifact_id and the observation artifact_ref.
+Use the returned item_id for repair.finding_refs. Update an existing Finding
+instead of duplicating it. On missing or conflicting evidence, disclose the
+gap and use NOT_READY or BLOCKED. Preserve all unresolved risks.
+3. COMPLETE.evidence_refs includes both UUIDs. For repair.evidence_refs and
+each repair.preconditions[].evidence_refs use only the Capture artifact_id.
+READY requires agreement, no unresolved risks, and an eligible operation.
+RESTORE requires a disabled switch with FAULT_INJECTION or COMPENSATION.
+PAUSE requires an enabled switch with reason NONE and a verified prior restore
+checked by the Host. Do not infer historical causes. For an eligible R1 action,
+copy operation to action_type and target verbatim, include a MET precondition,
+risk LOW_REVERSIBLE, approval_required false, expected_effects, verification_plan
+and next_step. The Host independently decides authorization. Keep text short.
 """
 
 
@@ -431,6 +426,10 @@ async def run_canary(
             task_id, ready.checkpoint.checkpoint_id, auto_retry=False
         )
         _save(output, "recovery.json", recovery.decision.model_dump(mode="json"))
+        _save(output, "checkpoint.json", recovery.checkpoint.model_dump(mode="json"))
+        raise RuntimeError(
+            f"Dispatch stopped: manual reconciliation required ({recovery.decision.reason})"
+        )
     if dispatched.status != "VERIFICATION_PENDING":
         raise RuntimeError(f"Dispatch stopped: {dispatched.status} {dispatched.reason}")
     verified = await infra.verifier.verify(
@@ -446,44 +445,6 @@ async def run_canary(
     ):
         raise RuntimeError(f"Independent verification stopped: {verified.reason}")
     return verified
-
-
-def _progressive_model(prompt, model_for_prompt):
-    """Show which investigation step already succeeded before asking the next turn."""
-    models = {"read": model_for_prompt(prompt)}
-    observed = None
-
-    async def decide(context):
-        nonlocal observed
-        result = context.get("last_result")
-        if (
-            isinstance(result, dict)
-            and result.get("decision_type") == "CALL_TOOL"
-            and result.get("status") == "SUCCEEDED"
-        ):
-            output = result.get("output")
-            if isinstance(output, dict) and isinstance(output.get("artifact_ref"), str):
-                observed = output["artifact_ref"]
-        ledger = context.get("ledger")
-        items = ledger.get("items", []) if isinstance(ledger, dict) else []
-        if observed is None:
-            return await models["read"](context)
-        phase = "report" if items else "finding"
-        if phase not in models:
-            next_step = (
-                "The Ledger already contains the Finding. Use its current item_id in a COMPLETE report."
-                if items
-                else "The Ledger is empty. Record the observed disabled state with UPDATE_LEDGER now."
-            )
-            models[phase] = model_for_prompt(
-                prompt
-                + "\n\nThe initial Canary read has already succeeded. "
-                + f"Tool observation Artifact ID: {observed}. Do not repeat a successful read. "
-                + next_step
-            )
-        return await models[phase](context)
-
-    return decide
 
 
 def main():
@@ -541,11 +502,8 @@ def main():
                     sessions,
                     clock_sessions,
                     args.output_dir,
-                    lambda prompt: _progressive_model(
-                        prompt,
-                        lambda phase_prompt: openai_decider(
-                            phase_prompt, on_usage=record_usage
-                        ),
+                    lambda prompt: openai_decider(
+                        prompt, on_usage=record_usage, canary=True
                     ),
                 )
             )

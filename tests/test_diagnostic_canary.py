@@ -8,7 +8,9 @@ from clock_timeline import clock_for
 from sqlalchemy import func, select, update
 
 from agent.canary_evidence import CanaryEvidenceError, validate_canary_handoff
+from agent.dashboard_lab import DashboardLab
 from agent.decisions import RepairHandoff
+from agent.model_context import model_context
 from evaluation import autonomous_canary_e2e
 from evaluation.autonomous_canary_e2e import run_canary
 from gateway.sandbox_adapter import SandboxExecutionAdapter
@@ -216,6 +218,8 @@ def test_canary_storage_restore_replay_and_compensation(database):
     "mode",
     [
         "success",
+        "lost_after_commit",
+        "premature_finding",
         "stale",
         "unknown",
         "risk",
@@ -242,6 +246,51 @@ async def test_canary_formal_autonomous_dispatch_and_independent_verification(
         def decide(context):
             nonlocal observation, report_count
             previous = context.get("last_result")
+
+            projected = model_context(context)
+            progress = projected["investigation_progress"]
+            assert isinstance(progress, dict)
+            if mode == "premature_finding":
+                assert not progress["report_ready"]
+                assert context["ledger"]["revision"] == 0
+                if previous:
+                    assert previous["error"]["code"] == "CANARY_OBSERVATION_REQUIRED"
+                    return {
+                        "type": "YIELD",
+                        "reason": "Awaiting evidence",
+                        "wait_for": "EXTERNAL_EVIDENCE",
+                        "unresolved_items": ["Read needed"],
+                    }
+                return {
+                    "type": "UPDATE_LEDGER",
+                    "base_revision": 0,
+                    "operations": [
+                        {
+                            "type": "ADD",
+                            "question": "Is collection disabled?",
+                            "finding": "Capture only.",
+                            "status": "RESOLVED",
+                            "artifact_refs": [capture_id],
+                        }
+                    ],
+                }
+            assert progress["report_ready"] is bool(previous)
+            assert "read_broker_record" not in str(projected["evidence_rules"])
+            if previous:
+                observed = progress["canary_observation"]
+                assert observed["generation"] == (
+                    0 if operation == RESTORE_CANARY_COLLECTION else 1
+                )
+                assert observed["collection_enabled"] is (
+                    operation == PAUSE_CANARY_COLLECTION
+                )
+                assert observed["pause_reason"] == (
+                    "NONE" if observed["collection_enabled"] else "FAULT_INJECTION"
+                )
+                assert observed["sample_count"] == observed["generation"]
+                assert observed["artifact_ref"] == (
+                    observation or previous["output"]["artifact_ref"]
+                )
             if observation is None:
                 if not previous:
                     return {
@@ -353,8 +402,34 @@ async def test_canary_formal_autonomous_dispatch_and_independent_verification(
         monkeypatch.setattr(SandboxExecutionAdapter, "execute", lose_outcome)
 
     settings = DatabaseSettings(engine.url.render_as_string(hide_password=False))
+    if mode == "lost_after_commit":
+        execute = SandboxExecutionAdapter.execute
+
+        async def lose_response(self, intent):
+            attempts.append(intent.attempt_id)
+            await execute(self, intent)
+            raise TimeoutError("Lost the response after committing the operation")
+
+        monkeypatch.setattr(SandboxExecutionAdapter, "execute", lose_response)
+
+        with pytest.raises(RuntimeError, match="manual reconciliation required"):
+            await run_canary(settings, sessions, sessions, output, create_model)
+        assert len(attempts) == 1
+        recovery = json.loads((output / "recovery.json").read_text())
+        assert not recovery["converged"] and not recovery["retried"]
+        assert recovery["reason"] == "AUTONOMOUS_REDISPATCH_FORBIDDEN"
+        assert (
+            json.loads((output / "checkpoint.json").read_text())["stage"] == "BLOCKED"
+        )
+        assert not (output / "verification-receipt.json").exists()
+        with sessions.begin() as session:
+            assert read_canary(session) == (True, 1, "NONE")
+            assert session.scalar(select(func.count()).select_from(operations)) == 1
+            assert session.scalar(select(func.count()).select_from(samples)) == 1
+        return
     if mode != "success":
         message = {
+            "premature_finding": "Investigation stopped: YIELD",
             "stale": "Autonomous authorization stopped",
             "unknown": "Dispatch stopped",
             "risk": "Prepare stopped",
@@ -381,6 +456,14 @@ async def test_canary_formal_autonomous_dispatch_and_independent_verification(
         return
 
     result = await run_canary(settings, sessions, sessions, output, create_model)
+    assert DashboardLab._canary_verified(output)
+    checkpoint = output / "checkpoint.json"
+    original = checkpoint.read_bytes()
+    checkpoint.write_text(
+        json.dumps({**json.loads(original), "receipt_id": str(uuid4())})
+    )
+    assert not DashboardLab._canary_verified(output)
+    checkpoint.write_bytes(original)
     permit_result = AuthorizationResult.model_validate_json(
         (output / "permit.json").read_text()
     )

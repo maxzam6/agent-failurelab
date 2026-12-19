@@ -4,18 +4,25 @@ import json
 import os
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any, Literal
 
 from langchain_core.language_models import LanguageModelInput
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langchain_core.messages.ai import UsageMetadata
 from langchain_openai import ChatOpenAI
+from pydantic import Field
 
 from agent.decisions import (
+    CallTool,
     ClosingEnvelope,
+    Complete,
     DecisionEnvelope,
+    Proposal,
     ReviewedClosing,
     ReviewedEnvelope,
+    Unresolved,
+    UpdateLedger,
+    Yield,
 )
 from agent.model_context import model_context
 from agent.nodes.investigate import (
@@ -164,16 +171,33 @@ def _compact_schema(value: Any) -> Any:
     return value
 
 
+class _WaitForRead(Proposal):
+    type: Literal["YIELD"]
+    reason: str = Field(min_length=1, max_length=1000, pattern=r"\S")
+    unresolved_items: Unresolved
+    wait_for: Literal["EXTERNAL_EVIDENCE", "DEPENDENCY_RECOVERY"]
+
+
+class _CanaryRead(Proposal):
+    decision: Annotated[CallTool | _WaitForRead, Field(discriminator="type")]
+
+
+class _CanaryAssessment(Proposal):
+    decision: Annotated[UpdateLedger | Complete | Yield, Field(discriminator="type")]
+
+
 def _decision_tool(
     envelope: type[DecisionEnvelope]
     | type[ClosingEnvelope]
     | type[ReviewedEnvelope]
-    | type[ReviewedClosing],
+    | type[ReviewedClosing]
+    | type[_CanaryRead]
+    | type[_CanaryAssessment],
     *,
     repair_claims: bool = False,
 ) -> dict[str, Any]:
     parameters = envelope.model_json_schema()
-    if not repair_claims:
+    if not repair_claims and "RepairHandoff" in parameters["$defs"]:
         # Preserve the historical provider schema for previously configured callers.
         definitions = parameters["$defs"]
         definitions["RepairHandoff"]["properties"].pop("claims", None)
@@ -205,40 +229,54 @@ def openai_decider(
     *,
     on_usage: Callable[[UsageMetadata | None], None] | None = None,
     repair_claims: bool = False,
+    canary: bool = False,
 ) -> ModelDecision:
-    guidance = (Path(__file__).with_name("prompts") / "operational.md").read_text(
-        encoding="utf-8"
+    reviewed = os.getenv("REVIEWER_ENABLED") == "1"
+    if canary and (repair_claims or reviewed):
+        raise ValueError("The isolated Canary does not use Broker claims or Reviewer")
+    guidance = (
+        ""
+        if canary
+        else (Path(__file__).with_name("prompts") / "operational.md").read_text(
+            encoding="utf-8"
+        )
     )
     client = investigation_client()
-    investigate = client.bind_tools(
-        [
-            _decision_tool(
-                ReviewedEnvelope
-                if os.getenv("REVIEWER_ENABLED") == "1"
-                else DecisionEnvelope,
-                repair_claims=repair_claims,
-            )
-        ],
-        tool_choice="required",
-        parallel_tool_calls=False,
-        strict=False,
+
+    def bind(tool: dict[str, Any]):
+        return client.bind_tools(
+            [tool], tool_choice="required", parallel_tool_calls=False, strict=False
+        )
+
+    investigate = bind(
+        _decision_tool(
+            _CanaryRead
+            if canary
+            else ReviewedEnvelope
+            if reviewed
+            else DecisionEnvelope,
+            repair_claims=repair_claims,
+        )
     )
-    close = client.bind_tools(
-        [
-            _decision_tool(
-                ReviewedClosing
-                if os.getenv("REVIEWER_ENABLED") == "1"
-                else ClosingEnvelope,
-                repair_claims=repair_claims,
-            )
-        ],
-        tool_choice="required",
-        parallel_tool_calls=False,
-        strict=False,
+    assess = bind(_decision_tool(_CanaryAssessment)) if canary else None
+    close = bind(
+        _decision_tool(
+            ReviewedClosing if reviewed else ClosingEnvelope,
+            repair_claims=repair_claims,
+        )
     )
 
     async def decide(context: dict[str, object]) -> object:
-        bound = close if context.get("closing") else investigate
+        bound = investigate
+        progress = context.get("investigation_progress")
+        if context.get("closing"):
+            bound = close
+        elif (
+            assess is not None
+            and isinstance(progress, dict)
+            and progress.get("canary_observation")
+        ):
+            bound = assess
         feedback = context.get("schema_feedback")
         retrying_truncation = (
             isinstance(feedback, dict)
