@@ -1,43 +1,38 @@
 # Agent FailureLab
 
-**Reliable Autonomous Agent for Exchange Infrastructure**
+Agent FailureLab 是一个在隔离沙箱中诊断和修复服务故障的智能体系统。模型根据运行证据提出修复建议，后端校验授权、记录执行进度，并由独立验证程序判断服务是否恢复。
 
-Agent FailureLab 面向数字资产交易所基础设施，目标是让 Agent 感知状态（Observe）、诊断故障（Diagnose）、制定恢复方案（Plan）、受控执行运维操作（Act）、核验结果（Verify），并从超时、响应丢失和崩溃中安全恢复（Recover）。项目仅使用模拟基础设施，不涉及交易策略、自动买卖或真实资金操作。
+例如，订单事件消费者升级后无法解析部分消息，消费位点停滞、队列积压。即使回滚接口返回成功，消费者也可能仍然停在原位。系统分别记录**操作是否提交**与**业务是否恢复**。
 
-目标是实现基于 LangGraph 的自主调查 Agent。每轮由 LLM 根据当前 ActionNode 的 Ledger 和相关证据决定下一步，Python Orchestrator 负责循环与路由，Runtime 负责权限、预算、状态和执行约束。Skill Registry 提供可调整的调查方法，具体 Tool 由 Gateway 统一派发。
+## 两个可运行的场景
 
-## v0.1 架构
+| 场景 | 执行条件 | 恢复判断 |
+| --- | --- | --- |
+| 诊断数据停止采集 | 在隔离沙箱内，智能体查明采集开关状态后，可按低风险策略申请恢复采集。 | 核对目标、执行回执及采集状态，检查是否重复写入。 |
+| 消费者版本回归 | 模型调查部署、日志和消费指标。回滚须经人工审批，派发前重新核验授权、操作和现场快照。 | 独立读取部署和消费状态，比较修复前后的消费位点、积压量及下游投影。 |
 
-```mermaid
-flowchart LR
-    A["Ledger 驱动的 Agent Loop · M1.3"] -->|"信息需求"| C["Context Service"]
-    C -->|"按 Scope 读取"| R["Runtime · PlanGraph / Ledger / Result Store"]
-    C -->|"临时 ContextBundle"| A
-    A -->|"提交更新"| R
-    A -->|"选用调查方法"| S["Skill Registry · 已实现"]
-    A -->|"具体工具调用"| G["Gateway · 只读工具"]
-    G -->|"治理和执行记录"| R
-    G -->|"M1 只读查询"| T["Exchange Infrastructure Sandbox · 只读 API"]
-```
+使用 PostgreSQL 模拟消息系统和交易所基础设施，实验不涉及真实资金或生产写入。真实模型实验需要独立数据库、模型凭据与相应场景配置。版本回滚还需要已审核的预检和执行脚本，详见[控制台配置](dashboard/README.md)。下方的只读演示可单独运行。
 
-PlanGraph 保存版本化 DAG。每个 ActionNode 有唯一 Ledger，一次 Execution 对应一个 ResultBlock，可归集多轮模型决策及工具产生的 Artifact。Agent State 保存标识、引用、观察版本与有界消息，Checkpoint 保存编排进度。恢复时重新核验 Runtime 和外部权威记录，再回到同一个 Agent Loop。目标已满足与指定操作已成功是两种判定。在暂停设计中，人工 Task PAUSE 用不可变引用清单记录任务级边界，Agent YIELD 只让出当前 Execution。
+## 同一次授权，两个崩溃时点
 
-首个场景 **Consumer Deployment Regression** 模拟订单事件 Consumer 发布 v2 后因解析错误停止推进 Offset，引发消息积压和下游投影滞后。PostgreSQL 承载 Message Broker Simulator。M1.3 只读诊断，M2 才可受控回滚。回滚已提交与服务已恢复分别核验。 [Sandbox 领域设计](docs/SANDBOX_DESIGN.md) · [HTTP 接口契约](docs/SANDBOX_CONTRACT.md)
+[故障注入测试](tests/test_phase3_recovery_consistency.py)使用模拟执行器和 PostgreSQL，比对一次性许可消耗后、外部操作执行前后的不同结果。
 
-## 技术栈与进度
-
-Python 3.11+、LangGraph、FastAPI、Pydantic、SQLAlchemy、psycopg 和 PostgreSQL 17。使用 uv、pytest、Ruff 与 ty。
-
-| 阶段 | 当前分支状态与交付目标 |
+| 中断位置 | 恢复行为 |
 | --- | --- |
-| M0 | 健康端点与 PostgreSQL 连通性已实现。 |
-| M1.2 基线 | Runtime 数据库及进程内 Context Service（含 Task 011.1）已实现并测试。 |
-| M1.3 — Agent Decision Loop & Read-only Diagnosis | Ledger 驱动循环、六类 HTTP 只读工具和真实模型入口已实现。配置模型后可运行诊断演示。 |
-| M2 — Reliable Operations | 受控 `ROLLBACK_DEPLOYMENT`、Operation、Attempt、Outbox、幂等派发、事务内前置条件复核和提交对账待实现。 |
-| M3 — Recovery & Fault Injection | 在同一个 Agent Loop 内实现 Checkpoint 续跑、崩溃接管、故障注入与恢复评估。 |
-| 后续扩展 | 真实 Kafka 适配、更多基础设施服务及运维操作、多 Agent 协作。 |
+| 已消耗许可，尚未执行 | 核对原执行身份和许可。确认未写入且授权仍然有效时，允许同一任务重试。 |
+| 已提交，响应丢失 | 对账确认已提交后，继续核验结果，避免再次执行。 |
+| 已保存回执，尚未关联检查点 | 找回并核验原回执。关联关系不符或证据冲突时停止自动恢复。 |
 
-Task PAUSE、Pause Snapshot 和定向外部变化通知已有逻辑设计，尚无运行实现。详细契约和阶段边界见[架构文档](docs/ARCHITECTURE.md)、[故障模型](docs/FAILURE_MODEL.md)与[ADR](docs/adr)。
+前两组测试分别检查执行次数与授权消耗次数均为一次。模拟执行器测试与真实模型沙箱实验各自独立。
+
+## 实现入口
+
+- [诊断循环](agent/graph.py)使用 LangGraph 组织调查。模型选择工具、更新假设，[编排层](agent/orchestrator.py)在授权范围内派发已校验的决策。
+- [审批与执行](agent/repair_host.py)处理修复建议和操作授权。[恢复任务](gateway/recovery_worker.py)检查执行进度与外部结果。
+- [独立验证器](gateway/independent_verifier.py)使用单独的身份核验修复结果。[采集恢复测试](tests/test_diagnostic_canary.py)覆盖受控执行与验证。
+- [架构设计](docs/ARCHITECTURE.md)、[故障模型](docs/FAILURE_MODEL.md)、[沙箱设计](docs/SANDBOX_DESIGN.md)与[接口契约](docs/SANDBOX_CONTRACT.md)记录设计约束及阶段性决策。
+
+技术栈包括 Python 3.11+、LangGraph、FastAPI、SQLAlchemy、Pydantic 和 PostgreSQL 17。
 
 ## 本地运行
 
@@ -108,7 +103,7 @@ SELECT artifact_id, artifact_type, producer_kind, source, content, "references"
 FROM runtime.artifacts WHERE execution_id = '<execution-id>' ORDER BY created_at;
 ```
 
-`SUCCEEDED` 表示该次只读诊断达到证据检查条件。外部回滚及恢复属于 M2 和 M3。Agent State 的 `context_index` 只保留索引，内存缓存随本次执行结束释放。自动测试用 Fake LLM 和真实 PostgreSQL 核对工具和持久化，真实模型需要单独运行上述演示。
+`SUCCEEDED` 仅表示本次只读诊断达到证据检查条件。执行回滚需要单独审批，之后由独立程序核验恢复结果。Agent State 的 `context_index` 只保留索引，内存缓存随本次执行结束释放。自动测试用 Fake LLM 和真实 PostgreSQL 核对工具和持久化，真实模型需要单独运行上述演示。
 
 已知的 Consumer 回归演示由可信入口直接加载 `consumer-regression` v3。其他调查可直接使用既有工具，也可按需选择 Skill。每轮上下文提供当前部署、日志覆盖及证据引用、消费指标摘要。Agent 自己决定调查顺序和是否需要转向。Ledger 可将当前判断所需的问题标为 `CORE`，将可随报告披露的待核实事项标为 `FOLLOW_UP`。首次查询其他服务或单次跨度超过 24 小时的日志时，Agent 需说明矛盾证据或可能改变的恢复建议，并引用有本次执行工具观测支撑的未解决 Ledger 条目。同次执行可沿用已成功访问的服务范围，引用依据每次复核，超过 24 小时的日志需单独申请。Gateway 继续独立验证资源权限。
 
